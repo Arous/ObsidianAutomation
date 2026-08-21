@@ -56,6 +56,20 @@ test('OpenAI keys use Keychain stdin and are read back without entering config',
   assert.equal(calls[0].args.includes('new-secret'), false);
 });
 
+test('authenticated local providers can opt into the Keychain credential', async () => {
+  const config = configModule.defaultConfig({ home: '/Users/test' });
+  config.providers.primary = 'local';
+  config.providers.local.api_key_from_keychain = true;
+
+  const runtime = await configModule.configWithSecrets(config, {
+    account: 'tester',
+    run: async () => ({ stdout: 'local-key-from-chain\n' }),
+  });
+
+  assert.equal(runtime.providers.local.api_key, 'local-key-from-chain');
+  assert.equal(config.providers.local.api_key, undefined);
+});
+
 test('interactive Keychain setup delegates the hidden prompt to macOS security', async () => {
   const calls = [];
   await configModule.promptOpenAIKey({

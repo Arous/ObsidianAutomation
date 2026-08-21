@@ -161,5 +161,6 @@ export async function promptOpenAIKey({
 export async function configWithSecrets(config, options = {}) {
   const copy = structuredClone(config);
   if (copy.providers.primary === 'openai') copy.providers.openai.api_key = await getOpenAIKey(options);
+  if (copy.providers.local.api_key_from_keychain) copy.providers.local.api_key = await getOpenAIKey(options);
   return copy;
 }
