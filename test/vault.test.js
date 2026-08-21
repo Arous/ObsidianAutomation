@@ -1,0 +1,243 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import YAML from 'yaml';
+
+import { parseNote } from '../src/note.js';
+import * as vault from '../src/vault.js';
+
+async function tempVault() {
+  const root = await mkdtemp(path.join(tmpdir(), 'obsidian-vault-'));
+  await mkdir(path.join(root, '00 수집함'), { recursive: true });
+  await mkdir(path.join(root, '10 노트'), { recursive: true });
+  await mkdir(path.join(root, '90 검토'), { recursive: true });
+  return root;
+}
+
+function markdown(data, body = '# 제목\n\n본문') {
+  return `---\n${YAML.stringify(data).trimEnd()}\n---\n${body}\n`;
+}
+
+test('Obsidian CLI movement starts the app when needed and emits the documented command', async () => {
+  const calls = [];
+  const run = async (command, args) => calls.push([command, args]);
+  await vault.moveWithObsidian({
+    vaultName: 'dev',
+    from: '00 수집함/원본.md',
+    to: '10 노트/개발/새 제목.md',
+    appRunning: async () => false,
+    run,
+  });
+  assert.deepEqual(calls, [
+    ['open', ['-a', 'Obsidian']],
+    ['obsidian', ['vault=dev', 'move', 'path=00 수집함/원본.md', 'to=10 노트/개발/새 제목.md']],
+  ]);
+});
+
+test('a newly launched Obsidian gets a short readiness retry before movement fails', async () => {
+  let cliAttempts = 0;
+  let waits = 0;
+  await vault.moveWithObsidian({
+    vaultName: 'dev', from: '00 수집함/a.md', to: '10 노트/a.md',
+    appRunning: async () => false,
+    delay: async () => { waits += 1; },
+    run: async (command) => {
+      if (command !== 'obsidian') return;
+      cliAttempts += 1;
+      if (cliAttempts < 3) throw new Error('app not ready');
+    },
+  });
+  assert.equal(cliAttempts, 3);
+  assert.equal(waits, 2);
+});
+
+test('domain and review Bases are created once and never overwrite user edits', async () => {
+  const root = await tempVault();
+  await vault.ensureBases({ vaultRoot: root, basesPath: '95 베이스', domains: ['개발'] });
+  const domainPath = path.join(root, '95 베이스', '개발.base');
+  const reviewPath = path.join(root, '95 베이스', '검토.base');
+  const domain = YAML.parse(await readFile(domainPath, 'utf8'));
+  const review = YAML.parse(await readFile(reviewPath, 'utf8'));
+  assert.deepEqual(domain.filters, { and: ['domains.contains("개발")'] });
+  assert.equal(domain.formulas.folder, 'file.folder');
+  assert.deepEqual(review.filters, { and: ['file.inFolder("90 검토")'] });
+
+  await writeFile(domainPath, 'user: edit\n');
+  await vault.ensureBases({ vaultRoot: root, basesPath: '95 베이스', domains: ['개발'] });
+  assert.equal(await readFile(domainPath, 'utf8'), 'user: edit\n');
+});
+
+test('relations update both sides, leave locked targets untouched, and can be restored', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.automation-state');
+  const originals = {
+    '10 노트/A.md': markdown({ title: 'A', related_notes: ['[[B]]'] }),
+    '10 노트/B.md': markdown({ title: 'B', related_notes: ['[[A]]'] }),
+    '10 노트/C.md': markdown({ title: 'C', related_notes: [] }),
+    '10 노트/D.md': markdown({ title: 'D', related_notes: [], classification_locked: true }),
+  };
+  await Promise.all(Object.entries(originals).map(([relative, content]) => writeFile(path.join(root, relative), content)));
+
+  const transactionId = await vault.syncRelations({
+    vaultRoot: root,
+    stateRoot,
+    currentPath: '10 노트/A.md',
+    currentLink: '[[A]]',
+    desiredLinks: ['[[C]]', '[[D]]'],
+    candidatePaths: new Map([
+      ['[[B]]', '10 노트/B.md'],
+      ['[[C]]', '10 노트/C.md'],
+      ['[[D]]', '10 노트/D.md'],
+    ]),
+  });
+
+  assert.deepEqual(parseNote(await readFile(path.join(root, '10 노트/A.md'), 'utf8')).data.related_notes, ['[[C]]', '[[D]]']);
+  assert.deepEqual(parseNote(await readFile(path.join(root, '10 노트/B.md'), 'utf8')).data.related_notes, []);
+  assert.deepEqual(parseNote(await readFile(path.join(root, '10 노트/C.md'), 'utf8')).data.related_notes, ['[[A]]']);
+  assert.equal(await readFile(path.join(root, '10 노트/D.md'), 'utf8'), originals['10 노트/D.md']);
+
+  await vault.restoreTransaction({ vaultRoot: root, stateRoot, transactionId });
+  for (const [relative, content] of Object.entries(originals)) {
+    assert.equal(await readFile(path.join(root, relative), 'utf8'), content);
+  }
+});
+
+test('a journal restores both a moved note and every changed original', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.automation-state');
+  const source = '00 수집함/a.md';
+  const destination = '10 노트/a.md';
+  const related = '10 노트/b.md';
+  await writeFile(path.join(root, source), 'original-a');
+  await writeFile(path.join(root, related), 'original-b');
+
+  const transactionId = await vault.applyTransaction({
+    vaultRoot: root,
+    stateRoot,
+    writes: new Map([[source, 'changed-a'], [related, 'changed-b']]),
+    move: { from: source, to: destination },
+    moveFile: (from, to) => rename(path.join(root, from), path.join(root, to)),
+  });
+  await assert.rejects(access(path.join(root, source)));
+  assert.equal(await readFile(path.join(root, destination), 'utf8'), 'changed-a');
+
+  const listed = await vault.listTransactions(stateRoot);
+  assert.equal(listed[0].id, transactionId);
+  await vault.restoreTransaction({
+    vaultRoot: root,
+    stateRoot,
+    transactionId,
+    moveFile: (from, to) => rename(path.join(root, from), path.join(root, to)),
+  });
+  assert.equal(await readFile(path.join(root, source), 'utf8'), 'original-a');
+  assert.equal(await readFile(path.join(root, related), 'utf8'), 'original-b');
+});
+
+test('restore refuses to erase edits made after a committed transaction', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.state');
+  const note = '10 노트/a.md';
+  await writeFile(path.join(root, note), 'before');
+  const transactionId = await vault.applyTransaction({
+    vaultRoot: root, stateRoot, writes: new Map([[note, 'automated']]),
+  });
+  await writeFile(path.join(root, note), 'user edit');
+  await assert.rejects(vault.restoreTransaction({
+    vaultRoot: root, stateRoot, transactionId,
+  }), { code: 'restore_conflict' });
+  assert.equal(await readFile(path.join(root, note), 'utf8'), 'user edit');
+});
+
+test('restore refuses to overwrite a new source when a moved destination disappeared', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.state');
+  const source = '00 수집함/a.md';
+  const destination = '10 노트/a.md';
+  await writeFile(path.join(root, source), 'before');
+  const transactionId = await vault.applyTransaction({
+    vaultRoot: root,
+    stateRoot,
+    writes: new Map([[source, 'automated']]),
+    move: { from: source, to: destination },
+    moveFile: (from, to) => rename(path.join(root, from), path.join(root, to)),
+  });
+  await rm(path.join(root, destination));
+  await writeFile(path.join(root, source), 'new unrelated note');
+  await assert.rejects(vault.restoreTransaction({ vaultRoot: root, stateRoot, transactionId }), {
+    code: 'restore_conflict',
+  });
+  assert.equal(await readFile(path.join(root, source), 'utf8'), 'new unrelated note');
+});
+
+test('transactions reject stale preimages and existing move destinations before writing', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.state');
+  const source = '00 수집함/a.md';
+  const destination = '10 노트/a.md';
+  await writeFile(path.join(root, source), 'current');
+  await assert.rejects(vault.applyTransaction({
+    vaultRoot: root,
+    stateRoot,
+    writes: new Map([[source, 'automated']]),
+    expected: new Map([[source, 'stale']]),
+  }), { code: 'stale_transaction' });
+  assert.equal(await readFile(path.join(root, source), 'utf8'), 'current');
+
+  await writeFile(path.join(root, destination), 'keep');
+  await assert.rejects(vault.applyTransaction({
+    vaultRoot: root,
+    stateRoot,
+    writes: new Map([[source, 'automated']]),
+    move: { from: source, to: destination },
+  }), { code: 'destination_exists' });
+  assert.equal(await readFile(path.join(root, source), 'utf8'), 'current');
+  assert.equal(await readFile(path.join(root, destination), 'utf8'), 'keep');
+});
+
+test('a move is rolled back when the mover returns without changing the configured vault', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.state');
+  const source = '00 수집함/a.md';
+  await writeFile(path.join(root, source), 'before');
+  await assert.rejects(vault.applyTransaction({
+    vaultRoot: root,
+    stateRoot,
+    writes: new Map([[source, 'automated']]),
+    move: { from: source, to: '10 노트/a.md' },
+    moveFile: async () => {},
+  }), { code: 'move_verification_failed' });
+  assert.equal(await readFile(path.join(root, source), 'utf8'), 'before');
+  assert.equal((await vault.listTransactions(stateRoot))[0].status, 'restored');
+});
+
+test('restore is not marked complete when the reverse mover is a no-op', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.state');
+  const source = '00 수집함/a.md';
+  const destination = '10 노트/a.md';
+  await writeFile(path.join(root, source), 'before');
+  const transactionId = await vault.applyTransaction({
+    vaultRoot: root,
+    stateRoot,
+    writes: new Map([[source, 'after']]),
+    move: { from: source, to: destination },
+    moveFile: (from, to) => rename(path.join(root, from), path.join(root, to)),
+  });
+  await assert.rejects(vault.restoreTransaction({
+    vaultRoot: root, stateRoot, transactionId, moveFile: async () => {},
+  }), { code: 'move_verification_failed' });
+  await assert.rejects(access(path.join(root, source)));
+  assert.equal(await readFile(path.join(root, destination), 'utf8'), 'after');
+  assert.equal((await vault.listTransactions(stateRoot))[0].status, 'restoring');
+});
+
+test('restore transaction IDs cannot escape the state directory', async () => {
+  const root = await tempVault();
+  await assert.rejects(vault.restoreTransaction({
+    vaultRoot: root,
+    stateRoot: path.join(root, '.state'),
+    transactionId: '../outside',
+  }), { code: 'unsafe_transaction_id' });
+});

@@ -1,0 +1,19 @@
+{
+  "name": "obsidian-ai-automation",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "obsidian-automation": "bin/obsidian-automation.js"
+  },
+  "scripts": {
+    "test": "node --test",
+    "start": "node bin/obsidian-automation.js"
+  },
+  "dependencies": {
+    "yaml": "^2.8.1"
+  }
+}

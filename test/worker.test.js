@@ -1,0 +1,137 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import YAML from 'yaml';
+
+import * as workerModule from '../src/worker.js';
+
+async function fixture() {
+  const root = await mkdtemp(path.join(tmpdir(), 'obsidian-worker-'));
+  for (const directory of ['00 수집함', '10 노트', '90 검토']) {
+    await mkdir(path.join(root, directory));
+  }
+  return {
+    root,
+    config: {
+      vault_path: root,
+      paths: { inbox: '00 수집함', notes: '10 노트', review: '90 검토' },
+      scan_interval_minutes: 15,
+      stability_seconds: 2,
+      max_note_bytes: 100,
+    },
+  };
+}
+
+function markdown(data, body = '# 본문\n') {
+  return `---\n${YAML.stringify(data).trimEnd()}\n---\n${body}`;
+}
+
+test('periodic scan includes inbox, managed notes, and actionable Review notes only', async () => {
+  const { root, config } = await fixture();
+  await writeFile(path.join(root, '00 수집함/new.md'), '# 새 노트');
+  await writeFile(path.join(root, '10 노트/managed.md'), markdown({ classification_version: 1 }));
+  await writeFile(path.join(root, '10 노트/unmanaged.md'), '# 기존 수동 노트');
+  await writeFile(path.join(root, '10 노트/large-managed.md'), markdown({ classification_version: 1 }, 'x'.repeat(200)));
+  await writeFile(path.join(root, '10 노트/large-unmanaged.md'), 'x'.repeat(200));
+  await writeFile(path.join(root, '90 검토/approved.md'), markdown({ classification_status: 'approved' }));
+  await writeFile(path.join(root, '90 검토/retrying.md'), markdown({ classification_status: 'retrying' }));
+  await writeFile(path.join(root, '90 검토/large-retry.md'), markdown({ classification_status: 'retry' }, 'x'.repeat(200)));
+  await writeFile(path.join(root, '90 검토/waiting.md'), markdown({ classification_status: 'review' }));
+
+  assert.deepEqual((await workerModule.scanPaths(config)).sort(), [
+    '00 수집함/new.md',
+    '10 노트/large-managed.md',
+    '10 노트/managed.md',
+    '90 검토/approved.md',
+    '90 검토/retrying.md',
+  ]);
+});
+
+test('a later scan recovers a note whose watch event was missed', async () => {
+  const { root, config } = await fixture();
+  const processed = [];
+  const worker = workerModule.createWorker({
+    config,
+    process: async (relativePath) => { processed.push(relativePath); return { status: 'classified' }; },
+    watchFactory: () => ({ close() {} }),
+    stabilityMs: 0,
+  });
+  await worker.start();
+  await worker.idle();
+  await writeFile(path.join(root, '00 수집함/missed.md'), '# 놓친 이벤트');
+  await worker.scan();
+  await worker.idle();
+  worker.close();
+  assert.deepEqual(processed, ['00 수집함/missed.md']);
+});
+
+test('the worker processes files sequentially and reschedules stale AI work', async () => {
+  const { config } = await fixture();
+  let active = 0;
+  let maxActive = 0;
+  const attempts = new Map();
+  const worker = workerModule.createWorker({
+    config,
+    process: async (relativePath) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      active -= 1;
+      const count = (attempts.get(relativePath) ?? 0) + 1;
+      attempts.set(relativePath, count);
+      return { status: relativePath.endsWith('a.md') && count === 1 ? 'rescheduled' : 'classified' };
+    },
+    watchFactory: () => ({ close() {} }),
+    stability: async () => {},
+    stabilityMs: 0,
+  });
+  worker.enqueue('00 수집함/a.md');
+  worker.enqueue('00 수집함/b.md');
+  await worker.idle();
+  worker.close();
+  assert.equal(maxActive, 1);
+  assert.equal(attempts.get('00 수집함/a.md'), 2);
+  assert.equal(attempts.get('00 수집함/b.md'), 1);
+});
+
+test('stability waits another full interval when size or mtime changes', async () => {
+  const stats = [
+    { size: 1, mtimeMs: 1 },
+    { size: 2, mtimeMs: 2 },
+    { size: 2, mtimeMs: 2 },
+  ];
+  let waits = 0;
+  await workerModule.waitForStable('/note.md', {
+    intervalMs: 2_000,
+    statFile: async () => stats.shift() ?? { size: 2, mtimeMs: 2 },
+    delay: async (milliseconds) => { waits += 1; assert.equal(milliseconds, 2_000); },
+  });
+  assert.equal(waits, 2);
+});
+
+test('watcher errors are reported without crashing the worker', async () => {
+  const { config } = await fixture();
+  const watchers = [];
+  const errors = [];
+  const worker = workerModule.createWorker({
+    config,
+    process: async () => ({ status: 'classified' }),
+    watchFactory: () => {
+      const watcher = new EventEmitter();
+      watcher.close = () => {};
+      watchers.push(watcher);
+      return watcher;
+    },
+    stabilityMs: 0,
+    onError: (error) => errors.push(error.code),
+  });
+  await worker.start();
+  const watchError = new Error('watch failed');
+  watchError.code = 'ENOSPC';
+  watchers[0].emit('error', watchError);
+  worker.close();
+  assert.deepEqual(errors, ['ENOSPC']);
+});
