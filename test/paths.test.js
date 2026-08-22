@@ -6,7 +6,7 @@ import path from 'node:path';
 
 import * as paths from '../src/paths.js';
 
-test('AI folder paths accept at most four Obsidian-safe non-empty segments', () => {
+test('folder path validation rejects unsafe or overlong paths', () => {
   assert.equal(paths.validateFolderPath(['개발', 'JavaScript']), '개발/JavaScript');
   for (const unsafe of [
     [], ['..'], ['.hidden'], ['개발', ''], ['제어\u0000문자'], ['C#: 소개'], ['A|B'], ['A\\B'],

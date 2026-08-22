@@ -103,11 +103,11 @@ async function noteIndex(config, sourceLocalOnly) {
   return { notes, visible, existingDomains };
 }
 
-function messagesFor(body, candidates, existingDomains) {
+function messagesFor(body, candidates, existingDomains, config) {
   return [
     {
       role: 'system',
-      content: 'Obsidian 노트를 JSON으로 분류하라. 설명 필드와 분야·주제·태그·이유·폴더명은 한국어로, 제목은 원문의 주언어로 작성한다. folder_segments는 primary_domain부터 최대 4단계, related_notes는 제공된 후보 wikilink 중 최대 5개만 사용한다. title, summary, note_type, primary_domain, domains, topics, tags, folder_segments, related_notes, confidence(0~1), reason를 모두 반환한다.',
+      content: `Obsidian 노트를 JSON으로 분류하라. 설명 필드와 분야·주제·태그·이유·폴더명은 한국어로, 제목은 원문의 주언어로 작성한다. folder_segments는 "${config.paths.notes}"를 제외하고 primary_domain부터 최대 ${config.max_folder_depth}단계, related_notes는 제공된 후보 wikilink 중 최대 5개만 사용한다. title, summary, note_type, primary_domain, domains, topics, tags, folder_segments, related_notes, confidence(0~1), reason를 모두 반환한다.`,
     },
     {
       role: 'user',
@@ -421,7 +421,8 @@ export async function processNote({
       completion = await complete({
         providers: config.providers,
         localOnly: sourceLocalOnly,
-        messages: messagesFor(note.body, candidates, index.existingDomains),
+        timeoutMs: 600_000,
+        messages: messagesFor(note.body, candidates, index.existingDomains, config),
         validate: (value) => normalizeClassification(value, {
           candidateLinks,
           maxDepth: config.max_folder_depth,

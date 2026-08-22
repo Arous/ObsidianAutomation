@@ -17,7 +17,7 @@ function config(root) {
     vault_path: root,
     paths: { inbox: '00 수집함', notes: '10 노트', review: '90 검토', bases: '95 베이스' },
     max_note_bytes: 102_400,
-    max_folder_depth: 4,
+    max_folder_depth: 2,
     confidence: { existing: 0.60, new_category: 0.80 },
     local_only_folders: ['00 수집함/비공개'],
     providers: { primary: 'openai', fallback: 'local' },
@@ -92,6 +92,50 @@ test('successful classification preserves body and user metadata in one recovera
   assert.deepEqual(related.data.related_notes, ['[[10 노트/개발/Node.js/Node.js 스트림 정리]]']);
   assert.equal((await listTransactions(stateRoot)).length, 1);
   await access(path.join(root, '95 베이스/개발.base'));
+});
+
+test('classification allows provider requests up to ten minutes', async () => {
+  const root = await makeVault();
+  const source = '00 수집함/느린 로컬 모델.md';
+  await writeFile(path.join(root, source), markdown({}, '# 느린 로컬 모델\n'));
+
+  const result = await processor.processNote({
+    config: config(root),
+    stateRoot: path.join(root, '.state'),
+    relativePath: source,
+    complete: async ({ timeoutMs }) => {
+      if (!(timeoutMs >= 600_000)) {
+        const error = new Error('timed out');
+        error.code = 'provider_unreachable';
+        throw error;
+      }
+      return { provider: 'local', model: 'local-test', value: aiResult({ confidence: 0.9, related_notes: [] }) };
+    },
+    moveFile: (from, to) => renameIn(root, from, to),
+    now: () => NOW,
+  });
+
+  assert.equal(result.status, 'classified');
+});
+
+test('classification prompt matches the configured depth below the notes root', async () => {
+  const root = await makeVault();
+  const source = '00 수집함/폴더 깊이.md';
+  await writeFile(path.join(root, source), markdown({}, '# 폴더 깊이\n'));
+  let systemPrompt;
+
+  await processor.processNote({
+    config: { ...config(root), max_folder_depth: 2 },
+    stateRoot: path.join(root, '.state'),
+    relativePath: source,
+    dryRun: true,
+    complete: async ({ messages }) => {
+      systemPrompt = messages[0].content;
+      return { provider: 'openai', model: 'gpt-test', value: aiResult({ confidence: 0.9, related_notes: [] }) };
+    },
+  });
+
+  assert.match(systemPrompt, /folder_segments는 "10 노트"를 제외하고 primary_domain부터 최대 2단계/u);
 });
 
 test('an unchanged managed note is skipped by body hash', async () => {

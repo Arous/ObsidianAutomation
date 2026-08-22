@@ -43,7 +43,7 @@ async function request(providerName, config, messages, fetchImpl, timeoutMs) {
     response = await fetchImpl(`${config.base_url.replace(/\/$/u, '')}/chat/completions`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ model: config.model, messages, response_format: { type: 'json_object' } }),
+      body: JSON.stringify({ model: config.model, messages, reasoning_effort: config.reasoning_effort, response_format: { type: 'json_object' } }),
       signal: AbortSignal.timeout(timeoutMs),
       redirect: 'error',
     });

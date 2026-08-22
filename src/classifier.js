@@ -19,7 +19,7 @@ function stringArray(value) {
   return [...new Set(value.map((item) => item.trim()))];
 }
 
-export function normalizeClassification(value, { candidateLinks = new Set(), maxDepth = 4 } = {}) {
+export function normalizeClassification(value, { candidateLinks = new Set(), maxDepth = 2 } = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ClassificationError();
   const title = requiredString(value.title);
   const primaryDomain = requiredString(value.primary_domain);

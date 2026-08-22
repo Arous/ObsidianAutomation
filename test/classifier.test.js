@@ -43,6 +43,15 @@ test('classification output accepts at most five whitelisted related-note links'
   );
 });
 
+test('classification output rejects folders deeper than two levels below the notes root', () => {
+  assert.throws(
+    () => classifier.normalizeClassification({
+      ...result(0.9), folder_segments: ['개발', 'JavaScript', 'Node.js'],
+    }, { candidateLinks: new Set(['[[개발/기존 노트]]']) }),
+    { code: 'malformed_ai_response' },
+  );
+});
+
 test('every domain is safe to use as a create-only Base filename', () => {
   assert.throws(
     () => classifier.normalizeClassification({

@@ -16,7 +16,7 @@ test('default configuration matches the public v1 contract and targets the dev i
   assert.equal(config.scan_interval_minutes, 15);
   assert.equal(config.stability_seconds, 2);
   assert.equal(config.max_note_bytes, 102_400);
-  assert.equal(config.max_folder_depth, 4);
+  assert.equal(config.max_folder_depth, 2);
   assert.deepEqual(config.confidence, { existing: 0.60, new_category: 0.80 });
   assert.equal(config.backup_retention_days, 7);
   assert.equal(config.log_retention_days, 7);
@@ -41,19 +41,19 @@ test('config is private, merges defaults, and never persists provider keys', asy
   assert.equal(loaded.stability_seconds, 2);
 });
 
-test('OpenAI keys use Keychain stdin and are read back without entering config', async () => {
+test('long OpenAI keys reach the native Keychain writer whole and never enter argv', async () => {
+  const key = `sk-proj-${'x'.repeat(156)}`;
   const calls = [];
   const run = async (command, args, options = {}) => {
     calls.push({ command, args, options });
-    return { stdout: command === 'security' && args[0] === 'find-generic-password' ? 'key-from-chain\n' : '' };
+    return { stdout: calls.length === 2 ? 'key-from-chain\n' : '' };
   };
-  await configModule.setOpenAIKey('new-secret', { run, account: 'tester' });
+  await configModule.setOpenAIKey(key, { run, account: 'tester' });
   assert.equal(await configModule.getOpenAIKey({ run, account: 'tester' }), 'key-from-chain');
-  assert.deepEqual(calls[0].args, [
-    'add-generic-password', '-U', '-a', 'tester', '-s', 'ObsidianAutomation.OpenAI', '-w',
-  ]);
-  assert.equal(calls[0].options.input, 'new-secret\n');
-  assert.equal(calls[0].args.includes('new-secret'), false);
+  assert.equal(calls[0].command, '/usr/bin/osascript');
+  assert.equal(calls[0].options.input, key);
+  assert.equal(calls[0].args.includes(key), false);
+  assert.equal(calls[1].command, '/usr/bin/osascript');
 });
 
 test('authenticated local providers can opt into the Keychain credential', async () => {
@@ -70,16 +70,15 @@ test('authenticated local providers can opt into the Keychain credential', async
   assert.equal(config.providers.local.api_key, undefined);
 });
 
-test('interactive Keychain setup delegates the hidden prompt to macOS security', async () => {
-  const calls = [];
+test('interactive Keychain setup preserves the full hidden input', async () => {
+  const key = `sk-proj-${'x'.repeat(156)}`;
+  const writes = [];
   await configModule.promptOpenAIKey({
     account: 'tester',
-    runInteractive: async (command, args) => { calls.push([command, args]); },
+    readSecret: async () => key,
+    writeKey: async (value, options) => { writes.push([value, options.account]); },
   });
-  assert.deepEqual(calls, [[
-    'security',
-    ['add-generic-password', '-U', '-a', 'tester', '-s', 'ObsidianAutomation.OpenAI', '-w'],
-  ]]);
+  assert.deepEqual(writes, [[key, 'tester']]);
 });
 
 test('non-interactive commands are killed after their timeout', async () => {

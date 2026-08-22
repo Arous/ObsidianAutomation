@@ -135,3 +135,21 @@ test('a missing OpenAI key falls back without sending the body to OpenAI', async
   assert.equal(result.provider, 'local');
   assert.deepEqual(calls, ['http://127.0.0.1:1234/local/v1/chat/completions']);
 });
+
+test('OpenAI requests include the configured reasoning effort', async () => {
+  const providers = configs('http://127.0.0.1:1234');
+  providers.fallback = null;
+  providers.openai.reasoning_effort = 'high';
+  let body;
+
+  await provider.completeJson({
+    providers,
+    messages: [{ role: 'user', content: 'body' }],
+    fetchImpl: async (_url, options) => {
+      body = JSON.parse(options.body);
+      return new Response('{"choices":[{"message":{"content":"{}"}}]}');
+    },
+  });
+
+  assert.equal(body.reasoning_effort, 'high');
+});

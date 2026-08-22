@@ -5,6 +5,42 @@ import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 
 const KEYCHAIN_SERVICE = 'ObsidianAutomation.OpenAI';
+const KEYCHAIN_WRITER = `
+ObjC.import('Foundation');
+ObjC.import('Security');
+function run(argv) {
+  const data = $.NSFileHandle.fileHandleWithStandardInput.readDataToEndOfFile;
+  const query = $.NSMutableDictionary.alloc.init;
+  query.setObjectForKey($('genp'), $('class'));
+  query.setObjectForKey($(argv[0]), $('acct'));
+  query.setObjectForKey($(argv[1]), $('svce'));
+  const attributes = $.NSMutableDictionary.alloc.init;
+  attributes.setObjectForKey(data, $('v_Data'));
+  let status = $.SecItemUpdate(query, attributes);
+  if (status === -25300) {
+    const item = query.mutableCopy;
+    item.setObjectForKey(data, $('v_Data'));
+    status = $.SecItemAdd(item, null);
+  }
+  if (status !== 0) throw new Error('Keychain write failed: ' + status);
+}
+`;
+const KEYCHAIN_READER = `
+ObjC.import('Foundation');
+ObjC.import('Security');
+function run(argv) {
+  const query = $.NSMutableDictionary.alloc.init;
+  query.setObjectForKey($('genp'), $('class'));
+  query.setObjectForKey($(argv[0]), $('acct'));
+  query.setObjectForKey($(argv[1]), $('svce'));
+  query.setObjectForKey($(true), $('r_Data'));
+  const result = Ref();
+  const status = $.SecItemCopyMatching(query, result);
+  if (status !== 0) throw new Error('Keychain read failed: ' + status);
+  const data = ObjC.castRefToObject(result[0]);
+  $.NSFileHandle.fileHandleWithStandardOutput.writeData(data);
+}
+`;
 
 export function stateRoot({ home = homedir() } = {}) {
   return path.join(home, 'Library', 'Application Support', 'ObsidianAutomation');
@@ -27,7 +63,7 @@ export function defaultConfig({ home = homedir() } = {}) {
     scan_interval_minutes: 15,
     stability_seconds: 2,
     max_note_bytes: 102_400,
-    max_folder_depth: 4,
+    max_folder_depth: 2,
     confidence: { existing: 0.60, new_category: 0.80 },
     backup_retention_days: 7,
     log_retention_days: 7,
@@ -123,39 +159,43 @@ export async function setOpenAIKey(key, {
   account = userInfo().username,
 } = {}) {
   if (typeof key !== 'string' || !key.trim()) throw new Error('OpenAI key is required');
-  await run('security', [
-    'add-generic-password', '-U', '-a', account, '-s', KEYCHAIN_SERVICE, '-w',
-  ], { input: `${key.trim()}\n` });
+  await run('/usr/bin/osascript', [
+    '-l', 'JavaScript', '-e', KEYCHAIN_WRITER, '--', account, KEYCHAIN_SERVICE,
+  ], { input: key.trim() });
 }
 
 export async function getOpenAIKey({
   run = runCommand,
   account = userInfo().username,
 } = {}) {
-  const { stdout } = await run('security', [
-    'find-generic-password', '-a', account, '-s', KEYCHAIN_SERVICE, '-w',
+  const { stdout } = await run('/usr/bin/osascript', [
+    '-l', 'JavaScript', '-e', KEYCHAIN_READER, '--', account, KEYCHAIN_SERVICE,
   ]);
   return stdout.trim();
 }
 
-function interactiveCommand(command, args) {
+function hiddenInput(prompt) {
   return new Promise((resolve, reject) => {
-    const child = spawn(command, args, { stdio: 'inherit' });
+    const child = spawn('/bin/zsh', [
+      '-c', 'IFS= read -rs "secret?$1"; status=$?; print -u2; (( status == 0 )) || exit $status; print -rn -- "$secret"',
+      'zsh', prompt,
+    ], { stdio: ['inherit', 'pipe', 'inherit'] });
+    let value = '';
+    child.stdout.setEncoding('utf8').on('data', (chunk) => { value += chunk; });
     child.on('error', reject);
     child.on('close', (code) => {
-      if (code === 0) resolve();
-      else reject(new Error(`${command} exited with code ${code}`));
+      if (code === 0) resolve(value);
+      else reject(new Error(`hidden input exited with code ${code}`));
     });
   });
 }
 
 export async function promptOpenAIKey({
-  runInteractive = interactiveCommand,
+  readSecret = hiddenInput,
+  writeKey = setOpenAIKey,
   account = userInfo().username,
 } = {}) {
-  await runInteractive('security', [
-    'add-generic-password', '-U', '-a', account, '-s', KEYCHAIN_SERVICE, '-w',
-  ]);
+  await writeKey(await readSecret('password data for new item: '), { account });
 }
 
 export async function configWithSecrets(config, options = {}) {
