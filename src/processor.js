@@ -11,6 +11,7 @@ import {
 import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
 import { chooseMarkdownPath, resolveSafeVaultPath, validateFolderPath } from './paths.js';
 import { completeJson } from './provider.js';
+import { loadTaxonomy, recordTaxonomyCandidates, taxonomyPrompt } from './taxonomy.js';
 import { verifyVaultBinding } from './doctor.js';
 import {
   applyTransaction,
@@ -103,17 +104,21 @@ async function noteIndex(config, sourceLocalOnly) {
   return { notes, visible, existingDomains };
 }
 
-function messagesFor(body, candidates, existingDomains, config) {
+function messagesFor(body, candidates, existingDomains, config, taxonomy) {
+  const controlled = taxonomy
+    ? ' primary_domain과 domains는 한국어로, tags와 topics는 제공된 taxonomy의 active 값(영어 kebab-case)만 정확히 사용하고 새 한국어 태그·주제를 만들지 않는다. 도입 판정이 명확하면 verdict를 adopted|trial|hold|avoid 중 하나로 기입하고 불명확하면 생략한다. domains는 primary_domain을 첫 값으로 최대 2개, folder_segments의 첫 값도 primary_domain으로 한다. tags는 0~6개·범주당 최대 2개, topics는 필요한 경우 2~5개·절대 최대 8개, entities는 공식 제품명을 최대 5개 사용한다. license와 maturity는 단일 문자열, platforms와 deployment는 배열이다.'
+    : '';
   return [
     {
       role: 'system',
-      content: `Obsidian 노트를 JSON으로 분류하라. 설명 필드와 분야·주제·태그·이유·폴더명은 한국어로, 제목은 원문의 주언어로 작성한다. folder_segments는 "${config.paths.notes}"를 제외하고 primary_domain부터 최대 ${config.max_folder_depth}단계, related_notes는 제공된 후보 wikilink 중 최대 5개만 사용한다. title, summary, note_type, primary_domain, domains, topics, tags, folder_segments, related_notes, confidence(0~1), reason를 모두 반환한다.`,
+      content: `Obsidian 노트를 JSON으로 분류하라. 설명 필드와 분야·이유·폴더명은 한국어로, 제목은 원문의 주언어로 작성한다. title에는 콜론을 포함한 파일명 금지문자를 사용하지 않는다(\\ / : # ^ [ ] |). folder_segments는 "${config.paths.notes}"를 제외하고 primary_domain부터 최대 ${config.max_folder_depth}단계, related_notes는 제공된 후보 wikilink 중 최대 5개만 사용한다.${controlled} title, summary, note_type, primary_domain, domains, topics, tags, entities, license, maturity, platforms, deployment, folder_segments, related_notes, confidence(0~1), reason를 반환한다. 해당 없는 선택 필드는 빈 배열 또는 생략한다.`,
     },
     {
       role: 'user',
       content: JSON.stringify({
         body,
         existing_domains: [...existingDomains],
+        ...(taxonomy ? { taxonomy: taxonomyPrompt(taxonomy) } : {}),
         related_note_candidates: candidates.map(({ link, title, summary }) => ({ link, title, summary })),
       }),
     },
@@ -186,6 +191,12 @@ function classificationPatch({ data, classification, provider, model, hash, now,
     domains: classification.domains,
     topics: classification.topics,
     tags: classification.tags,
+    entities: classification.entities ?? [],
+    platforms: classification.platforms ?? [],
+    deployment: classification.deployment ?? [],
+    ...(classification.license == null ? {} : { license: classification.license }),
+    ...(classification.maturity == null ? {} : { maturity: classification.maturity }),
+    ...(classification.verdict == null ? {} : { verdict: classification.verdict }),
     related_notes: classification.related_notes,
     created: data.created ?? date,
     updated: date,
@@ -195,7 +206,7 @@ function classificationPatch({ data, classification, provider, model, hash, now,
     classification_provider: provider,
     classification_model: model,
     classified_at: now.toISOString(),
-    classification_version: 1,
+    classification_version: 2,
     content_hash: hash,
     classification_attempts: 0,
     classification_error: null,
@@ -304,6 +315,9 @@ export async function processNote({
   readText = (filePath) => readFile(filePath, 'utf8'),
   now = () => new Date(),
   dryRun = false,
+  taxonomy: suppliedTaxonomy,
+  includePrivateCandidates,
+  recordCandidates = recordTaxonomyCandidates,
 }) {
   let source;
   try {
@@ -377,7 +391,8 @@ export async function processNote({
     return { status: 'unchanged', path: relativePath };
   }
 
-  const index = await noteIndex(config, sourceLocalOnly);
+  const taxonomy = config.taxonomy?.enabled ? (suppliedTaxonomy ?? await loadTaxonomy()) : undefined;
+  const index = await noteIndex(config, includePrivateCandidates ?? sourceLocalOnly);
 
   if (note.data.classification_status === 'approved') {
     try {
@@ -422,10 +437,18 @@ export async function processNote({
         providers: config.providers,
         localOnly: sourceLocalOnly,
         timeoutMs: 600_000,
-        messages: messagesFor(note.body, candidates, index.existingDomains, config),
+        messages: messagesFor(
+          note.body,
+          candidates,
+          taxonomy?.primaryDomains ?? index.existingDomains,
+          config,
+          taxonomy,
+        ),
         validate: (value) => normalizeClassification(value, {
           candidateLinks,
           maxDepth: config.max_folder_depth,
+          taxonomy,
+          sourceText: note.body,
         }),
       });
     } catch (error) {
@@ -451,6 +474,8 @@ export async function processNote({
     const classification = normalizeClassification(completion.value, {
       candidateLinks,
       maxDepth: config.max_folder_depth,
+      taxonomy,
+      sourceText: note.body,
     });
     let folderExists = false;
     try {
@@ -462,7 +487,7 @@ export async function processNote({
       if (error.code !== 'ENOENT') throw error;
     }
     const decision = decideClassification(classification, {
-      existingDomains: index.existingDomains,
+      existingDomains: taxonomy?.primaryDomains ?? index.existingDomains,
       folderExists,
       existingThreshold: config.confidence.existing,
       newCategoryThreshold: config.confidence.new_category,
@@ -471,8 +496,17 @@ export async function processNote({
     if (dryRun) {
       return { status: 'dry-run', action: decision.action, path: relativePath, proposed_path: destination, classification };
     }
+    const finish = async (result) => {
+      if (!classification.taxonomy_candidates.length) return result;
+      try {
+        await recordCandidates(stateRoot, result.path, classification.taxonomy_candidates, { now: () => currentTime });
+        return result;
+      } catch {
+        return { ...result, candidate_report_error: 'taxonomy_candidate_report_failed' };
+      }
+    };
     if (decision.action === 'review') {
-      return sendToReview({
+      return finish(await sendToReview({
         config,
         stateRoot,
         relativePath,
@@ -490,13 +524,13 @@ export async function processNote({
         moveFile,
         now: currentTime,
         localOnly: sourceLocalOnly,
-      });
+      }));
     }
-    return applyClassification({
+    return finish(await applyClassification({
       config, stateRoot, relativePath, text, data: note.data, classification,
       provider: completion.provider, model: completion.model, hash: initialHash,
       index, now: currentTime, moveFile, locked: false, localOnly: sourceLocalOnly,
-    });
+    }));
   } catch (error) {
     const failure = nextFailure(previousAttempts);
     const patch = {

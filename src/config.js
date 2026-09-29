@@ -66,7 +66,9 @@ export function defaultConfig({ home = homedir() } = {}) {
     max_folder_depth: 2,
     confidence: { existing: 0.60, new_category: 0.80 },
     backup_retention_days: 7,
+    migration_backup_retention_days: 30,
     log_retention_days: 7,
+    taxonomy: { enabled: true },
     local_only_folders: [],
     providers: {
       primary: 'openai',

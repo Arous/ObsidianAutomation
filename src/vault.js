@@ -9,6 +9,8 @@ import {
   readdir,
   rename,
   rm,
+  stat,
+  utimes,
   writeFile,
 } from 'node:fs/promises';
 import path from 'node:path';
@@ -64,7 +66,7 @@ function baseDefinition(name, filter) {
   return {
     filters: { and: [filter] },
     formulas: { folder: 'file.folder' },
-    properties: { 'formula.folder': { displayName: '폴더' } },
+    properties: { 'formula.folder': { displayName: '폴더' }, 'note.verdict': { displayName: '판정' } },
     views: [{ type: 'table', name }],
   };
 }
@@ -200,6 +202,7 @@ export async function applyTransaction({
 
   const relativePaths = [...new Set([...writes.keys(), ...(move ? [move.from] : [])])];
   const entries = [];
+  const preservedTimes = new Map();
   for (const relativePath of relativePaths) {
     const source = await resolveSafeVaultPath(vaultRoot, relativePath);
     const present = await exists(source);
@@ -210,6 +213,10 @@ export async function applyTransaction({
       await copyFile(source, backup, constants.COPYFILE_EXCL);
       before = await fileState(backup);
       if (!stateMatches(await fileState(source), true, before.hash)) throw codedError('stale_transaction');
+      if (writes.has(relativePath)) {
+        const times = await stat(source);
+        preservedTimes.set(relativePath, { atime: times.atime, mtime: times.mtime });
+      }
     }
     if (expected.has(relativePath)) {
       const content = expected.get(relativePath);
@@ -244,7 +251,10 @@ export async function applyTransaction({
       if (expected.has(relativePath)) {
         await requireExpected(vaultRoot, new Map([[relativePath, expected.get(relativePath)]]));
       }
-      await atomicWrite(await resolveSafeVaultPath(vaultRoot, relativePath), content);
+      const destination = await resolveSafeVaultPath(vaultRoot, relativePath);
+      await atomicWrite(destination, content);
+      const times = preservedTimes.get(relativePath);
+      if (times) await utimes(destination, times.atime, times.mtime);
     }
     if (move) {
       const source = await fileState(await resolveSafeVaultPath(vaultRoot, move.from));
@@ -407,8 +417,13 @@ export async function buildRelationWrites({
 
   const desired = [...new Set(desiredLinks)].slice(0, 5);
   const previous = Array.isArray(current.data.related_notes) ? current.data.related_notes : [];
-  const writes = new Map([[currentPath, updateFrontmatter(nextCurrentText, { related_notes: desired })]]);
-  const expected = new Map([[currentPath, currentText]]);
+  const writes = new Map();
+  const expected = new Map();
+  const patchedCurrentText = updateFrontmatter(nextCurrentText, { related_notes: desired });
+  if (patchedCurrentText !== currentText) {
+    writes.set(currentPath, patchedCurrentText);
+    expected.set(currentPath, currentText);
+  }
   for (const link of new Set([...previous, ...desired])) {
     const targetPath = candidatePaths.get(link);
     if (!targetPath || targetPath === currentPath) continue;
@@ -421,8 +436,11 @@ export async function buildRelationWrites({
     links.delete(previousCurrentLink);
     if (desired.includes(link)) links.add(currentLink);
     else links.delete(currentLink);
-    writes.set(targetPath, updateFrontmatter(targetText, { related_notes: [...links] }));
+    const patchedTargetText = updateFrontmatter(targetText, { related_notes: [...links] });
+    if (patchedTargetText === targetText) continue;
+    writes.set(targetPath, patchedTargetText);
     expected.set(targetPath, targetText);
   }
+  if (writes.size === 0) return null;
   return { writes, expected };
 }

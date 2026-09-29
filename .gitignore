@@ -3,3 +3,9 @@ node_modules/
 coverage/
 *.log
 .omo/
+
+# graft's local graph cache — regenerable, not committed (run `graft build`).
+/graft/
+
+# migration/consolidation reports contain private vault note titles
+/reports/

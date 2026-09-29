@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
+import { fileURLToPath } from 'node:url';
 
 import {
   configWithSecrets,
@@ -26,6 +27,19 @@ import {
 } from './vault.js';
 import { createWorker, scanPaths } from './worker.js';
 import { resolveSafeVaultPath } from './paths.js';
+import {
+  addExternalPreviews,
+  applyConsolidation,
+  applyVaultMigration,
+  loadExtraDrops,
+  planConsolidation,
+  planVaultMigration,
+  writeMigrationReport,
+} from './migration.js';
+import { loadTaxonomy } from './taxonomy.js';
+import { applyLinkedNotes, planLinkedNotes } from './linked-notes.js';
+
+const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const HELP = `Obsidian AI 자동 분류 v1
 
@@ -35,6 +49,13 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation run-once --dry-run [vault-relative-note.md]
   obsidian-automation service install|uninstall|status
   obsidian-automation restore list|<transaction-id>
+  obsidian-automation taxonomy audit [--domain <name>]
+  obsidian-automation taxonomy normalize --dry-run [--domain <name>]
+  obsidian-automation taxonomy apply [--domain <name>]
+  obsidian-automation taxonomy consolidate [--dry-run] [--extra-drops <file>]
+  obsidian-automation metadata repair --dry-run [--domain <name>] [--external-preview]
+  obsidian-automation linked-notes plan --source-uri <uri> [--vault-root <path>] [--refresh-remote]
+  obsidian-automation linked-notes apply --plan <file> --packet <file> [--dry-run]
 `;
 
 export async function discoverVaults({ home = homedir() } = {}) {
@@ -254,6 +275,17 @@ export async function runCli(argv, {
     createWorker,
     prune: pruneRetention,
     log: writeLog,
+    loadTaxonomy,
+    planMigration: planVaultMigration,
+    applyMigration: applyVaultMigration,
+    planConsolidation,
+    applyConsolidation,
+    loadExtraDrops,
+    writeMigrationReport,
+    addExternalPreviews,
+    planLinkedNotes,
+    applyLinkedNotes,
+    reportsRoot: () => path.join(PROJECT_ROOT, 'reports', 'tag-migration'),
     ...deps,
   };
   const [command = 'help', subcommand, ...rest] = argv;
@@ -288,6 +320,97 @@ export async function runCli(argv, {
         write(JSON.stringify(result));
       }
       return 0;
+    }
+    if (command === 'linked-notes') {
+      const allowed = subcommand === 'plan'
+        ? new Set(['--source-uri', '--vault-root', '--refresh-remote'])
+        : new Set(['--plan', '--packet', '--dry-run']);
+      if (!['plan', 'apply'].includes(subcommand)) return 2;
+      const options = {};
+      for (let index = 0; index < rest.length; index += 1) {
+        const flag = rest[index];
+        if (!allowed.has(flag) || Object.hasOwn(options, flag)) return 2;
+        if (['--refresh-remote', '--dry-run'].includes(flag)) options[flag] = true;
+        else {
+          const value = rest[++index];
+          if (!value || value.startsWith('--')) return 2;
+          options[flag] = value;
+        }
+      }
+      if (subcommand === 'plan' && !options['--source-uri']) return 2;
+      if (subcommand === 'apply' && (!options['--plan'] || !options['--packet'])) return 2;
+      const result = subcommand === 'plan'
+        ? await d.planLinkedNotes({
+          sourceUri: options['--source-uri'],
+          vaultRoot: options['--vault-root'],
+          stateRoot: path.join(d.stateRoot(), 'linked-refresh'),
+          refreshRemote: options['--refresh-remote'] === true,
+        })
+        : await d.applyLinkedNotes({
+          planPath: options['--plan'],
+          packetPath: options['--packet'],
+          dryRun: options['--dry-run'] === true,
+        });
+      write(JSON.stringify(result, null, 2));
+      return 0;
+    }
+    if (command === 'taxonomy' || command === 'metadata') {
+      const action = subcommand;
+      const args = rest;
+      const taxonomyCommand = command === 'taxonomy' && ['audit', 'normalize', 'apply', 'consolidate'].includes(action);
+      const metadataCommand = command === 'metadata' && action === 'repair';
+      if (!taxonomyCommand && !metadataCommand) return 2;
+      if ((action === 'normalize' || action === 'repair') && !args.includes('--dry-run')) {
+        writeError(`${command} ${action}는 --dry-run과 함께 사용해야 합니다.`);
+        return 2;
+      }
+      const domainIndex = args.indexOf('--domain');
+      if (domainIndex !== -1 && !args[domainIndex + 1]) return 2;
+      const domain = domainIndex === -1 ? undefined : args[domainIndex + 1];
+      if (action === 'consolidate') {
+        const dropsIndex = args.indexOf('--extra-drops');
+        const extraDropsPath = dropsIndex !== -1 ? args[dropsIndex + 1] : undefined;
+        if (extraDropsPath === '' || (dropsIndex !== -1 && !extraDropsPath)) return 2;
+        if (!args.includes('--dry-run') && !extraDropsPath) {
+          writeError('consolidate 적용에는 검토를 마친 --extra-drops 파일이 필요합니다.');
+          return 2;
+        }
+        const config = await d.load();
+        const taxonomy = await d.loadTaxonomy();
+        const extraDrops = extraDropsPath ? await d.loadExtraDrops(extraDropsPath) : null;
+        if (args.includes('--dry-run')) {
+          const report = await d.planConsolidation({ config, taxonomy, extraDrops });
+          const files = await d.writeMigrationReport(report, { reportsRoot: d.reportsRoot() });
+          write(JSON.stringify({ summary: report.summary, report: files }, null, 2));
+          return 0;
+        }
+        const result = await d.applyConsolidation({ config, taxonomy, stateRoot: d.stateRoot(), extraDrops });
+        write(JSON.stringify(result, null, 2));
+        return 0;
+      }
+      const externalPreview = metadataCommand && args.includes('--external-preview');
+      if (args.includes('--external-preview') && !externalPreview) return 2;
+      const config = externalPreview ? await d.loadRuntime() : await d.load();
+      const taxonomy = await d.loadTaxonomy();
+      if (action === 'apply') {
+        const result = await d.applyMigration({ config, taxonomy, stateRoot: d.stateRoot(), domain });
+        write(JSON.stringify(result, null, 2));
+        return 0;
+      }
+      const report = await d.planMigration({
+        config,
+        taxonomy,
+        kind: command === 'taxonomy' ? 'taxonomy' : 'metadata',
+        domain,
+      });
+      if (externalPreview) await d.addExternalPreviews(report, {
+        config,
+        taxonomy,
+        stateRoot: d.stateRoot(),
+      });
+      const files = await d.writeMigrationReport(report, { reportsRoot: d.reportsRoot() });
+      write(JSON.stringify({ summary: report.summary, report: files }, null, 2));
+      return externalPreview && report.summary.external_preview_failures > 0 ? 1 : 0;
     }
     if (command === 'service') {
       if (subcommand === 'install') {

@@ -19,7 +19,9 @@ test('default configuration matches the public v1 contract and targets the dev i
   assert.equal(config.max_folder_depth, 2);
   assert.deepEqual(config.confidence, { existing: 0.60, new_category: 0.80 });
   assert.equal(config.backup_retention_days, 7);
+  assert.equal(config.migration_backup_retention_days, 30);
   assert.equal(config.log_retention_days, 7);
+  assert.deepEqual(config.taxonomy, { enabled: true });
   assert.equal(config.providers.primary, 'openai');
   assert.equal(config.providers.fallback, 'local');
   assert.equal(config.providers.openai.model, 'gpt-5.4-mini');

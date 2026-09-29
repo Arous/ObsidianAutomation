@@ -1,4 +1,5 @@
 import { validateFolderPath } from './paths.js';
+import { normalizeTaxonomyFields } from './taxonomy.js';
 
 export class ClassificationError extends Error {
   constructor(message = 'malformed AI response') {
@@ -19,13 +20,24 @@ function stringArray(value) {
   return [...new Set(value.map((item) => item.trim()))];
 }
 
-export function normalizeClassification(value, { candidateLinks = new Set(), maxDepth = 2 } = {}) {
+export function normalizeClassification(value, {
+  candidateLinks = new Set(),
+  maxDepth = 2,
+  taxonomy,
+  sourceText = '',
+} = {}) {
   if (!value || typeof value !== 'object' || Array.isArray(value)) throw new ClassificationError();
   const title = requiredString(value.title);
   const primaryDomain = requiredString(value.primary_domain);
   const domains = stringArray(value.domains);
   const relatedNotes = stringArray(value.related_notes ?? []);
   if (!domains.includes(primaryDomain) || relatedNotes.length > 5) throw new ClassificationError();
+  if (taxonomy && (
+    !taxonomy.primaryDomains.has(primaryDomain)
+    || domains[0] !== primaryDomain
+    || domains.length > 2
+    || domains.some((domain) => !taxonomy.primaryDomains.has(domain))
+  )) throw new ClassificationError('uncontrolled domain');
   if (relatedNotes.some((link) => !candidateLinks.has(link))) throw new ClassificationError();
   try {
     validateFolderPath([title], { maxDepth: 1 });
@@ -48,19 +60,61 @@ export function normalizeClassification(value, { candidateLinks = new Set(), max
   }
   if (folderPath.split('/')[0] !== primaryDomain) throw new ClassificationError();
 
+  const verdict = value.verdict == null ? null : requiredString(value.verdict);
+  if (verdict != null && taxonomy && !taxonomy.verdict?.values?.includes(verdict)) {
+    throw new ClassificationError('invalid verdict');
+  }
+  let metadata;
+  try {
+    metadata = taxonomy
+      ? normalizeTaxonomyFields({
+        tags: stringArray(value.tags),
+        topics: stringArray(value.topics),
+        entities: stringArray(value.entities ?? []),
+        platforms: stringArray(value.platforms ?? []),
+        deployment: stringArray(value.deployment ?? []),
+        license: value.license,
+        maturity: value.maturity,
+      }, {
+        taxonomy,
+        mode: 'generated',
+        primaryDomain,
+        evidence: sourceText,
+        domains,
+        folderSegments: folderPath.split('/'),
+      })
+      : {
+        fields: {
+          tags: stringArray(value.tags),
+          topics: stringArray(value.topics),
+          entities: stringArray(value.entities ?? []),
+          platforms: stringArray(value.platforms ?? []),
+          deployment: stringArray(value.deployment ?? []),
+          ...(value.license == null ? {} : { license: requiredString(value.license) }),
+          ...(value.maturity == null ? {} : { maturity: requiredString(value.maturity) }),
+        },
+        candidates: [],
+        changes: [],
+      };
+  } catch (error) {
+    throw new ClassificationError(error.message);
+  }
+
   return {
     title,
+    ...(verdict ? { verdict } : {}),
     summary: requiredString(value.summary),
     note_type: requiredString(value.note_type),
     primary_domain: primaryDomain,
     domains,
-    topics: stringArray(value.topics),
-    tags: stringArray(value.tags),
+    ...metadata.fields,
     folder_segments: folderPath.split('/'),
     folder_path: folderPath,
     related_notes: relatedNotes,
     confidence: value.confidence,
     reason: requiredString(value.reason),
+    taxonomy_candidates: metadata.candidates,
+    taxonomy_changes: metadata.changes,
   };
 }
 

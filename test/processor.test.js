@@ -8,6 +8,7 @@ import YAML from 'yaml';
 import { contentHash, parseNote, updateFrontmatter } from '../src/note.js';
 import { listTransactions } from '../src/vault.js';
 import * as processor from '../src/processor.js';
+import { loadTaxonomy } from '../src/taxonomy.js';
 
 const NOW = new Date('2026-08-21T12:34:56.000Z');
 
@@ -654,4 +655,97 @@ test('local-only folders are passed through to the provider decision', async () 
     },
   });
   assert.equal(localOnly, true);
+});
+
+test('classification prompt and response validation share the active taxonomy registry', async () => {
+  const root = await makeVault();
+  const source = '00 수집함/taxonomy.md';
+  await writeFile(path.join(root, source), markdown({}, '# AI 코딩 에이전트와 MCP\n'));
+  const cfg = { ...config(root), taxonomy: { enabled: true } };
+  const taxonomy = await loadTaxonomy();
+  let validated;
+
+  const result = await processor.processNote({
+    config: cfg,
+    taxonomy,
+    stateRoot: path.join(root, '.state'),
+    relativePath: source,
+    dryRun: true,
+    complete: async ({ messages, validate }) => {
+      const request = JSON.parse(messages[1].content);
+      assert.match(messages[0].content, /domains는 primary_domain을 첫 값으로 최대 2개/u);
+      assert.match(messages[0].content, /title에는 콜론을 포함한 파일명 금지문자를 사용하지 않는다/u);
+      assert.deepEqual(request.taxonomy.primary_domains, ['소프트웨어 공학', '인공지능', '프런트엔드 개발']);
+      assert.equal(request.taxonomy.tags.architecture.includes('ai-agent'), true);
+      assert.equal(request.taxonomy.tags.architecture.includes('model-routing'), true);
+      assert.equal(request.taxonomy.tags.interface.includes('oauth'), false);
+      assert.equal(request.taxonomy.topics.shared.includes('ai-coding-agent'), true);
+      assert.deepEqual(request.taxonomy.limits, {
+        domains: 2, tags_total: 6, tags_per_category: 2, topics_suggested: [2, 5], topics_hard: 8, entities: 5,
+      });
+      const value = {
+        ...aiResult({
+          primary_domain: '소프트웨어 공학',
+          domains: ['소프트웨어 공학'],
+          folder_segments: ['소프트웨어 공학', '개발 도구'],
+          tags: ['AI 에이전트', 'MCP'],
+          topics: ['코딩 에이전트'],
+          related_notes: [],
+        }),
+        entities: ['claude-code'],
+        platforms: ['TypeScript'],
+        deployment: ['셀프호스팅'],
+      };
+      validated = validate(value);
+      return { provider: 'openai', model: 'gpt-test', value };
+    },
+  });
+
+  assert.deepEqual(validated.tags, ['ai-agent', 'mcp']);
+  assert.deepEqual(result.classification.topics, ['ai-coding-agent']);
+  assert.deepEqual(result.classification.entities, ['Claude Code']);
+  assert.deepEqual(result.classification.platforms, ['typescript']);
+  assert.deepEqual(result.classification.deployment, ['self-hosted']);
+});
+
+test('successful writes record generated taxonomy candidates but dry-runs do not', async () => {
+  const root = await makeVault();
+  const source = '00 수집함/candidate.md';
+  await writeFile(path.join(root, source), markdown({}, '# 후보 태그\n'));
+  const cfg = { ...config(root), taxonomy: { enabled: true } };
+  const taxonomy = await loadTaxonomy();
+  const records = [];
+  const options = {
+    config: cfg,
+    taxonomy,
+    stateRoot: path.join(root, '.state'),
+    relativePath: source,
+    now: () => NOW,
+    recordCandidates: async (...args) => records.push(args),
+    complete: async () => ({
+      provider: 'openai',
+      model: 'gpt-test',
+      value: aiResult({
+        primary_domain: '소프트웨어 공학',
+        domains: ['소프트웨어 공학'],
+        folder_segments: ['소프트웨어 공학', '개발 도구'],
+        topics: [],
+        tags: ['새 태그'],
+        related_notes: [],
+        confidence: 0.9,
+      }),
+    }),
+  };
+
+  await processor.processNote({ ...options, dryRun: true });
+  const result = await processor.processNote({
+    ...options,
+    moveFile: (from, to) => renameIn(root, from, to),
+  });
+
+  assert.equal(result.status, 'classified');
+  assert.equal(records.length, 1);
+  assert.equal(records[0][1], result.path);
+  assert.deepEqual(records[0][2], [{ field: 'tags', value: '새 태그', proposed: null, reason: 'unknown' }]);
+  assert.deepEqual(parseNote(await readFile(path.join(root, result.path), 'utf8')).data.tags, []);
 });

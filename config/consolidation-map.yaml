@@ -1,0 +1,513 @@
+version: 1
+generated_at: 2026-09-29 15:33:28.981000+00:00
+summary:
+  scanned_files: 166
+  parsed_files: 162
+  locked_files: 1
+  slug_groups: 1200
+  routed_groups: 91
+actions:
+- field: tags
+  values:
+  - React
+  count: 3
+  action: to-entity
+  target: React
+  role: entities
+- field: tags
+  values:
+  - CSS
+  count: 5
+  action: merge
+  target: css
+  role: tags
+- field: tags
+  values:
+  - 로더
+  count: 2
+  action: merge
+  target: loader
+  role: tags
+- field: tags
+  values:
+  - prefers-reduced-motion
+  count: 4
+  action: merge
+  target: prefers-reduced-motion
+  role: tags
+- field: tags
+  values:
+  - Electron
+  count: 3
+  action: to-entity
+  target: Electron
+  role: entities
+- field: tags
+  values:
+  - FFmpeg
+  count: 3
+  action: to-entity
+  target: FFmpeg
+  role: entities
+- field: tags
+  values:
+  - MIT-라이선스
+  count: 2
+  action: drop
+  target: MIT-라이선스
+  role: drop
+- field: tags
+  values:
+  - HTML
+  count: 3
+  action: merge
+  target: html
+  role: tags
+- field: tags
+  values:
+  - HyperFrames
+  count: 2
+  action: to-entity
+  target: HyperFrames
+  role: entities
+- field: tags
+  values:
+  - TTS
+  count: 2
+  action: merge
+  target: text-to-speech
+  role: tags
+- field: tags
+  values:
+  - FastAPI
+  count: 2
+  action: to-entity
+  target: FastAPI
+  role: entities
+- field: topics
+  values:
+  - 오픈소스 라이선스 및 도입 평가
+  count: 2
+  action: merge
+  target: open-source-license
+  role: topics
+- field: tags
+  values:
+  - 에이전트
+  count: 2
+  action: merge
+  target: agent
+  role: tags
+- field: tags
+  values:
+  - 에이전트-보안
+  count: 2
+  action: merge
+  target: agent-security
+  role: topics
+- field: tags
+  values:
+  - 추론
+  count: 2
+  action: merge
+  target: inference
+  role: tags
+- field: tags
+  values:
+  - MoE
+  count: 4
+  action: merge
+  target: mixture-of-experts
+  role: tags
+- field: tags
+  values:
+  - GPU
+  count: 3
+  action: merge
+  target: gpu
+  role: tags
+- field: tags
+  values:
+  - VRAM
+  count: 2
+  action: merge
+  target: vram
+  role: tags
+- field: tags
+  values:
+  - Hugging-Face
+  count: 2
+  action: to-entity
+  target: Hugging Face
+  role: entities
+- field: tags
+  values:
+  - 양자화
+  count: 3
+  action: merge
+  target: quantization
+  role: tags
+- field: tags
+  values:
+  - 파인튜닝
+  count: 2
+  action: merge
+  target: fine-tuning
+  role: tags
+- field: tags
+  values:
+  - LangChain
+  count: 2
+  action: to-entity
+  target: LangChain
+  role: entities
+- field: tags
+  values:
+  - 모델-서빙
+  count: 2
+  action: merge
+  target: model-serving
+  role: topics
+- field: topics
+  values:
+  - LLM 서빙
+  count: 2
+  action: merge
+  target: model-serving
+  role: topics
+- field: tags
+  values:
+  - 로컬-LLM
+  count: 2
+  action: merge
+  target: local-llm
+  role: topics
+- field: tags
+  values:
+  - Claude
+  count: 2
+  action: to-entity
+  target: Claude
+  role: entities
+- field: tags
+  values:
+  - SQLite
+  count: 3
+  action: to-entity
+  target: SQLite
+  role: entities
+- field: tags
+  values:
+  - LLM-as-judge
+  count: 2
+  action: merge
+  target: llm-as-judge
+  role: tags
+- field: topics
+  values:
+  - Claude API
+  count: 2
+  action: to-entity
+  target: Claude API
+  role: entities
+- field: tags
+  values:
+  - design
+  count: 4
+  action: merge
+  target: design
+  role: tags
+- field: topics
+  values:
+  - 오픈소스 라이선스
+  count: 5
+  action: merge
+  target: open-source-license
+  role: topics
+- field: tags
+  values:
+  - tdd
+  count: 2
+  action: merge
+  target: test-driven-development
+  role: tags
+- field: tags
+  values:
+  - tool-evaluation
+  count: 2
+  action: merge
+  target: tool-evaluation
+  role: topics
+- field: tags
+  values:
+  - git-worktree
+  count: 3
+  action: merge
+  target: git-worktree
+  role: topics
+- field: topics
+  values:
+  - Git worktree
+  count: 2
+  action: merge
+  target: git-worktree
+  role: topics
+- field: topics
+  values:
+  - 에이전트 스킬 동기화
+  count: 2
+  action: merge
+  target: agent-skill-synchronization
+  role: topics
+- field: topics
+  values:
+  - AI 에이전트 스킬
+  count: 2
+  action: merge
+  target: agent-skill-ecosystem
+  role: topics
+- field: topics
+  values:
+  - AI 에이전트 메모리
+  count: 2
+  action: merge
+  target: ai-agent-memory
+  role: topics
+- field: topics
+  values:
+  - AI 코딩 에이전트 스킬
+  count: 2
+  action: merge
+  target: agent-skill-ecosystem
+  role: topics
+- field: topics
+  values:
+  - Claude Code 스킬
+  count: 2
+  action: merge
+  target: claude-code-skill
+  role: tags
+- field: topics
+  values:
+  - Claude Code 플러그인
+  count: 2
+  action: merge
+  target: claude-code-plugin
+  role: tags
+- field: tags
+  values:
+  - 페르소나
+  count: 2
+  action: merge
+  target: persona
+  role: tags
+- field: topics
+  values:
+  - AI 에이전트 도구 통합
+  count: 2
+  action: merge
+  target: ai-agent-tool-integration
+  role: topics
+- field: tags
+  values:
+  - 점진적-공개
+  count: 2
+  action: merge
+  target: progressive-disclosure
+  role: tags
+- field: tags
+  values:
+  - DeepSeek-Harness
+  count: 2
+  action: to-entity
+  target: DeepSeek Harness
+  role: entities
+- field: tags
+  values:
+  - DSH
+  count: 2
+  action: to-entity
+  target: DeepSeek Harness
+  role: entities
+- field: tags
+  values:
+  - CLAUDE.md
+  count: 2
+  action: merge
+  target: claude-md
+  role: tags
+- field: tags
+  values:
+  - PKM
+  count: 2
+  action: merge
+  target: personal-knowledge-management
+  role: tags
+- field: tags
+  values:
+  - 오픈소스 평가
+  count: 2
+  action: merge
+  target: tool-evaluation
+  role: topics
+- field: tags
+  values:
+  - llm-wiki
+  count: 2
+  action: merge
+  target: llm-wiki
+  role: tags
+- field: topics
+  values:
+  - 에이전트 보안
+  count: 2
+  action: merge
+  target: agent-security
+  role: topics
+- field: topics
+  values:
+  - AI 에이전트 런타임
+  count: 2
+  action: merge
+  target: ai-agent-runtime
+  role: topics
+- field: tags
+  values:
+  - 데이터 파이프라인
+  count: 2
+  action: merge
+  target: data-pipeline
+  role: tags
+- field: tags
+  values:
+  - Playwright
+  count: 3
+  action: to-entity
+  target: Playwright
+  role: entities
+- field: tags
+  values:
+  - Markdown
+  count: 4
+  action: merge
+  target: markdown
+  role: tags
+- field: tags
+  values:
+  - 권한 관리
+  count: 2
+  action: merge
+  target: access-management
+  role: tags
+- field: tags
+  values:
+  - 이벤트-소싱
+  count: 2
+  action: merge
+  target: event-sourcing
+  role: tags
+- field: tags
+  values:
+  - GPT-6-Astra
+  count: 2
+  action: to-entity
+  target: GPT-6 Astra
+  role: entities
+- field: tags
+  values:
+  - 에이전틱-SDLC
+  count: 2
+  action: merge
+  target: agentic-sdlc
+  role: tags
+- field: tags
+  values:
+  - 하네스-엔지니어링
+  count: 2
+  action: merge
+  target: harness-engineering
+  role: tags
+- field: tags
+  values:
+  - SEO
+  count: 3
+  action: merge
+  target: search-engine-optimization
+  role: tags
+- field: tags
+  values:
+  - 콘텐츠 자동화
+  count: 2
+  action: merge
+  target: content-automation
+  role: tags
+- field: tags
+  values:
+  - RLM
+  count: 2
+  action: merge
+  target: rlm
+  role: tags
+- field: tags
+  values:
+  - LLMRouter
+  count: 2
+  action: to-entity
+  target: LLMRouter
+  role: entities
+- field: tags
+  values:
+  - 웹-자동화
+  count: 2
+  action: merge
+  target: web-automation
+  role: tags
+- field: topics
+  values:
+  - Kubernetes 배포
+  count: 2
+  action: merge
+  target: kubernetes-deployment
+  role: topics
+- field: tags
+  values:
+  - 벡터 검색
+  count: 2
+  action: merge
+  target: vector-search
+  role: tags
+- field: tags
+  values:
+  - 보안 검토
+  count: 2
+  action: merge
+  target: security-review
+  role: tags
+- field: tags
+  values:
+  - 데몬
+  count: 2
+  action: merge
+  target: daemon
+  role: tags
+- field: tags
+  values:
+  - 컨텍스트 그래프
+  count: 2
+  action: merge
+  target: context-graph
+  role: tags
+- field: tags
+  values:
+  - BM25
+  count: 3
+  action: merge
+  target: bm25
+  role: tags
+- field: tags
+  values:
+  - Core-Web-Vitals
+  count: 2
+  action: merge
+  target: core-web-vitals
+  role: tags

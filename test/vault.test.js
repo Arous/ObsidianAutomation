@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
@@ -102,6 +102,112 @@ test('relations update both sides, leave locked targets untouched, and can be re
   for (const [relative, content] of Object.entries(originals)) {
     assert.equal(await readFile(path.join(root, relative), 'utf8'), content);
   }
+});
+
+test('relation sync skips rewriting notes whose links are already correct', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.automation-state');
+  const originals = {
+    '10 노트/A.md': markdown({ title: 'A', related_notes: ['[[B]]', '[[C]]'] }),
+    '10 노트/B.md': markdown({ title: 'B', related_notes: ['[[A]]'] }),
+    '10 노트/C.md': markdown({ title: 'C', related_notes: ['[[A]]'] }),
+  };
+  await Promise.all(Object.entries(originals).map(([relative, content]) => writeFile(path.join(root, relative), content)));
+  const mtimes = new Map();
+  for (const relative of Object.keys(originals)) {
+    mtimes.set(relative, (await stat(path.join(root, relative))).mtimeMs);
+  }
+
+  const transactionId = await vault.syncRelations({
+    vaultRoot: root,
+    stateRoot,
+    currentPath: '10 노트/A.md',
+    currentLink: '[[A]]',
+    desiredLinks: ['[[B]]', '[[C]]'],
+    candidatePaths: new Map([
+      ['[[B]]', '10 노트/B.md'],
+      ['[[C]]', '10 노트/C.md'],
+    ]),
+  });
+
+  assert.equal(transactionId, null);
+  for (const [relative, content] of Object.entries(originals)) {
+    assert.equal(await readFile(path.join(root, relative), 'utf8'), content);
+    assert.equal((await stat(path.join(root, relative))).mtimeMs, mtimes.get(relative));
+  }
+  assert.equal(await vault.listTransactions(stateRoot).then((list) => list.length), 0);
+});
+
+test('relation sync rewrites only the sides whose links actually change', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.automation-state');
+  const originals = {
+    '10 노트/A.md': markdown({ title: 'A', related_notes: ['[[B]]', '[[C]]'] }),
+    '10 노트/B.md': markdown({ title: 'B', related_notes: ['[[A]]'] }),
+    '10 노트/C.md': markdown({ title: 'C', related_notes: ['[[A]]'] }),
+  };
+  await Promise.all(Object.entries(originals).map(([relative, content]) => writeFile(path.join(root, relative), content)));
+  await writeFile(path.join(root, '10 노트/D.md'), markdown({ title: 'D', related_notes: [] }));
+  const bBefore = (await stat(path.join(root, '10 노트/B.md'))).mtimeMs;
+
+  await vault.syncRelations({
+    vaultRoot: root,
+    stateRoot,
+    currentPath: '10 노트/A.md',
+    currentLink: '[[A]]',
+    desiredLinks: ['[[B]]', '[[D]]'],
+    candidatePaths: new Map([
+      ['[[B]]', '10 노트/B.md'],
+      ['[[C]]', '10 노트/C.md'],
+      ['[[D]]', '10 노트/D.md'],
+    ]),
+  });
+
+  assert.deepEqual(parseNote(await readFile(path.join(root, '10 노트/A.md'), 'utf8')).data.related_notes, ['[[B]]', '[[D]]']);
+  assert.equal(await readFile(path.join(root, '10 노트/B.md'), 'utf8'), originals['10 노트/B.md']);
+  assert.equal((await stat(path.join(root, '10 노트/B.md'))).mtimeMs, bBefore);
+  assert.deepEqual(parseNote(await readFile(path.join(root, '10 노트/C.md'), 'utf8')).data.related_notes, []);
+  assert.deepEqual(parseNote(await readFile(path.join(root, '10 노트/D.md'), 'utf8')).data.related_notes, ['[[A]]']);
+});
+
+test('a rewritten note keeps its original modification time', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.state');
+  const note = '10 노트/a.md';
+  await writeFile(path.join(root, note), 'before');
+  const original = new Date('2020-01-02T03:04:05.678Z');
+  await utimes(path.join(root, note), original, original);
+
+  const transactionId = await vault.applyTransaction({
+    vaultRoot: root, stateRoot, writes: new Map([[note, 'after']]),
+  });
+
+  assert.ok(transactionId);
+  assert.equal(await readFile(path.join(root, note), 'utf8'), 'after');
+  const times = await stat(path.join(root, note));
+  assert.ok(Math.abs(times.mtimeMs - original.getTime()) < 0.01);
+  assert.ok(Math.abs(times.atimeMs - original.getTime()) < 0.01);
+});
+
+test('relation updates change content but preserve modification time', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.automation-state');
+  await writeFile(path.join(root, '10 노트/A.md'), markdown({ title: 'A', related_notes: [] }));
+  await writeFile(path.join(root, '10 노트/B.md'), markdown({ title: 'B', related_notes: [] }));
+  const original = new Date('2021-05-05T05:05:05.000Z');
+  await utimes(path.join(root, '10 노트/B.md'), original, original);
+
+  await vault.syncRelations({
+    vaultRoot: root,
+    stateRoot,
+    currentPath: '10 노트/A.md',
+    currentLink: '[[A]]',
+    desiredLinks: ['[[B]]'],
+    candidatePaths: new Map([['[[B]]', '10 노트/B.md']]),
+  });
+
+  assert.deepEqual(parseNote(await readFile(path.join(root, '10 노트/B.md'), 'utf8')).data.related_notes, ['[[A]]']);
+  assert.equal((await stat(path.join(root, '10 노트/B.md'))).mtimeMs, original.getTime());
 });
 
 test('a journal restores both a moved note and every changed original', async () => {

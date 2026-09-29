@@ -2,6 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 import * as classifier from '../src/classifier.js';
+import { loadTaxonomy } from '../src/taxonomy.js';
 
 function result(confidence, domain = '개발') {
   return {
@@ -100,4 +101,58 @@ test('the third consecutive provider failure changes retry into review', () => {
   assert.deepEqual(classifier.nextFailure(0), { attempts: 1, action: 'retry' });
   assert.deepEqual(classifier.nextFailure(1), { attempts: 2, action: 'retry' });
   assert.deepEqual(classifier.nextFailure(2), { attempts: 3, action: 'review' });
+});
+
+test('taxonomy validation canonicalizes metadata and rejects uncontrolled domains', async () => {
+  const taxonomy = await loadTaxonomy();
+  const controlled = {
+    ...result(0.9, '소프트웨어 공학'),
+    domains: ['소프트웨어 공학', '인공지능'],
+    topics: ['코딩 에이전트', '처음 보는 주제'],
+    tags: ['AI 에이전트', 'MCP', 'Claude Code', '셀프호스팅', '처음 보는 태그'],
+    entities: [],
+    folder_segments: ['소프트웨어 공학', '개발 도구'],
+    related_notes: [],
+  };
+  const normalized = classifier.normalizeClassification(controlled, {
+    taxonomy,
+    sourceText: 'AI 코딩 에이전트와 MCP를 셀프호스팅한다.',
+  });
+
+  assert.deepEqual(normalized.domains, ['소프트웨어 공학', '인공지능']);
+  assert.deepEqual(normalized.tags, ['ai-agent', 'mcp']);
+  assert.deepEqual(normalized.topics, ['ai-coding-agent']);
+  assert.deepEqual(normalized.entities, ['Claude Code']);
+  assert.deepEqual(normalized.deployment, ['self-hosted']);
+  assert.deepEqual(normalized.taxonomy_candidates, [
+    { field: 'tags', value: '처음 보는 태그', proposed: null, reason: 'unknown' },
+    { field: 'topics', value: '처음 보는 주제', proposed: null, reason: 'unknown' },
+  ]);
+
+  assert.throws(() => classifier.normalizeClassification({
+    ...controlled,
+    primary_domain: '기술',
+    domains: ['기술'],
+    folder_segments: ['기술'],
+  }, { taxonomy }), { code: 'malformed_ai_response' });
+  assert.throws(() => classifier.normalizeClassification({
+    ...controlled,
+    domains: ['소프트웨어 공학', '인공지능', '프런트엔드 개발'],
+  }, { taxonomy }), { code: 'malformed_ai_response' });
+});
+
+test('taxonomy removes tag and topic values duplicated by domains or folders', async () => {
+  const taxonomy = await loadTaxonomy();
+  const normalized = classifier.normalizeClassification({
+    ...result(0.9, '프런트엔드 개발'),
+    domains: ['프런트엔드 개발'],
+    topics: ['CSS 애니메이션'],
+    tags: ['프런트엔드 개발'],
+    folder_segments: ['프런트엔드 개발', 'CSS 애니메이션'],
+    related_notes: [],
+  }, { taxonomy });
+
+  assert.deepEqual(normalized.tags, []);
+  assert.deepEqual(normalized.topics, []);
+  assert.equal(normalized.taxonomy_changes.filter(({ action }) => action === 'duplicate').length, 2);
 });
