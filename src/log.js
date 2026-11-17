@@ -1,6 +1,8 @@
 import { appendFile, mkdir, readFile, readdir, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 
+import { withVaultLock } from './vault-lock.js';
+
 const ALLOWED = [
   'path', 'status', 'provider', 'model', 'error', 'transaction_id',
   'attempts', 'action', 'dry_run', 'duration_ms',
@@ -28,16 +30,36 @@ async function names(directory) {
   }
 }
 
-export async function pruneRetention(stateRoot, {
-  logRetentionDays = 7,
-  backupRetentionDays = 7,
-  now = () => new Date(),
-} = {}) {
-  if (![logRetentionDays, backupRetentionDays].every((days) => Number.isFinite(days) && days >= 0)) {
-    const error = new Error('invalid retention');
-    error.code = 'invalid_retention';
-    throw error;
+async function manifestRetention(stateRoot) {
+  const root = path.join(stateRoot, 'subject-manifest');
+  const referenced = new Set();
+  let uncertain = false;
+  for (const digest of await names(root)) {
+    if (!/^[a-f0-9]{64}$/u.test(digest)) { uncertain = true; continue; }
+    const directory = path.join(root, digest);
+    let entries;
+    try { entries = await readdir(directory); } catch { uncertain = true; continue; }
+    for (const name of entries) {
+      if (name === 'run.lock') { uncertain = true; continue; }
+      if (!name.endsWith('.jsonl')) { uncertain = true; continue; }
+      let records;
+      try { records = (await readFile(path.join(directory, name), 'utf8')).trim().split('\n').map(JSON.parse); }
+      catch { uncertain = true; continue; }
+      const pending = new Set();
+      for (const record of records) {
+        if (record.event === 'started') pending.add(record.id);
+        else if (record.event === 'result') {
+          if (!pending.delete(record.id)) uncertain = true;
+          if (record.transaction_id) referenced.add(record.transaction_id);
+        }
+      }
+      if (pending.size) uncertain = true;
+    }
   }
+  return { referenced, uncertain };
+}
+
+async function sweepRetention(stateRoot, { logRetentionDays, backupRetentionDays, now }) {
   const current = now().getTime();
   const logCutoff = current - logRetentionDays * 86_400_000;
   const logDirectory = path.join(stateRoot, 'logs');
@@ -49,6 +71,7 @@ export async function pruneRetention(stateRoot, {
 
   const transactionDirectory = path.join(stateRoot, 'transactions');
   const backupCutoff = current - backupRetentionDays * 86_400_000;
+  const manifest = await manifestRetention(stateRoot);
   for (const name of await names(transactionDirectory)) {
     if (!name.endsWith('.json')) continue;
     const journalPath = path.join(transactionDirectory, name);
@@ -60,10 +83,33 @@ export async function pruneRetention(stateRoot, {
     }
     const fileId = name.slice(0, -5);
     if (journal.id !== fileId || !/^[a-z0-9-]{1,160}$/iu.test(fileId)) continue;
+    if (manifest.uncertain || manifest.referenced.has(fileId) || journal.retain_evidence === true || journal.subject_move === true) continue;
     if (!['committed', 'restored'].includes(journal.status)) continue;
     const createdAt = Date.parse(journal.created_at);
     if (!Number.isFinite(createdAt) || createdAt >= backupCutoff) continue;
     await rm(path.join(stateRoot, 'backups', journal.id), { recursive: true, force: true });
     await rm(journalPath, { force: true });
   }
+}
+
+export async function pruneRetention(stateRoot, {
+  logRetentionDays = 7,
+  backupRetentionDays = 7,
+  now = () => new Date(),
+  vaultRoot = null,
+  lockRoot,
+  lockTimeout,
+} = {}) {
+  if (![logRetentionDays, backupRetentionDays].every((days) => Number.isFinite(days) && days >= 0)) {
+    const error = new Error('invalid retention');
+    error.code = 'invalid_retention';
+    throw error;
+  }
+  const sweep = () => sweepRetention(stateRoot, { logRetentionDays, backupRetentionDays, now });
+  if (vaultRoot === null) return sweep();
+  return withVaultLock(
+    vaultRoot,
+    { lockRoot, timeout: lockTimeout, purpose: 'pruneRetention' },
+    sweep,
+  );
 }

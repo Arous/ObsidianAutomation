@@ -5,6 +5,7 @@ import { homedir, userInfo } from 'node:os';
 import path from 'node:path';
 
 const KEYCHAIN_SERVICE = 'ObsidianAutomation.OpenAI';
+const KEYCHAIN_GITHUB_SERVICE = 'ObsidianAutomation.GitHub';
 const KEYCHAIN_WRITER = `
 ObjC.import('Foundation');
 ObjC.import('Security');
@@ -72,8 +73,8 @@ export function defaultConfig({ home = homedir() } = {}) {
     local_only_folders: [],
     providers: {
       primary: 'openai',
-      fallback: 'local',
-      openai: { base_url: 'https://api.openai.com/v1', model: 'gpt-5.4-mini' },
+      fallback: null,
+      openai: { base_url: 'https://api.openai.com/v1', model: 'gpt-6.1-terra', reasoning_effort: 'high' },
       local: { base_url: 'http://127.0.0.1:1234/v1', model: 'local-model' },
     },
   };
@@ -89,12 +90,12 @@ function merge(base, override) {
   return output;
 }
 
-function withoutKeys(value) {
-  if (Array.isArray(value)) return value.map(withoutKeys);
+function withoutKeys(value, parentKey = '') {
+  if (Array.isArray(value)) return value.map((child) => withoutKeys(child, parentKey));
   if (!value || typeof value !== 'object') return value;
   return Object.fromEntries(Object.entries(value)
-    .filter(([key]) => key !== 'api_key')
-    .map(([key, child]) => [key, withoutKeys(child)]));
+    .filter(([key]) => key !== 'api_key' && !(parentKey === 'github' && key === 'token'))
+    .map(([key, child]) => [key, withoutKeys(child, key)]));
 }
 
 export async function saveConfig(config, { home = homedir() } = {}) {
@@ -200,9 +201,35 @@ export async function promptOpenAIKey({
   await writeKey(await readSecret('password data for new item: '), { account });
 }
 
+export async function setGitHubToken(token, {
+  run = runCommand,
+  account = userInfo().username,
+} = {}) {
+  if (typeof token !== 'string' || !token.trim()) throw new Error('GitHub token is required');
+  await run('/usr/bin/osascript', [
+    '-l', 'JavaScript', '-e', KEYCHAIN_WRITER, '--', account, KEYCHAIN_GITHUB_SERVICE,
+  ], { input: token.trim() });
+}
+
+export async function getGitHubToken({
+  run = runCommand,
+  account = userInfo().username,
+} = {}) {
+  try {
+    const { stdout } = await run('/usr/bin/osascript', [
+      '-l', 'JavaScript', '-e', KEYCHAIN_READER, '--', account, KEYCHAIN_GITHUB_SERVICE,
+    ]);
+    return stdout.trim();
+  } catch {
+    return '';
+  }
+}
+
 export async function configWithSecrets(config, options = {}) {
   const copy = structuredClone(config);
   if (copy.providers.primary === 'openai') copy.providers.openai.api_key = await getOpenAIKey(options);
   if (copy.providers.local.api_key_from_keychain) copy.providers.local.api_key = await getOpenAIKey(options);
+  const githubToken = await getGitHubToken(options);
+  if (githubToken) copy.github = { ...(copy.github ?? {}), token: githubToken };
   return copy;
 }

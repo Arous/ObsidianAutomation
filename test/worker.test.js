@@ -7,6 +7,7 @@ import path from 'node:path';
 import YAML from 'yaml';
 
 import * as workerModule from '../src/worker.js';
+import { queuePublicInput } from '../src/public-input.js';
 
 async function fixture() {
   const root = await mkdtemp(path.join(tmpdir(), 'obsidian-worker-'));
@@ -29,39 +30,37 @@ function markdown(data, body = '# 본문\n') {
   return `---\n${YAML.stringify(data).trimEnd()}\n---\n${body}`;
 }
 
-test('periodic scan includes inbox, managed notes, and actionable Review notes only', async () => {
+test('scan selects producer-queued inputs but not protected, legacy or review notes', async () => {
   const { root, config } = await fixture();
-  await writeFile(path.join(root, '00 수집함/new.md'), '# 새 노트');
+  const stateRoot = path.join(root, 'state');
+  const source = 'https://github.com/obsidianmd/obsidian-api';
+  const text = markdown({ source });
+  await writeFile(path.join(root, '00 수집함/new.md'), text);
+  await writeFile(path.join(root, '00 수집함/private.md'), markdown({ source, classification_locked: true }));
   await writeFile(path.join(root, '10 노트/managed.md'), markdown({ classification_version: 1 }));
-  await writeFile(path.join(root, '10 노트/unmanaged.md'), '# 기존 수동 노트');
-  await writeFile(path.join(root, '10 노트/large-managed.md'), markdown({ classification_version: 1 }, 'x'.repeat(200)));
-  await writeFile(path.join(root, '10 노트/large-unmanaged.md'), 'x'.repeat(200));
   await writeFile(path.join(root, '90 검토/approved.md'), markdown({ classification_status: 'approved' }));
-  await writeFile(path.join(root, '90 검토/retrying.md'), markdown({ classification_status: 'retrying' }));
-  await writeFile(path.join(root, '90 검토/large-retry.md'), markdown({ classification_status: 'retry' }, 'x'.repeat(200)));
-  await writeFile(path.join(root, '90 검토/waiting.md'), markdown({ classification_status: 'review' }));
-
-  assert.deepEqual((await workerModule.scanPaths(config)).sort(), [
-    '00 수집함/new.md',
-    '10 노트/large-managed.md',
-    '10 노트/managed.md',
-    '90 검토/approved.md',
-    '90 검토/retrying.md',
-  ]);
+  assert.equal(await queuePublicInput({ config, stateRoot, relativePath: '00 수집함/new.md', source, text }), true);
+  assert.equal(await queuePublicInput({ config, stateRoot, relativePath: '00 수집함/private.md', source, text: markdown({ source, classification_locked: true }) }), false);
+  assert.deepEqual(await workerModule.scanPaths(config, { stateRoot }), ['00 수집함/new.md']);
 });
 
 test('a later scan recovers a note whose watch event was missed', async () => {
   const { root, config } = await fixture();
+  const stateRoot = path.join(root, 'state');
+  const source = 'https://github.com/obsidianmd/obsidian-api';
   const processed = [];
   const worker = workerModule.createWorker({
     config,
+    stateRoot,
     process: async (relativePath) => { processed.push(relativePath); return { status: 'classified' }; },
     watchFactory: () => ({ close() {} }),
     stabilityMs: 0,
   });
   await worker.start();
   await worker.idle();
-  await writeFile(path.join(root, '00 수집함/missed.md'), '# 놓친 이벤트');
+  const text = markdown({ source });
+  await writeFile(path.join(root, '00 수집함/missed.md'), text);
+  await queuePublicInput({ config, stateRoot, relativePath: '00 수집함/missed.md', source, text });
   await worker.scan();
   await worker.idle();
   worker.close();

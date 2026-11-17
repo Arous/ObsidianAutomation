@@ -6,6 +6,7 @@ import {
   copyFile,
   mkdir,
   readFile,
+  realpath,
   readdir,
   rename,
   rm,
@@ -19,6 +20,7 @@ import YAML from 'yaml';
 
 import { parseNote, updateFrontmatter } from './note.js';
 import { resolveSafeVaultPath, validateFolderPath } from './paths.js';
+import { withVaultLock } from './vault-lock.js';
 
 const execFileAsync = promisify(execFile);
 const wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
@@ -54,38 +56,56 @@ export async function moveWithObsidian({
   }
 }
 
-async function createOnly(filePath, value) {
-  try {
-    await writeFile(filePath, YAML.stringify(value), { flag: 'wx' });
-  } catch (error) {
-    if (error.code !== 'EEXIST') throw error;
+export function buildSubjectBases({ taxonomy, basesPath, indexPath }) {
+  if (!taxonomy?.subjectNames || !Array.isArray(taxonomy.subjects)) throw codedError('invalid_taxonomy');
+  validateFolderPath(basesPath);
+  validateFolderPath(indexPath.split('/'));
+  const files = new Map();
+  const navigation = ['# 주제별 찾아보기', ''];
+  for (const { name } of taxonomy.subjects) {
+    validateFolderPath([name], { maxDepth: 1 });
+    const basePath = `${basesPath}/${name}.base`;
+    const base = {
+      filters: { or: [`primary_topic == ${JSON.stringify(name)}`, `secondary_topics.contains(${JSON.stringify(name)})`] },
+      formulas: { role: `if(primary_topic == ${JSON.stringify(name)}, \"대표\", \"연관\")` },
+      properties: {
+        'file.name': { displayName: '노트' },
+        'note.summary': { displayName: '한줄 요약' },
+        'note.resource_form': { displayName: '자료형태' },
+        'formula.role': { displayName: '구분' },
+        'note.secondary_topics': { displayName: '연관 주제' },
+      },
+      views: [{
+        type: 'table',
+        name,
+        order: ['file.name', 'note.summary', 'note.resource_form', 'formula.role', 'note.secondary_topics'],
+      }],
+    };
+    if (files.has(basePath)) throw codedError('destination_exists');
+    files.set(basePath, YAML.stringify(base));
+    navigation.push(`- [[${basePath}|${name}]]`);
   }
+  if (files.has(indexPath)) throw codedError('destination_exists');
+  files.set(indexPath, `${navigation.join('\n')}\n`);
+  return files;
 }
 
-function baseDefinition(name, filter) {
-  return {
-    filters: { and: [filter] },
-    formulas: { folder: 'file.folder' },
-    properties: { 'formula.folder': { displayName: '폴더' }, 'note.verdict': { displayName: '판정' } },
-    views: [{ type: 'table', name }],
-  };
-}
-
-export async function ensureBases({ vaultRoot, basesPath, domains, reviewPath = '90 검토' }) {
-  const directory = await resolveSafeVaultPath(vaultRoot, basesPath);
-  await mkdir(directory, { recursive: true });
-  for (const domain of new Set(domains)) {
-    validateFolderPath([domain], { maxDepth: 1 });
-    validateFolderPath([`${domain}.base`], { maxDepth: 1 });
-    await createOnly(
-      path.join(directory, `${domain}.base`),
-      baseDefinition(domain, `domains.contains(${JSON.stringify(domain)})`),
-    );
+export async function stageSubjectBases({ taxonomy, vaultRoot, stagingRoot, basesPath, indexPath }) {
+  const vault = await realpath(vaultRoot);
+  const staging = await realpath(stagingRoot);
+  const relative = path.relative(vault, staging);
+  if (relative === '' || (!relative.startsWith(`..${path.sep}`) && relative !== '..' && !path.isAbsolute(relative))) throw codedError('unsafe_staging_root');
+  const files = buildSubjectBases({ taxonomy, basesPath, indexPath });
+  for (const name of files.keys()) {
+    const target = await resolveSafeVaultPath(staging, name);
+    if (await exists(target)) throw codedError('destination_exists');
   }
-  await createOnly(
-    path.join(directory, '검토.base'),
-    baseDefinition('검토', `file.inFolder(${JSON.stringify(reviewPath)})`),
-  );
+  for (const [name, contents] of files) {
+    const target = await resolveSafeVaultPath(staging, name);
+    await mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
+    await writeFile(target, contents, { flag: 'wx', mode: 0o600 });
+  }
+  return { count: files.size };
 }
 
 async function exists(filePath) {
@@ -184,6 +204,33 @@ export async function applyTransaction({
   expected = new Map(),
   move,
   moveFile,
+  validate,
+  postApply,
+  rollbackOnFailure = true,
+  subjectMove = false,
+  retainEvidence = false,
+  deferMoveVerification = false,
+  lockRoot,
+  lockTimeout,
+}) {
+  return withVaultLock(vaultRoot, { lockRoot, timeout: lockTimeout, purpose: 'applyTransaction' }, async () => {
+    if (validate) await validate({ vaultRoot, stateRoot, writes, expected, move });
+    return commitTransaction({ vaultRoot, stateRoot, writes, expected, move, moveFile, rollbackOnFailure, postApply, subjectMove, retainEvidence, deferMoveVerification });
+  });
+}
+
+async function commitTransaction({
+  vaultRoot,
+  stateRoot,
+  writes = new Map(),
+  expected = new Map(),
+  move,
+  moveFile,
+  postApply,
+  rollbackOnFailure,
+  subjectMove,
+  retainEvidence,
+  deferMoveVerification,
 }) {
   await requireExpected(vaultRoot, expected);
   if (move) {
@@ -236,6 +283,7 @@ export async function applyTransaction({
   }
 
   const moveEntry = move ? entries.find((entry) => entry.path === move.from) : null;
+  const entriesByPath = new Map(entries.map((entry) => [entry.path, entry]));
 
   const journal = {
     id,
@@ -243,15 +291,17 @@ export async function applyTransaction({
     status: 'pending',
     entries,
     move: move ? { ...move, after_hash: moveEntry.write_hash } : null,
+    subject_move: subjectMove && Boolean(move),
+    retain_evidence: retainEvidence,
   };
   await writeJournal(journalPath, journal);
 
   try {
     for (const [relativePath, content] of writes) {
-      if (expected.has(relativePath)) {
-        await requireExpected(vaultRoot, new Map([[relativePath, expected.get(relativePath)]]));
-      }
       const destination = await resolveSafeVaultPath(vaultRoot, relativePath);
+      const state = await fileState(destination);
+      const entry = entriesByPath.get(relativePath);
+      if (!stateMatches(state, entry.before_exists, entry.before_hash)) throw codedError('stale_transaction');
       await atomicWrite(destination, content);
       const times = preservedTimes.get(relativePath);
       if (times) await utimes(destination, times.atime, times.mtime);
@@ -264,18 +314,30 @@ export async function applyTransaction({
       await (moveFile ?? ((from, to) => rename(path.join(vaultRoot, from), path.join(vaultRoot, to))))(move.from, move.to);
       const movedSource = await fileState(await resolveSafeVaultPath(vaultRoot, move.from));
       const movedDestination = await fileState(await resolveSafeVaultPath(vaultRoot, move.to));
-      if (movedSource.exists || !stateMatches(movedDestination, true, journal.move.after_hash)) {
+      if (movedSource.exists || !movedDestination.exists || (!deferMoveVerification && !stateMatches(movedDestination, true, journal.move.after_hash))) {
         throw codedError('move_verification_failed');
       }
     }
 
+    const verifiedSourceHash = postApply ? await postApply() : null;
+    if (move && deferMoveVerification) {
+      if (!subjectMove || typeof verifiedSourceHash !== 'string' || !/^[a-f0-9]{64}$/u.test(verifiedSourceHash)) throw codedError('move_verification_failed');
+      const source = await fileState(await resolveSafeVaultPath(vaultRoot, move.from));
+      const destination = await fileState(await resolveSafeVaultPath(vaultRoot, move.to));
+      if (source.exists || !stateMatches(destination, true, verifiedSourceHash)) throw codedError('move_verification_failed');
+      journal.move.after_hash = verifiedSourceHash;
+    }
     journal.status = 'committed';
     journal.completed_at = new Date().toISOString();
     await writeJournal(journalPath, journal);
     return id;
   } catch (error) {
+    if (!rollbackOnFailure) {
+      error.transaction_id = id;
+      throw error;
+    }
     try {
-      await restoreTransaction({ vaultRoot, stateRoot, transactionId: id, moveFile });
+      await restoreTransactionLocked({ vaultRoot, stateRoot, transactionId: id, moveFile, rollbackUnmoved: true });
     } catch (rollbackError) {
       error.rollback_error = rollbackError.code ?? 'rollback_failed';
     }
@@ -298,10 +360,30 @@ export async function listTransactions(stateRoot) {
   return journals.sort((a, b) => b.created_at.localeCompare(a.created_at));
 }
 
-export async function restoreTransaction({ vaultRoot, stateRoot, transactionId, moveFile }) {
+export async function restoreTransaction({
+  vaultRoot,
+  stateRoot,
+  transactionId,
+  moveFile,
+  lockRoot,
+  lockTimeout,
+}) {
+  return withVaultLock(vaultRoot, { lockRoot, timeout: lockTimeout, purpose: 'restoreTransaction' }, () => (
+    restoreTransactionLocked({ vaultRoot, stateRoot, transactionId, moveFile })
+  ));
+}
+
+async function restoreTransactionLocked({ vaultRoot, stateRoot, transactionId, moveFile, rollbackUnmoved = false }) {
   validateTransactionId(transactionId);
   const journalPath = path.join(stateRoot, 'transactions', `${transactionId}.json`);
   const journal = JSON.parse(await readFile(journalPath, 'utf8'));
+  if (journal.move) {
+    if (!rollbackUnmoved || journal.status !== 'pending') throw codedError('subject_restore_requires_reconciliation');
+    const source = await fileState(await resolveSafeVaultPath(vaultRoot, journal.move.from));
+    const destination = await fileState(await resolveSafeVaultPath(vaultRoot, journal.move.to));
+    const entry = journal.entries.find((item) => item.path === journal.move.from);
+    if (destination.exists || !entry || (!stateMatches(source, entry.before_exists, entry.before_hash) && !stateMatches(source, true, entry.write_hash))) throw codedError('subject_restore_requires_reconciliation');
+  }
   if (journal.status === 'restored') return;
   if (!['pending', 'committed', 'restoring'].includes(journal.status)) throw codedError('restore_conflict');
 

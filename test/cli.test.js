@@ -1,24 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
 
 import { defaultConfig } from '../src/config.js';
 import * as cli from '../src/cli.js';
 
-const execFileAsync = promisify(execFile);
-
-test('the executable exposes the public command list', async () => {
-  const { stdout } = await execFileAsync(process.execPath, ['bin/obsidian-automation.js', '--help']);
-  assert.match(stdout, /setup/u);
-  assert.match(stdout, /doctor/u);
-  assert.match(stdout, /run-once --dry-run/u);
-  assert.match(stdout, /service install\|uninstall\|status/u);
-  assert.match(stdout, /restore list\|<transaction-id>/u);
-  assert.match(stdout, /taxonomy audit/u);
-  assert.match(stdout, /taxonomy normalize --dry-run/u);
-  assert.match(stdout, /metadata repair --dry-run/u);
-});
 
 test('setup enforces doctor, selected-note dry-run, approval, then service installation', async () => {
   const home = '/Users/test';
@@ -44,6 +29,7 @@ test('setup enforces doctor, selected-note dry-run, approval, then service insta
       } }),
       doctor: async () => { events.push('doctor'); return { ok: true, checks: [] }; },
       prepareDirectories: async () => {},
+      prepareSubjects: async () => {},
       listInbox: async () => ['00 수집함/sample.md'],
       process: async ({ dryRun, relativePath }) => {
         events.push('dry-run');
@@ -75,6 +61,7 @@ test('setup refuses an invalid-note preview that never exercised classification'
       withSecrets: async (value) => value,
       doctor: async () => ({ ok: true, checks: [] }),
       prepareDirectories: async () => {},
+      prepareSubjects: async () => {},
       listInbox: async () => ['00 수집함/invalid.md'],
       process: async () => ({ status: 'dry-run', action: 'review', error: 'invalid_yaml' }),
       install: async () => { installed = true; },
@@ -124,6 +111,7 @@ test('a cancelled setup rerun never replaces the approved live configuration', a
       withSecrets: async (value) => value,
       doctor: async () => ({ ok: true, checks: [] }),
       prepareDirectories: async () => {},
+      prepareSubjects: async () => {},
       listInbox: async () => ['00 수집함/sample.md'],
       process: async () => ({ status: 'dry-run', classification: {} }),
       install: async () => { throw new Error('must not install'); },
@@ -188,88 +176,11 @@ test('restore and service subcommands are routed without touching unrelated stat
   assert.match(output.join('\n'), /running/u);
 });
 
-test('taxonomy and metadata commands route read-only plans and require dry-run for changes', async () => {
-  const calls = [];
-  const output = [];
-  const config = { vault_path: '/vault', paths: { notes: '10 노트', review: '90 검토', bases: '95 베이스' } };
-  const taxonomy = { primaryDomains: new Set(['소프트웨어 공학']) };
-  const deps = {
-    load: async () => config,
-    loadTaxonomy: async () => taxonomy,
-    planMigration: async (request) => {
-      calls.push(request);
-      return { kind: request.kind, generated_at: '2026-09-11T00:00:00.000Z', summary: { changed: 2 } };
-    },
-    writeMigrationReport: async (report) => ({
-      markdown: `/reports/${report.kind}.md`, json: `/reports/${report.kind}.json`,
-    }),
-    reportsRoot: () => '/reports',
-  };
-
-  assert.equal(await cli.runCli(
-    ['taxonomy', 'audit', '--domain', '소프트웨어 공학'], { deps, write: output.push.bind(output) },
-  ), 0);
-  assert.equal(await cli.runCli(
-    ['taxonomy', 'normalize', '--dry-run'], { deps, write: output.push.bind(output) },
-  ), 0);
-  assert.equal(await cli.runCli(
-    ['metadata', 'repair', '--dry-run'], { deps, write: output.push.bind(output) },
-  ), 0);
-  assert.equal(await cli.runCli(
-    ['taxonomy', 'normalize'], { deps, write: output.push.bind(output), writeError: () => {} },
-  ), 2);
-  assert.equal(await cli.runCli(
-    ['metadata', 'repair'], { deps, write: output.push.bind(output), writeError: () => {} },
-  ), 2);
-
-  assert.deepEqual(calls.map(({ kind, domain }) => [kind, domain ?? null]), [
-    ['taxonomy', '소프트웨어 공학'],
-    ['taxonomy', null],
-    ['metadata', null],
-  ]);
-  assert.match(output.join('\n'), /taxonomy\.md/u);
-  assert.match(output.join('\n'), /metadata\.json/u);
-});
-
-test('external metadata preview loads runtime secrets only behind its explicit flag', async () => {
-  const events = [];
-  const config = { vault_path: '/vault', paths: { notes: '10 노트', review: '90 검토', bases: '95 베이스' } };
-  const taxonomy = { primaryDomains: new Set(['소프트웨어 공학']) };
-  const report = { kind: 'metadata', dry_run: true, generated_at: '2026-09-11T00:00:00.000Z', summary: {} };
-  const exitCode = await cli.runCli(['metadata', 'repair', '--dry-run', '--external-preview'], {
-    write: () => {},
-    deps: {
-      load: async () => { throw new Error('secret-free config must not be used'); },
-      loadRuntime: async () => { events.push('runtime'); return config; },
-      loadTaxonomy: async () => taxonomy,
-      planMigration: async () => { events.push('plan'); return report; },
-      addExternalPreviews: async (value) => { assert.equal(value, report); events.push('external'); },
-      writeMigrationReport: async () => { events.push('report'); return { markdown: '/m', json: '/j' }; },
-      reportsRoot: () => '/reports',
-      stateRoot: () => '/state',
-    },
-  });
-
-  assert.equal(exitCode, 0);
-  assert.deepEqual(events, ['runtime', 'plan', 'external', 'report']);
-});
-
-test('external metadata preview writes its report but exits unsuccessfully when a preview fails', async () => {
-  const report = { kind: 'metadata', dry_run: true, generated_at: '2026-09-11T00:00:00.000Z', summary: {} };
-  const events = [];
-  const exitCode = await cli.runCli(['metadata', 'repair', '--dry-run', '--external-preview'], {
-    write: () => {},
-    deps: {
-      loadRuntime: async () => ({ providers: {}, paths: {} }),
-      loadTaxonomy: async () => ({}),
-      planMigration: async () => report,
-      addExternalPreviews: async () => { report.summary.external_preview_failures = 1; },
-      writeMigrationReport: async () => { events.push('report'); return { markdown: '/m', json: '/j' }; },
-      reportsRoot: () => '/reports',
-      stateRoot: () => '/state',
-    },
-  });
-
-  assert.equal(exitCode, 1);
-  assert.deepEqual(events, ['report']);
+test('retired legacy migration commands cannot access configuration or modify the vault', async () => {
+  let loads = 0;
+  for (const argv of [['taxonomy', 'apply'], ['taxonomy', 'consolidate'], ['metadata', 'repair', '--dry-run', '--external-preview']]) {
+    const result = await cli.runCli(argv, { deps: { load: async () => { loads++; throw new Error('unexpected config access'); }, loadRuntime: async () => { loads++; throw new Error('unexpected config access'); } }, write: () => {}, writeError: () => {} });
+    assert.equal(result, 2);
+  }
+  assert.equal(loads, 0);
 });

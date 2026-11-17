@@ -1,21 +1,48 @@
 import { watch } from 'node:fs';
-import { open, readFile, readdir, stat } from 'node:fs/promises';
+import { readdir, stat } from 'node:fs/promises';
 import path from 'node:path';
 
-import { parseNote } from './note.js';
 import { resolveSafeVaultPath } from './paths.js';
+import { stateRoot as defaultStateRoot } from './config.js';
+import { readPublicInput } from './public-input.js';
 
-const pause = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds));
+function abortError() {
+  const error = new Error('stability check aborted');
+  error.name = 'AbortError';
+  error.code = 'aborted';
+  return error;
+}
+
+const isAborted = (error) => error?.name === 'AbortError';
+
+const pause = (milliseconds, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) {
+    reject(abortError());
+    return;
+  }
+  const cancel = () => {
+    clearTimeout(timer);
+    reject(abortError());
+  };
+  const timer = setTimeout(() => {
+    signal?.removeEventListener('abort', cancel);
+    resolve();
+  }, milliseconds);
+  signal?.addEventListener('abort', cancel, { once: true });
+});
 const toPosix = (value) => value.split(path.sep).join('/');
 
 export async function waitForStable(filePath, {
   intervalMs = 2_000,
   statFile = stat,
   delay = pause,
+  signal,
 } = {}) {
+  signal?.throwIfAborted?.();
   let previous = await statFile(filePath);
   for (;;) {
-    await delay(intervalMs);
+    await delay(intervalMs, signal);
+    signal?.throwIfAborted?.();
     const current = await statFile(filePath);
     if (current.size === previous.size && current.mtimeMs === previous.mtimeMs) return;
     previous = current;
@@ -45,61 +72,33 @@ async function walkMarkdown(root, relativeDirectory) {
   return results;
 }
 
-async function readPrefix(filePath, maxBytes) {
-  const handle = await open(filePath, 'r');
+
+async function processable(config, relativePath, stateRoot) {
+  const within = (value, root) => typeof root === 'string' && (value === root || value.startsWith(`${root}/`));
+  const folded = relativePath.normalize('NFC').toLowerCase();
+  if (![config.paths.inbox, config.paths.notes].some((root) => within(relativePath, root))
+    || within(folded, config.paths.review.normalize('NFC').toLowerCase())
+    || (config.local_only_folders ?? []).some((root) => within(folded, root.normalize('NFC').toLowerCase()))) return false;
+  const record = await readPublicInput({ config, stateRoot, relativePath });
+  if (!record) return false;
   try {
-    const buffer = Buffer.alloc(Math.max(1, Math.min(maxBytes, 102_400)));
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    return buffer.subarray(0, bytesRead).toString('utf8');
-  } finally {
-    await handle.close();
-  }
+    const info = await stat(await resolveSafeVaultPath(config.vault_path, relativePath));
+    return info.isFile() && info.size === record.size && info.mtimeMs === record.mtime_ms;
+  } catch { return false; }
 }
 
-async function processable(config, relativePath) {
-  if (relativePath === config.paths.inbox || relativePath.startsWith(`${config.paths.inbox}/`)) return true;
-  const inNotes = relativePath === config.paths.notes || relativePath.startsWith(`${config.paths.notes}/`);
-  const inReview = relativePath === config.paths.review || relativePath.startsWith(`${config.paths.review}/`);
-  let text;
-  try {
-    const filePath = await resolveSafeVaultPath(config.vault_path, relativePath);
-    if ((await stat(filePath)).size > config.max_note_bytes) {
-      return inNotes && /\bclassification_[a-z_]+\s*:/u.test(await readPrefix(filePath, config.max_note_bytes));
-    }
-    text = await readFile(filePath, 'utf8');
-  } catch {
-    return false;
-  }
-  let data;
-  try {
-    data = parseNote(text).data;
-  } catch {
-    return relativePath.startsWith(`${config.paths.notes}/`) && /\bclassification_[a-z_]+\s*:/u.test(text);
-  }
-  if (inNotes) {
-    return data.classification_version != null || data.content_hash != null || data.classification_status != null;
-  }
-  if (inReview) {
-    return ['approved', 'retry', 'retrying'].includes(data.classification_status);
-  }
-  return false;
-}
-
-export async function scanPaths(config) {
-  const groups = await Promise.all([
-    walkMarkdown(config.vault_path, config.paths.inbox),
-    walkMarkdown(config.vault_path, config.paths.notes),
-    walkMarkdown(config.vault_path, config.paths.review),
-  ]);
+export async function scanPaths(config, { stateRoot = defaultStateRoot() } = {}) {
+  const groups = await Promise.all([config.paths.inbox, config.paths.notes].map((root) => walkMarkdown(config.vault_path, root)));
   const paths = [...new Set(groups.flat())];
   const selected = await Promise.all(paths.map(async (relativePath) => (
-    (await processable(config, relativePath)) ? relativePath : null
+    (await processable(config, relativePath, stateRoot)) ? relativePath : null
   )));
   return selected.filter(Boolean);
 }
 
 export function createWorker({
   config,
+  stateRoot = defaultStateRoot(),
   process,
   watchFactory = watch,
   stability = waitForStable,
@@ -112,6 +111,8 @@ export function createWorker({
   const settling = new Set();
   const watchers = [];
   const idleWaiters = [];
+  const activeWaiters = [];
+  const controller = new AbortController();
   let active = false;
   let interval;
   let closed = false;
@@ -121,6 +122,8 @@ export function createWorker({
   }
 
   function notifyIdle() {
+    if (active) return;
+    for (const resolve of activeWaiters.splice(0)) resolve();
     if (!idleNow()) return;
     for (const resolve of idleWaiters.splice(0)) resolve();
   }
@@ -148,14 +151,16 @@ export function createWorker({
     if (closed || settling.has(relativePath) || queued.has(relativePath)) return notifyIdle();
     settling.add(relativePath);
     const absolute = path.join(config.vault_path, relativePath);
-    Promise.resolve(stability(absolute, { intervalMs: stabilityMs }))
+    Promise.resolve(stability(absolute, { intervalMs: stabilityMs, signal: controller.signal }))
       .then(() => {
         if (!closed && !queued.has(relativePath)) {
           queued.add(relativePath);
           queue.push(relativePath);
         }
       })
-      .catch((error) => onError(error, relativePath))
+      .catch((error) => {
+        if (!isAborted(error)) onError(error, relativePath);
+      })
       .finally(() => {
         settling.delete(relativePath);
         if (queue.length) void drain();
@@ -171,17 +176,19 @@ export function createWorker({
     },
 
     async scan() {
-      for (const relativePath of await scanPaths(config)) api.enqueue(relativePath);
+      for (const relativePath of await scanPaths(config, { stateRoot })) api.enqueue(relativePath);
     },
 
     async start() {
+      if (closed) return api;
       for (const relativeDirectory of [config.paths.inbox, config.paths.notes, config.paths.review]) {
         const absoluteDirectory = await resolveSafeVaultPath(config.vault_path, relativeDirectory);
+        if (closed) return api;
         try {
           const watcher = watchFactory(absoluteDirectory, { recursive: true }, (_event, filename) => {
             if (!filename) return void api.scan().catch(onError);
             const relativePath = `${relativeDirectory}/${toPosix(String(filename))}`;
-            void processable(config, relativePath)
+            void processable(config, relativePath, stateRoot)
               .then((yes) => { if (yes) api.enqueue(relativePath); })
               .catch((error) => onError(error, relativePath));
           });
@@ -191,6 +198,7 @@ export function createWorker({
           onError(error, relativeDirectory);
         }
       }
+      if (closed) return api;
       interval = setInterval(() => void api.scan().catch(onError), config.scan_interval_minutes * 60_000);
       interval.unref?.();
       await api.scan();
@@ -204,11 +212,20 @@ export function createWorker({
 
     close() {
       closed = true;
-      if (interval) clearInterval(interval);
+      clearInterval(interval);
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
+      controller.abort();
       for (const watcher of watchers) watcher.close();
       notifyIdle();
+    },
+
+    async closeAndWait() {
+      api.close();
+      queue.length = 0;
+      queued.clear();
+      notifyIdle();
+      if (active) await new Promise((resolve) => activeWaiters.push(resolve));
     },
   };
   return api;

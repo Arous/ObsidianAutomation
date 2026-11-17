@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import YAML from 'yaml';
 
 const FRONTMATTER = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/;
+const BOM = '\uFEFF';
 
 export class NoteError extends Error {
   constructor(code, message = code) {
@@ -11,15 +12,17 @@ export class NoteError extends Error {
 }
 
 export function parseNote(text) {
-  const match = text.match(FRONTMATTER);
-  if (!match && /^---\r?\n/u.test(text)) throw new NoteError('invalid_yaml', 'unterminated frontmatter');
+  const bom = text.startsWith(BOM) ? BOM : '';
+  const source = bom ? text.slice(1) : text;
+  const match = source.match(FRONTMATTER);
+  if (!match && /^---\r?\n/u.test(source)) throw new NoteError('invalid_yaml', 'unterminated frontmatter');
   const document = YAML.parseDocument(match?.[1] ?? '{}');
   if (document.errors.length) throw new NoteError('invalid_yaml', document.errors[0].message);
   const data = document.toJS() ?? {};
   if (Array.isArray(data) || typeof data !== 'object') {
     throw new NoteError('invalid_yaml', 'frontmatter must be a mapping');
   }
-  return { data, body: match ? text.slice(match[0].length) : text, document };
+  return { data, body: match ? source.slice(match[0].length) : source, document, bom };
 }
 
 export function validateNote(text, { maxBytes = 102_400 } = {}) {
@@ -32,7 +35,7 @@ export function validateNote(text, { maxBytes = 102_400 } = {}) {
 export function updateFrontmatter(text, patch) {
   const note = parseNote(text);
   for (const [key, value] of Object.entries(patch)) note.document.set(key, value);
-  return `---\n${String(note.document).trimEnd()}\n---\n${note.body}`;
+  return `${note.bom}---\n${String(note.document).trimEnd()}\n---\n${note.body}`;
 }
 
 export function contentHash(text) {

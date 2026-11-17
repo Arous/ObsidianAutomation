@@ -49,6 +49,7 @@ test('doctor verifies Node, Obsidian CLI/version, Bases, links, Keychain, and lo
 test('doctor reports every failed prerequisite instead of stopping at the first', async () => {
   const { config, vault, registry } = await doctorFixture();
   config.providers.openai.api_key = '';
+  config.providers.fallback = 'local';
   await writeFile(path.join(vault, '.obsidian/core-plugins.json'), JSON.stringify([]));
   await writeFile(path.join(vault, '.obsidian/app.json'), JSON.stringify({ alwaysUpdateLinks: false }));
   const result = await doctorModule.runDoctor(config, {

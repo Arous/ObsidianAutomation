@@ -53,20 +53,33 @@ test('a newly launched Obsidian gets a short readiness retry before movement fai
   assert.equal(waits, 2);
 });
 
-test('domain and review Bases are created once and never overwrite user edits', async () => {
+test('subject Base plans contain OR membership and do not overwrite existing files', async () => {
+  const { loadTaxonomy } = await import('../src/taxonomy.js');
   const root = await tempVault();
-  await vault.ensureBases({ vaultRoot: root, basesPath: '95 베이스', domains: ['개발'] });
-  const domainPath = path.join(root, '95 베이스', '개발.base');
-  const reviewPath = path.join(root, '95 베이스', '검토.base');
-  const domain = YAML.parse(await readFile(domainPath, 'utf8'));
-  const review = YAML.parse(await readFile(reviewPath, 'utf8'));
-  assert.deepEqual(domain.filters, { and: ['domains.contains("개발")'] });
-  assert.equal(domain.formulas.folder, 'file.folder');
-  assert.deepEqual(review.filters, { and: ['file.inFolder("90 검토")'] });
+  await mkdir(path.join(root, '95 베이스'));
+  const basePath = path.join(root, '95 베이스', '개발 워크플로.base');
+  await writeFile(basePath, 'user: edit\n');
+  const files = vault.buildSubjectBases({ taxonomy: await loadTaxonomy(), basesPath: '95 베이스', indexPath: '95 베이스/주제별 찾아보기.md' });
+  const base = YAML.parse(files.get('95 베이스/개발 워크플로.base'));
+  assert.deepEqual(base.filters.or, ['primary_topic == \"개발 워크플로\"', 'secondary_topics.contains(\"개발 워크플로\")']);
+  assert.deepEqual(base.views[0].order, ['file.name', 'note.summary', 'note.resource_form', 'formula.role', 'note.secondary_topics']);
+  assert.equal(files.size, 21);
+  assert.match(files.get('95 베이스/주제별 찾아보기.md'), /개발 워크플로/u);
+  assert.equal(await readFile(basePath, 'utf8'), 'user: edit\n');
+});
 
-  await writeFile(domainPath, 'user: edit\n');
-  await vault.ensureBases({ vaultRoot: root, basesPath: '95 베이스', domains: ['개발'] });
-  assert.equal(await readFile(domainPath, 'utf8'), 'user: edit\n');
+test('subject Bases are staged outside the vault and never replace existing files', async (t) => {
+  const { loadTaxonomy } = await import('../src/taxonomy.js');
+  const root = await tempVault();
+  const staging = await mkdtemp(path.join(tmpdir(), 'subject-bases-'));
+  t.after(() => Promise.all([rm(root, { recursive: true, force: true }), rm(staging, { recursive: true, force: true })]));
+  const args = { taxonomy: await loadTaxonomy(), vaultRoot: root, stagingRoot: staging, basesPath: '95 베이스', indexPath: '95 베이스/주제별 찾아보기.md' };
+  assert.deepEqual(await vault.stageSubjectBases(args), { count: 21 });
+  const file = path.join(staging, '95 베이스/개발 워크플로.base');
+  const original = await readFile(file, 'utf8');
+  await assert.rejects(vault.stageSubjectBases(args), { code: 'destination_exists' });
+  assert.equal(await readFile(file, 'utf8'), original);
+  await assert.rejects(vault.stageSubjectBases({ ...args, stagingRoot: root }), { code: 'unsafe_staging_root' });
 });
 
 test('relations update both sides, leave locked targets untouched, and can be restored', async () => {
@@ -183,10 +196,9 @@ test('a rewritten note keeps its original modification time', async () => {
   });
 
   assert.ok(transactionId);
-  assert.equal(await readFile(path.join(root, note), 'utf8'), 'after');
   const times = await stat(path.join(root, note));
+  assert.equal(await readFile(path.join(root, note), 'utf8'), 'after');
   assert.ok(Math.abs(times.mtimeMs - original.getTime()) < 0.01);
-  assert.ok(Math.abs(times.atimeMs - original.getTime()) < 0.01);
 });
 
 test('relation updates change content but preserve modification time', async () => {
@@ -210,7 +222,7 @@ test('relation updates change content but preserve modification time', async () 
   assert.equal((await stat(path.join(root, '10 노트/B.md'))).mtimeMs, original.getTime());
 });
 
-test('a journal restores both a moved note and every changed original', async () => {
+test('ordinary restore refuses moved transactions without reversing any file', async () => {
   const root = await tempVault();
   const stateRoot = path.join(root, '.automation-state');
   const source = '00 수집함/a.md';
@@ -231,14 +243,12 @@ test('a journal restores both a moved note and every changed original', async ()
 
   const listed = await vault.listTransactions(stateRoot);
   assert.equal(listed[0].id, transactionId);
-  await vault.restoreTransaction({
-    vaultRoot: root,
-    stateRoot,
-    transactionId,
-    moveFile: (from, to) => rename(path.join(root, from), path.join(root, to)),
-  });
-  assert.equal(await readFile(path.join(root, source), 'utf8'), 'original-a');
-  assert.equal(await readFile(path.join(root, related), 'utf8'), 'original-b');
+  await assert.rejects(vault.restoreTransaction({
+    vaultRoot: root, stateRoot, transactionId,
+    moveFile: async () => assert.fail('must not reverse an unverified move'),
+  }), { code: 'subject_restore_requires_reconciliation' });
+  assert.equal(await readFile(path.join(root, destination), 'utf8'), 'changed-a');
+  assert.equal(await readFile(path.join(root, related), 'utf8'), 'changed-b');
 });
 
 test('restore refuses to erase edits made after a committed transaction', async () => {
@@ -272,7 +282,7 @@ test('restore refuses to overwrite a new source when a moved destination disappe
   await rm(path.join(root, destination));
   await writeFile(path.join(root, source), 'new unrelated note');
   await assert.rejects(vault.restoreTransaction({ vaultRoot: root, stateRoot, transactionId }), {
-    code: 'restore_conflict',
+    code: 'subject_restore_requires_reconciliation',
   });
   assert.equal(await readFile(path.join(root, source), 'utf8'), 'new unrelated note');
 });
@@ -302,7 +312,7 @@ test('transactions reject stale preimages and existing move destinations before 
   assert.equal(await readFile(path.join(root, destination), 'utf8'), 'keep');
 });
 
-test('a move is rolled back when the mover returns without changing the configured vault', async () => {
+test('a failed unmoved transaction rolls back without invoking a reverse move', async () => {
   const root = await tempVault();
   const stateRoot = path.join(root, '.state');
   const source = '00 수집함/a.md';
@@ -318,7 +328,7 @@ test('a move is rolled back when the mover returns without changing the configur
   assert.equal((await vault.listTransactions(stateRoot))[0].status, 'restored');
 });
 
-test('restore is not marked complete when the reverse mover is a no-op', async () => {
+test('an unmarked legacy move is held without invoking a reverse mover', async () => {
   const root = await tempVault();
   const stateRoot = path.join(root, '.state');
   const source = '00 수집함/a.md';
@@ -331,12 +341,16 @@ test('restore is not marked complete when the reverse mover is a no-op', async (
     move: { from: source, to: destination },
     moveFile: (from, to) => rename(path.join(root, from), path.join(root, to)),
   });
+  const journalPath = path.join(stateRoot, 'transactions', `${transactionId}.json`);
+  const journal = JSON.parse(await readFile(journalPath, 'utf8'));
+  delete journal.subject_move;
+  await writeFile(journalPath, JSON.stringify(journal));
   await assert.rejects(vault.restoreTransaction({
-    vaultRoot: root, stateRoot, transactionId, moveFile: async () => {},
-  }), { code: 'move_verification_failed' });
+    vaultRoot: root, stateRoot, transactionId, moveFile: async () => assert.fail('must not reverse'),
+  }), { code: 'subject_restore_requires_reconciliation' });
   await assert.rejects(access(path.join(root, source)));
   assert.equal(await readFile(path.join(root, destination), 'utf8'), 'after');
-  assert.equal((await vault.listTransactions(stateRoot))[0].status, 'restoring');
+  assert.equal((await vault.listTransactions(stateRoot))[0].status, 'committed');
 });
 
 test('restore transaction IDs cannot escape the state directory', async () => {

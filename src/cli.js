@@ -1,20 +1,20 @@
-import { mkdir, readFile } from 'node:fs/promises';
+import { mkdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { createInterface } from 'node:readline/promises';
 import { stdin, stdout } from 'node:process';
-import { fileURLToPath } from 'node:url';
 
 import {
   configWithSecrets,
   loadConfig,
   promptOpenAIKey,
   saveConfig,
+  setGitHubToken,
   stateRoot as configStateRoot,
 } from './config.js';
 import { formatDoctor, runDoctor, verifyVaultBinding } from './doctor.js';
 import { pruneRetention, writeLog } from './log.js';
-import { processNote } from './processor.js';
+import { processNote, prepareSubjectDirectories, validateSubjectDirectoryScopes } from './processor.js';
 import {
   installService,
   serviceStatus,
@@ -24,40 +24,46 @@ import {
   listTransactions,
   moveWithObsidian,
   restoreTransaction,
+  stageSubjectBases,
 } from './vault.js';
 import { createWorker, scanPaths } from './worker.js';
 import { resolveSafeVaultPath } from './paths.js';
-import {
-  addExternalPreviews,
-  applyConsolidation,
-  applyVaultMigration,
-  loadExtraDrops,
-  planConsolidation,
-  planVaultMigration,
-  writeMigrationReport,
-} from './migration.js';
 import { loadTaxonomy } from './taxonomy.js';
+import { applySubjectManifest, readApprovedManifest } from './subject-manifest.js';
+import { captureLinkSnapshot, linkSnapshotHash } from './link-audit.js';
 import { applyLinkedNotes, planLinkedNotes } from './linked-notes.js';
+import {
+  clearWorkerParticipant,
+  readNoteFile,
+  runNotePublish,
+  runNoteReviewRetry,
+  runNoteUpdate,
+  writeWorkerParticipant,
+} from './note-update.js';
+import { releaseAbandonedLock, vaultLockPath } from './vault-lock.js';
 import { parseFieldFilter, parseFields, parseLimit, searchNotes } from './note-search.js';
 
-const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
 const HELP = `Obsidian AI 자동 분류 v1
 
 사용법:
   obsidian-automation setup
   obsidian-automation doctor
+  obsidian-automation github-token <token>
   obsidian-automation run-once --dry-run [vault-relative-note.md]
   obsidian-automation service install|uninstall|status
   obsidian-automation restore list|<transaction-id>
-  obsidian-automation taxonomy audit [--domain <name>]
-  obsidian-automation taxonomy normalize --dry-run [--domain <name>]
-  obsidian-automation taxonomy apply [--domain <name>]
-  obsidian-automation taxonomy consolidate [--dry-run] [--extra-drops <file>]
-  obsidian-automation metadata repair --dry-run [--domain <name>] [--external-preview]
+  obsidian-automation subject apply --manifest <private-json> --sha256 <digest>
+  obsidian-automation subject snapshot
+  obsidian-automation subject stage-bases --directory <private-directory>
   obsidian-automation linked-notes plan --source-uri <uri> [--vault-root <path>] [--refresh-remote]
   obsidian-automation linked-notes apply --plan <file> --packet <file> [--dry-run]
+  obsidian-automation note update --path <vault-relative.md> --source <canonical-url> --expected-file <file> --replacement-file <file>
+  obsidian-automation note publish --path <vault-relative.md> --source <canonical-url> --replacement-file <file>
+  obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
   obsidian-automation note search [--field key=value]... [--topic <topic>]... [--tag <tag>]... [--text <query>] [--scope inbox|notes|review|all] [--fields a,b] [--limit <n>] [--json]
+  obsidian-automation lock status [--vault <path>]
+  obsidian-automation lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
 `;
 
 export async function discoverVaults({ home = homedir() } = {}) {
@@ -80,8 +86,8 @@ async function defaultPrepareDirectories(config) {
   )));
 }
 
-async function defaultListInbox(config) {
-  return (await scanPaths(config)).filter((relativePath) => (
+async function defaultListInbox(config, { stateRoot } = {}) {
+  return (await scanPaths(config, { stateRoot })).filter((relativePath) => (
     relativePath === config.paths.inbox || relativePath.startsWith(`${config.paths.inbox}/`)
   ));
 }
@@ -114,7 +120,11 @@ export async function runSetup({
     withSecrets: configWithSecrets,
     doctor: runDoctor,
     prepareDirectories: defaultPrepareDirectories,
+    prepareSubjects: prepareSubjectDirectories,
+    validateSubjectScopes: validateSubjectDirectoryScopes,
     listInbox: defaultListInbox,
+    notePublish: runNotePublish,
+    readNoteFile,
     process: processNote,
     install: (config, diagnosis) => installService({ config, home, doctor: async () => diagnosis }),
     now: () => new Date(),
@@ -131,20 +141,9 @@ export async function runSetup({
     config.vault_name = await question({
       id: 'vault_name', question: 'Obsidian CLI vault 이름', defaultValue: discovered.find((vault) => vault.path === config.vault_path)?.name ?? path.basename(config.vault_path),
     });
-    config.providers.primary = await question({
-      id: 'primary_provider', question: '기본 provider (openai/local)', defaultValue: config.providers.primary,
-    });
-    if (!['openai', 'local'].includes(config.providers.primary)) throw new Error('provider must be openai or local');
-    config.providers.openai.model = await question({
-      id: 'openai_model', question: 'OpenAI 모델', defaultValue: config.providers.openai.model,
-    });
-    config.providers.local.base_url = await question({
-      id: 'local_url', question: '로컬 OpenAI 호환 URL', defaultValue: config.providers.local.base_url,
-    });
-    config.providers.local.model = await question({
-      id: 'local_model', question: '로컬 모델', defaultValue: config.providers.local.model,
-    });
-    config.providers.fallback = config.providers.primary === 'openai' ? 'local' : null;
+    config.providers.primary = 'openai';
+    config.providers.fallback = null;
+    config.providers.openai = { ...config.providers.openai, base_url: 'https://api.openai.com/v1', model: 'gpt-6.1-terra', reasoning_effort: 'high' };
     const folders = await question({
       id: 'local_only_folders',
       question: '로컬 전용 폴더(쉼표 구분, 선택)',
@@ -162,11 +161,22 @@ export async function runSetup({
     write(formatDoctor(diagnosis));
     if (!diagnosis.ok) return 1;
 
+    await d.validateSubjectScopes({ config });
     await d.prepareDirectories(config);
-    const inbox = await d.listInbox(config);
+    await d.prepareSubjects({ config, stateRoot: configStateRoot({ home }) });
+    let inbox = await d.listInbox(config, { stateRoot: configStateRoot({ home }) });
     if (!inbox.length) {
-      write(`${config.paths.inbox}에 dry-run할 Markdown 노트가 없습니다.`);
-      return 1;
+      write('기존 노트는 자동 승인하지 않습니다. 선택한 Vault에 신규 공개 노트를 게시하거나 비워서 취소하세요.');
+      const relativePath = await question({ id: 'publish_path', question: '신규 수집함 노트 경로', defaultValue: '' });
+      if (!relativePath) return 1;
+      const source = await question({ id: 'publish_source', question: '공개 출처 URL', defaultValue: '' });
+      const replacementFile = await question({ id: 'publish_replacement_file', question: '준비한 노트 파일 경로', defaultValue: '' });
+      if (!source || !replacementFile) return 1;
+      const result = await d.notePublish({ config, stateRoot: configStateRoot({ home }), relativePath, source, replacementText: await d.readNoteFile(replacementFile) });
+      write(JSON.stringify(result, null, 2));
+      if (result.status !== 'published') return 1;
+      inbox = await d.listInbox(config, { stateRoot: configStateRoot({ home }) });
+      if (!inbox.includes(relativePath)) return 1;
     }
     const selected = await question({
       id: 'dry_run_note', question: 'Dry-run 노트', defaultValue: inbox[0],
@@ -209,51 +219,139 @@ async function runtimeConfig(home) {
   }
 }
 
+async function readLockState(lockPath) {
+  let present = true;
+  try {
+    await stat(lockPath);
+  } catch (error) {
+    if (error.code === 'ENOENT') present = false;
+    else throw error;
+  }
+  let owner = null;
+  try {
+    const parsed = JSON.parse(await readFile(path.join(lockPath, 'owner.json'), 'utf8'));
+    owner = parsed && typeof parsed === 'object' ? parsed : null;
+  } catch {
+    owner = null;
+  }
+  return { present, owner };
+}
+
 async function workerCommand(config, stateRoot, deps) {
   if (!config.activation_approved_at) {
     const error = new Error('activation_not_approved');
     error.code = 'activation_not_approved';
     throw error;
   }
-  await deps.prune(stateRoot, {
-    backupRetentionDays: config.backup_retention_days,
-    logRetentionDays: config.log_retention_days,
-  });
-  const maintenance = setInterval(() => void deps.prune(stateRoot, {
-    backupRetentionDays: config.backup_retention_days,
-    logRetentionDays: config.log_retention_days,
-  }).catch(() => {}), 6 * 60 * 60 * 1_000);
-  maintenance.unref?.();
 
-  const worker = deps.createWorker({
-    config,
-    process: async (relativePath) => {
-      const started = Date.now();
-      const result = await deps.process({ config, stateRoot, relativePath });
-      await deps.log(stateRoot, 'processed', {
-        path: result.path ?? relativePath,
-        status: result.status,
-        error: result.error,
-        duration_ms: Date.now() - started,
-      }).catch(() => {});
-      return result;
-    },
-    onError: (error, relativePath) => void deps.log(stateRoot, 'worker_error', {
-      path: relativePath,
-      status: 'error',
-      error: error?.code ?? 'worker_error',
-    }).catch(() => {}),
-  });
-  await worker.start();
-  await new Promise((resolve) => {
-    const stop = () => {
-      worker.close();
+  const vaultRoot = config.vault_path;
+  let worker = null;
+  let participantStamped = false;
+  let maintenance = null;
+  let maintenanceJob = null;
+  let stopping = false;
+  let shutdownError = null;
+  let settleInitialization;
+  let settleStopped;
+  const initialization = new Promise((resolve) => { settleInitialization = resolve; });
+  const stopped = new Promise((resolve) => { settleStopped = resolve; });
+  let shutdownPromise = null;
+
+  const releaseParticipation = async () => {
+    if (!participantStamped) return;
+    participantStamped = false;
+    await deps.clearWorkerParticipant({ vaultRoot });
+  };
+
+  const shutdown = () => {
+    shutdownPromise ??= (async () => {
+      await initialization;
       clearInterval(maintenance);
-      resolve();
-    };
-    process.once('SIGTERM', stop);
-    process.once('SIGINT', stop);
-  });
+      if (worker) await worker.closeAndWait();
+      if (maintenanceJob) await maintenanceJob;
+      await releaseParticipation();
+    })();
+    return shutdownPromise;
+  };
+
+  const stop = () => {
+    if (stopping) return;
+    stopping = true;
+    clearInterval(maintenance);
+    try {
+      worker?.close();
+    } catch (error) {
+      shutdownError = error;
+    }
+    shutdown().then(settleStopped, (error) => {
+      shutdownError ??= error;
+      settleStopped();
+    });
+  };
+  const onSignal = () => stop();
+
+  process.on('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+
+  try {
+    try {
+      if (!stopping) {
+        await deps.prune(stateRoot, {
+          backupRetentionDays: config.backup_retention_days,
+          logRetentionDays: config.log_retention_days,
+          vaultRoot,
+        });
+      }
+      if (!stopping) {
+        maintenance = setInterval(() => {
+          if (stopping || maintenanceJob) return;
+          maintenanceJob = deps.prune(stateRoot, {
+            backupRetentionDays: config.backup_retention_days,
+            logRetentionDays: config.log_retention_days,
+            vaultRoot,
+          }).catch(() => {}).finally(() => { maintenanceJob = null; });
+        }, 6 * 60 * 60 * 1_000);
+        maintenance.unref?.();
+        await deps.writeWorkerParticipant({ vaultRoot });
+        participantStamped = true;
+      }
+      if (!stopping) {
+        worker = deps.createWorker({
+          config,
+          stateRoot,
+          process: async (relativePath) => {
+            const started = Date.now();
+            const result = await deps.process({ config, stateRoot, relativePath });
+            await deps.log(stateRoot, 'processed', {
+              path: result.path ?? relativePath,
+              status: result.status,
+              error: result.error,
+              duration_ms: Date.now() - started,
+            }).catch(() => {});
+            return result;
+          },
+          onError: (error, relativePath) => void deps.log(stateRoot, 'worker_error', {
+            path: relativePath,
+            status: 'error',
+            error: error?.code ?? 'worker_error',
+          }).catch(() => {}),
+        });
+        await worker.start();
+      }
+    } finally {
+      settleInitialization();
+    }
+    await stopped;
+    if (shutdownError) throw shutdownError;
+  } catch (error) {
+    stopping = true;
+    await shutdown().catch(() => {});
+    throw error;
+  } finally {
+    clearInterval(maintenance);
+    process.removeListener('SIGTERM', onSignal);
+    process.removeListener('SIGINT', onSignal);
+  }
 }
 
 export async function runCli(argv, {
@@ -265,6 +363,7 @@ export async function runCli(argv, {
   const d = {
     load: () => loadConfig({ home }),
     loadRuntime: () => runtimeConfig(home),
+    setGitHubToken: (token) => setGitHubToken(token),
     stateRoot: () => configStateRoot({ home }),
     doctor: runDoctor,
     process: processNote,
@@ -278,17 +377,18 @@ export async function runCli(argv, {
     prune: pruneRetention,
     log: writeLog,
     loadTaxonomy,
-    planMigration: planVaultMigration,
-    applyMigration: applyVaultMigration,
-    planConsolidation,
-    applyConsolidation,
-    loadExtraDrops,
-    writeMigrationReport,
-    addExternalPreviews,
     planLinkedNotes,
     applyLinkedNotes,
+    readNoteFile,
+    noteUpdate: runNoteUpdate,
+    notePublish: runNotePublish,
+    noteReviewRetry: runNoteReviewRetry,
     searchNotes,
-    reportsRoot: () => path.join(PROJECT_ROOT, 'reports', 'tag-migration'),
+    writeWorkerParticipant,
+    clearWorkerParticipant,
+    vaultLockPath,
+    releaseAbandonedLock,
+    readLockState,
     ...deps,
   };
   const [command = 'help', subcommand, ...rest] = argv;
@@ -298,7 +398,17 @@ export async function runCli(argv, {
       write(HELP);
       return 0;
     }
-    if (command === 'setup') return runSetup({ home, write, deps });
+    if (command === 'setup') return runSetup({ home, write, ask: deps.ask, deps });
+    if (command === 'github-token') {
+      const token = (subcommand ?? '').trim();
+      if (!token) {
+        writeError('github-token <token> 형식이 필요합니다.');
+        return 2;
+      }
+      await d.setGitHubToken(token);
+      write('GitHub token을 Keychain(ObsidianAutomation.GitHub)에 저장했습니다. worker 재시작 후 적용됩니다.');
+      return 0;
+    }
     if (command === 'doctor') {
       const diagnosis = await d.doctor(await d.loadRuntime());
       write(formatDoctor(diagnosis));
@@ -312,7 +422,7 @@ export async function runCli(argv, {
       }
       const config = await d.loadRuntime();
       const selected = args.find((argument) => !argument.startsWith('-'));
-      const paths = selected ? [selected] : await d.scan(config);
+      const paths = selected ? [selected] : await d.scan(config, { stateRoot: d.stateRoot() });
       for (const relativePath of paths) {
         const result = await d.process({
           config,
@@ -355,106 +465,6 @@ export async function runCli(argv, {
           dryRun: options['--dry-run'] === true,
         });
       write(JSON.stringify(result, null, 2));
-      return 0;
-    }
-    if (command === 'taxonomy' || command === 'metadata') {
-      const action = subcommand;
-      const args = rest;
-      const taxonomyCommand = command === 'taxonomy' && ['audit', 'normalize', 'apply', 'consolidate'].includes(action);
-      const metadataCommand = command === 'metadata' && action === 'repair';
-      if (!taxonomyCommand && !metadataCommand) return 2;
-      if ((action === 'normalize' || action === 'repair') && !args.includes('--dry-run')) {
-        writeError(`${command} ${action}는 --dry-run과 함께 사용해야 합니다.`);
-        return 2;
-      }
-      const domainIndex = args.indexOf('--domain');
-      if (domainIndex !== -1 && !args[domainIndex + 1]) return 2;
-      const domain = domainIndex === -1 ? undefined : args[domainIndex + 1];
-      if (action === 'consolidate') {
-        const dropsIndex = args.indexOf('--extra-drops');
-        const extraDropsPath = dropsIndex !== -1 ? args[dropsIndex + 1] : undefined;
-        if (extraDropsPath === '' || (dropsIndex !== -1 && !extraDropsPath)) return 2;
-        if (!args.includes('--dry-run') && !extraDropsPath) {
-          writeError('consolidate 적용에는 검토를 마친 --extra-drops 파일이 필요합니다.');
-          return 2;
-        }
-        const config = await d.load();
-        const taxonomy = await d.loadTaxonomy();
-        const extraDrops = extraDropsPath ? await d.loadExtraDrops(extraDropsPath) : null;
-        if (args.includes('--dry-run')) {
-          const report = await d.planConsolidation({ config, taxonomy, extraDrops });
-          const files = await d.writeMigrationReport(report, { reportsRoot: d.reportsRoot() });
-          write(JSON.stringify({ summary: report.summary, report: files }, null, 2));
-          return 0;
-        }
-        const result = await d.applyConsolidation({ config, taxonomy, stateRoot: d.stateRoot(), extraDrops });
-        write(JSON.stringify(result, null, 2));
-        return 0;
-      }
-      const externalPreview = metadataCommand && args.includes('--external-preview');
-      if (args.includes('--external-preview') && !externalPreview) return 2;
-      const config = externalPreview ? await d.loadRuntime() : await d.load();
-      const taxonomy = await d.loadTaxonomy();
-      if (action === 'apply') {
-        const result = await d.applyMigration({ config, taxonomy, stateRoot: d.stateRoot(), domain });
-        write(JSON.stringify(result, null, 2));
-        return 0;
-      }
-      const report = await d.planMigration({
-        config,
-        taxonomy,
-        kind: command === 'taxonomy' ? 'taxonomy' : 'metadata',
-        domain,
-      });
-      if (externalPreview) await d.addExternalPreviews(report, {
-        config,
-        taxonomy,
-        stateRoot: d.stateRoot(),
-      });
-      const files = await d.writeMigrationReport(report, { reportsRoot: d.reportsRoot() });
-      write(JSON.stringify({ summary: report.summary, report: files }, null, 2));
-      return externalPreview && report.summary.external_preview_failures > 0 ? 1 : 0;
-    }
-    if (command === 'service') {
-      if (subcommand === 'install') {
-        const plistPath = await d.install(await d.loadRuntime());
-        write(plistPath);
-        return 0;
-      }
-      if (subcommand === 'uninstall') {
-        await d.uninstall();
-        write('LaunchAgent를 제거했습니다. 설정·Keychain·vault·백업은 보존됩니다.');
-        return 0;
-      }
-      if (subcommand === 'status') {
-        write(JSON.stringify(await d.status()));
-        return 0;
-      }
-      return 2;
-    }
-    if (command === 'restore') {
-      if (!subcommand) return 2;
-      const config = await d.load();
-      const root = d.stateRoot();
-      if (subcommand === 'list') {
-        for (const transaction of await d.listTransactions(root)) write(JSON.stringify(transaction));
-        return 0;
-      }
-      await d.restore({
-        vaultRoot: config.vault_path,
-        stateRoot: root,
-        transactionId: subcommand,
-        moveFile: async (from, to) => {
-          await verifyVaultBinding(config);
-          await moveWithObsidian({ vaultName: config.vault_name, from, to });
-        },
-      });
-      write(`복원 완료: ${subcommand}`);
-      return 0;
-    }
-    if (command === 'worker') {
-      const config = await d.loadRuntime();
-      await workerCommand(config, d.stateRoot(), d);
       return 0;
     }
     if (command === 'note' && subcommand === 'search') {
@@ -508,10 +518,185 @@ export async function runCli(argv, {
       for (const error of result.errors) write(`! ${error.path}\t${error.code}`);
       return 0;
     }
+    if (command === 'note') {
+      const allowed = {
+        update: new Set(['--path', '--source', '--expected-file', '--replacement-file']),
+        publish: new Set(['--path', '--source', '--replacement-file']),
+        'review-retry': new Set(['--path', '--source', '--expected-file']),
+      }[subcommand];
+      if (!allowed) return 2;
+      const options = {};
+      for (let index = 0; index < rest.length; index += 1) {
+        const flag = rest[index];
+        if (!allowed.has(flag) || Object.hasOwn(options, flag)) return 2;
+        const value = rest[++index];
+        if (!value || value.startsWith('--')) return 2;
+        options[flag] = value;
+      }
+      if (!options['--path'] || !options['--source']) return 2;
+      if (subcommand === 'publish' ? !options['--replacement-file'] : !options['--expected-file']) return 2;
+      if (subcommand === 'update' && !options['--replacement-file']) return 2;
+
+      const config = await d.load();
+      const stateRoot = d.stateRoot();
+      const expectedText = options['--expected-file']
+        ? await d.readNoteFile(options['--expected-file'])
+        : undefined;
+      const shared = {
+        config,
+        stateRoot,
+        relativePath: options['--path'],
+        source: options['--source'],
+      };
+      const result = subcommand === 'update'
+        ? await d.noteUpdate({
+          ...shared,
+          expectedText,
+          replacementText: await d.readNoteFile(options['--replacement-file']),
+        })
+        : subcommand === 'publish'
+          ? await d.notePublish({
+            ...shared,
+            replacementText: await d.readNoteFile(options['--replacement-file']),
+          })
+          : await d.noteReviewRetry({ ...shared, expectedText });
+      write(JSON.stringify(result, null, 2));
+      return result.status === 'held' ? 1 : 0;
+    }
+    if (command === 'lock') {
+      if (!['status', 'release'].includes(subcommand)) return 2;
+      const allowed = new Set(['--vault', '--owner-token', '--owner-none', '--confirm-process-stopped']);
+      const options = {};
+      for (let index = 0; index < rest.length; index += 1) {
+        const flag = rest[index];
+        if (!allowed.has(flag) || Object.hasOwn(options, flag)) return 2;
+        if (flag === '--owner-none' || flag === '--confirm-process-stopped') {
+          options[flag] = true;
+          continue;
+        }
+        const value = rest[++index];
+        if (!value || value.startsWith('--')) return 2;
+        options[flag] = value;
+      }
+      if (subcommand === 'status' && rest.length) {
+        if (Object.keys(options).some((flag) => flag !== '--vault')) return 2;
+      }
+
+      const config = options['--vault'] ? null : await d.load();
+      const vaultRoot = options['--vault'] ?? config.vault_path;
+      const lockPath = await d.vaultLockPath(vaultRoot);
+      const state = await d.readLockState(lockPath);
+
+      if (subcommand === 'status') {
+        write(JSON.stringify({ lock: lockPath, present: state.present, owner: state.owner }, null, 2));
+        return 0;
+      }
+
+      if (!options['--confirm-process-stopped']) {
+        writeError('lock release requires --confirm-process-stopped after verifying the recorded owner process is stopped');
+        return 2;
+      }
+      const hasToken = Object.hasOwn(options, '--owner-token');
+      const hasNone = options['--owner-none'] === true;
+      if (hasToken === hasNone) {
+        writeError('lock release needs exactly one of --owner-token <uuid> or --owner-none');
+        return 2;
+      }
+      if (hasToken && (!/^[a-z0-9-]{1,160}$/iu.test(options['--owner-token']))) return 2;
+      const ownerToken = hasToken ? options['--owner-token'] : null;
+      await d.releaseAbandonedLock({ vaultRoot, ownerToken });
+      write(JSON.stringify({ lock: lockPath, released: true, owner: state.owner }, null, 2));
+      return 0;
+    }
+    if (command === 'subject' && subcommand === 'snapshot') {
+      if (rest.length) return 2;
+      const config = await d.load();
+      await verifyVaultBinding(config);
+      const snapshot = await captureLinkSnapshot({ vaultName: config.vault_name });
+      write(JSON.stringify({ sha256: linkSnapshotHash(snapshot), files: snapshot.length }));
+      return 0;
+    }
+    if (command === 'subject' && subcommand === 'stage-bases') {
+      if (rest.length !== 2 || rest[0] !== '--directory') return 2;
+      const config = await d.load();
+      const result = await stageSubjectBases({ taxonomy: await d.loadTaxonomy(), vaultRoot: config.vault_path, stagingRoot: rest[1], basesPath: config.paths.bases, indexPath: `${config.paths.bases}/주제별 찾아보기.md` });
+      write(JSON.stringify(result));
+      return 0;
+    }
+    if (command === 'subject' && subcommand === 'apply') {
+      if (rest.length !== 4 || rest[0] !== '--manifest' || rest[2] !== '--sha256') return 2;
+      const manifest = await readApprovedManifest(rest[1], rest[3]);
+      const result = await applySubjectManifest({ config: await d.load(), stateRoot: d.stateRoot(), manifest, manifestDigest: rest[3] });
+      write(JSON.stringify(result, null, 2));
+      return result.status === 'applied' ? 0 : 1;
+    }
+    if (command === 'service') {
+      if (subcommand === 'install') {
+        const plistPath = await d.install(await d.loadRuntime());
+        write(plistPath);
+        return 0;
+      }
+      if (subcommand === 'uninstall') {
+        await d.uninstall();
+        write('LaunchAgent를 제거했습니다. 설정·Keychain·vault·백업은 보존됩니다.');
+        return 0;
+      }
+      if (subcommand === 'status') {
+        write(JSON.stringify(await d.status()));
+        return 0;
+      }
+      return 2;
+    }
+    if (command === 'restore') {
+      if (!subcommand) return 2;
+      const config = await d.load();
+      const root = d.stateRoot();
+      if (subcommand === 'list') {
+        for (const transaction of await d.listTransactions(root)) write(JSON.stringify(transaction));
+        return 0;
+      }
+      await d.restore({
+        vaultRoot: config.vault_path,
+        stateRoot: root,
+        transactionId: subcommand,
+        moveFile: async (from, to) => {
+          await verifyVaultBinding(config);
+          await moveWithObsidian({ vaultName: config.vault_name, from, to });
+        },
+      });
+      write(`복원 완료: ${subcommand}`);
+      return 0;
+    }
+    if (command === 'worker') {
+      const config = await d.loadRuntime();
+      await workerCommand(config, d.stateRoot(), d);
+      return 0;
+    }
     writeError(HELP);
     return 2;
   } catch (error) {
     writeError(error?.code ?? error?.message ?? 'failed');
+    if (error?.code === 'lock_busy') {
+      const recovery = error.owner_token
+        ? `lock release --owner-token ${error.owner_token}`
+        : 'lock release --owner-none';
+      writeError(JSON.stringify({
+        lock: error.lock,
+        owner: error.owner,
+        owner_token: error.owner_token,
+        waited_ms: error.waited_ms,
+        hint: `verify the recorded owner process is stopped, then run: obsidian-automation ${recovery} --confirm-process-stopped`,
+      }));
+    } else if (error?.code === 'lock_guard_busy') {
+      writeError(JSON.stringify({
+        guard: error.guard,
+        lock: error.lock,
+        waited_ms: error.waited_ms,
+        hint: 'Stop every participating writer before manually removing the guard directory.',
+      }));
+    } else if (error?.detail) {
+      writeError(`detail: ${error.detail}`);
+    }
     return 1;
   }
 }

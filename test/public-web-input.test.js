@@ -1,0 +1,416 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import dns from 'node:dns/promises';
+import https from 'node:https';
+import { PassThrough } from 'node:stream';
+import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { defaultConfig, stateRoot as configStateRoot } from '../src/config.js';
+import { runNotePublish, runNoteUpdate } from '../src/note-update.js';
+import { processNote } from '../src/processor.js';
+import { fetchVerifiedPublicInput } from '../src/public-input.js';
+import { runCli, runSetup } from '../src/cli.js';
+import { applyTransaction } from '../src/vault.js';
+
+test('a new public website note is eligible for independently verified public classification', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'public-site-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const vault = path.join(root, 'vault'), stateRoot = path.join(root, 'state');
+  const config = { ...defaultConfig({ home: root }), vault_path: vault, local_only_folders: [] };
+  for (const name of ['00 수집함', '10 노트', '90 검토']) await mkdir(path.join(vault, name), { recursive: true });
+  const source = 'https://public.example.com/articles/example';
+  const result = await runNotePublish({ config, stateRoot, relativePath: '00 수집함/example.md', source,
+    replacementText: `---\nsource: ${source}\ncreated: 2025-01-01\n---\nPRIVATE_LOCAL_BODY\n`,
+    activation: async () => ({ active: false }), apply: (options) => applyTransaction({ ...options, lockRoot: path.join(root, 'locks') }) });
+  assert.equal(result.classification_input, 'queued');
+});
+
+function website(t, pages, { addresses = [{ address: '93.184.216.34', family: 4 }] } = {}) {
+  const requests = [];
+  t.mock.method(dns, 'lookup', async () => addresses);
+  t.mock.method(https, 'request', (url, options, callback) => {
+    requests.push({ url: url.href, headers: options.headers });
+    const request = new EventEmitter();
+    request.end = () => process.nextTick(() => {
+      const fixture = pages[url.pathname] ?? { status: 404, body: '' };
+      const response = new PassThrough();
+      response.statusCode = fixture.status ?? 200;
+      response.headers = { 'content-type': fixture.type ?? 'text/html; charset=utf-8', ...fixture.headers };
+      callback(response);
+      response.end(fixture.body);
+    });
+    request.destroy = () => request.emit('error', new Error('destroyed'));
+    return request;
+  });
+  return requests;
+}
+
+test('publish and update classify independently fetched website text without local or candidate metadata', async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), 'website-consumer-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const vault = path.join(base, 'vault'), stateRoot = path.join(base, 'state');
+  const config = { ...defaultConfig({ home: base }), vault_path: vault, local_only_folders: [],
+    providers: { primary: 'openai', fallback: null, openai: { base_url: 'https://api.openai.com/v1', model: 'gpt-6.1-terra', reasoning_effort: 'high', api_key: 'fixture' } } };
+  for (const dir of ['00 수집함', '10 노트', '90 검토']) await mkdir(path.join(vault, dir), { recursive: true });
+  const candidate = '---\ntitle: PRIVATE_CANDIDATE_TITLE\nsummary: PRIVATE_CANDIDATE_SUMMARY\ntags: [PRIVATE_CANDIDATE_TAG]\n---\nPRIVATE_CANDIDATE_BODY\n';
+  await writeFile(path.join(vault, '10 노트', 'PRIVATE_CANDIDATE_NAME.md'), candidate);
+  const source = 'https://public.example.com/article';
+  const original = `---\nsource: ${source}\ncreated: 2025-01-01\nsource_title: PRIVATE_TITLE\nseed: PRIVATE_SEED\n---\nPRIVATE_BODY\n`;
+  const updated = original.replace('PRIVATE_BODY', 'PRIVATE_UPDATED_BODY');
+  const shared = { config, stateRoot, source, relativePath: '00 수집함/new.md', activation: async () => ({ active: false }),
+    apply: (options) => applyTransaction({ ...options, lockRoot: path.join(base, 'locks') }) };
+  assert.equal((await runNotePublish({ ...shared, replacementText: original })).classification_input, 'queued');
+  assert.equal((await runNoteUpdate({ ...shared, expectedText: original, replacementText: updated })).classification_input, 'queued');
+  const requests = website(t, {
+    '/article': { body: '<html><body>PUBLIC_REMOTE_PROJECTION<details><summary>Visible</summary>PRIVATE_CLOSED_TOKEN</details><div hidden>PRIVATE_HIDDEN_TOKEN</div></body></html>' },
+    '/': { body: '<html><body><a href=\"/article\">Article</a></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  let prompt;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    prompt = options.body;
+    return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ primary_topic: '개발 워크플로', secondary_topics: [], summary: '공개 근거', resource_form: '글', taxonomy_version: 'subject-v2' }) } }] }) };
+  });
+  const result = await processNote({ config, stateRoot, relativePath: shared.relativePath, dryRun: true });
+  assert.equal(result.status, 'dry-run');
+  assert.match(prompt, /PUBLIC_REMOTE_PROJECTION/u);
+  for (const secret of ['PRIVATE_TITLE', 'PRIVATE_SEED', 'PRIVATE_UPDATED_BODY', 'PRIVATE_CANDIDATE', 'PRIVATE_CLOSED_TOKEN', 'PRIVATE_HIDDEN_TOKEN']) assert.equal(prompt.includes(secret), false);
+  for (const request of requests) {
+    assert.equal(Object.hasOwn(request.headers, 'authorization'), false);
+    assert.equal(Object.hasOwn(request.headers, 'cookie'), false);
+  }
+  assert.equal(await readFile(path.join(vault, shared.relativePath), 'utf8'), updated);
+  assert.equal(await readFile(path.join(vault, '10 노트', 'PRIVATE_CANDIDATE_NAME.md'), 'utf8'), candidate);
+});
+
+test('private network addresses are held before provider input', async (t) => {
+  const requests = website(t, {}, { addresses: [{ address: '127.0.0.1', family: 4 }] });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/'), { code: 'public_source_unverifiable' });
+  assert.equal(requests.length, 0);
+});
+
+test('undiscoverable or noindex website paths are held', async (t) => {
+  website(t, {
+    '/undiscoverable': { body: '<html><body>PUBLIC_BUT_UNLISTED</body></html>' },
+    '/noindex': { body: '<html><head><meta name=\"robots\" content=\"noindex\"></head><body>NOINDEX</body></html>' },
+    '/': { body: '<html><body>Home<a href="/noindex">article</a><div hidden><a href="/undiscoverable">unlisted</a></div></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/undiscoverable'), { code: 'public_source_unverifiable' });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/noindex'), { code: 'public_source_unverifiable' });
+});
+
+test('hidden document roots cannot disclose body text or authorize linked requests', async (t) => {
+  for (const opener of ['<html hidden><body>', '<html><body hidden>', '<html aria-hidden="true"><body>', '<html><body popover>']) {
+    await t.test(opener, async (t) => {
+      const requests = website(t, {
+        '/': { body: `${opener}<a href="/unlisted">PRIVATE_LINK</a>PRIVATE_BODY</body></html>` },
+        '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+        '/unlisted': { body: '<html><body>UNLISTED</body></html>' },
+      });
+      await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/unlisted'), { code: 'public_source_unverifiable' });
+      assert.equal(requests.some((request) => new URL(request.url).pathname === '/unlisted'), false);
+      await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/'), { code: 'public_source_unverifiable' });
+    });
+  }
+});
+
+test('site sitemap makes an otherwise unlinked public article discoverable', async (t) => {
+  website(t, {
+    '/article': { body: '<html><body>SITEMAP_PUBLIC_TEXT</body></html>' },
+    '/': { body: '<html><body>Home</body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\nSitemap: https://public.example.com/sitemap.xml\n' },
+    '/sitemap.xml': { type: 'application/xml', body: '<urlset><url><loc>https://public.example.com/article</loc></url></urlset>' },
+  });
+  const evidence = await fetchVerifiedPublicInput('https://public.example.com/article');
+  assert.equal(evidence.provenance.discovery, 'site-sitemap');
+  assert.equal(evidence.text, 'SITEMAP_PUBLIC_TEXT');
+});
+
+test('redirects to a private endpoint and token-bearing source URLs are held', async (t) => {
+  const requests = website(t, {
+    '/': { status: 302, headers: { location: 'https://127.0.0.1/internal' }, body: '' },
+  });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/'), { code: 'public_source_unverifiable' });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/?token=secret'), { code: 'public_source_unverifiable' });
+  assert.equal(requests.length, 1);
+});
+
+test('a script-only public page uses the publisher description rather than scripts', async (t) => {
+  website(t, {
+    '/': { body: '<html><head><meta name=\"description\" content=\"PUBLIC_DESCRIPTION\"></head><body><script>PRIVATE_SCRIPT</script></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  const evidence = await fetchVerifiedPublicInput('https://public.example.com/');
+  assert.equal(evidence.text, 'PUBLIC_DESCRIPTION');
+});
+
+test('CSS-hidden link does not authorize requesting an otherwise undisclosed path', async (t) => {
+  const requests = website(t, {
+    '/': { body: '<html><head><style>.secret{display:none}</style></head><body><a class="secret" href="/private">x</a></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+    '/private': { body: '<html><body>PRIVATE_REMOTE_TEXT</body></html>' },
+  });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/private'), { code: 'public_source_unverifiable' });
+  assert.equal(requests.some((request) => new URL(request.url).pathname === '/private'), false);
+});
+
+test('stylesheet-hidden content is not sent as a visible public projection', async (t) => {
+  website(t, {
+    '/': { body: '<html><head><link rel="stylesheet" href="/site.css"><meta name="description" content="PUBLISHER_DESCRIPTION"></head><body><div class="secret">PRIVATE_REMOTE_TEXT</div></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  const evidence = await fetchVerifiedPublicInput('https://public.example.com/');
+  assert.equal(evidence.text, 'PUBLISHER_DESCRIPTION');
+});
+
+test('closed details do not disclose content or authorize links; open details and summary do', async (t) => {
+  const requests = website(t, {
+    '/': { body: '<html><body>VISIBLE<details><summary><a href="/summary">SUMMARY</a></summary>SECRET<a href="/closed">CLOSED</a><details open><summary>NESTED</summary>NESTED_SECRET</details></details><details open><summary>OPEN_SUMMARY</summary>OPEN_TEXT<a href="/open">OPEN_LINK</a></details></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+    '/closed': { body: '<html><body>NOT_DISCLOSED</body></html>' },
+    '/open': { body: '<html><body>OPEN_ARTICLE</body></html>' },
+    '/summary': { body: '<html><body>SUMMARY_ARTICLE</body></html>' },
+  });
+  const root = await fetchVerifiedPublicInput('https://public.example.com/');
+  assert.match(root.text, /VISIBLE.*SUMMARY.*OPEN_TEXT/u);
+  assert.doesNotMatch(root.text, /SECRET|CLOSED|NESTED/u);
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/closed'), { code: 'public_source_unverifiable' });
+  assert.equal(requests.some(({ url }) => new URL(url).pathname === '/closed'), false);
+  assert.equal((await fetchVerifiedPublicInput('https://public.example.com/open')).text, 'OPEN_ARTICLE');
+  assert.equal((await fetchVerifiedPublicInput('https://public.example.com/summary')).text, 'SUMMARY_ARTICLE');
+});
+
+test('closed native containers and ambiguous base URLs do not disclose targets', async (t) => {
+  const requests = website(t, {
+    '/': { body: '<html><head><base href="https://other.example.com/"></head><body><dialog>PRIVATE_DIALOG<a href="/dialog">x</a></dialog><div popover>PRIVATE_POPOVER</div><a href="/base-target">base link</a></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+    '/base-target': { body: '<html><body>NOT_DISCLOSED</body></html>' },
+  });
+  const root = await fetchVerifiedPublicInput('https://public.example.com/');
+  assert.doesNotMatch(root.text, /PRIVATE_DIALOG|PRIVATE_POPOVER/u);
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/base-target'), { code: 'public_source_unverifiable' });
+  assert.equal(requests.some(({ url }) => new URL(url).pathname === '/base-target'), false);
+});
+
+test('unresolved static markup uses publisher description and sitemap', async (t) => {
+  website(t, {
+    '/': { body: '<html><head><meta name="description" content="PUBLISHER"></head><body><details name="group" open><summary>More</summary>UNRESOLVED</details></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'Sitemap: https://public.example.com/sitemap.xml\n' },
+    '/sitemap.xml': { type: 'application/xml', body: '<urlset><url><loc>https://public.example.com/article</loc></url></urlset>' },
+    '/article': { body: '<html><body>SITEMAP_ARTICLE</body></html>' },
+  });
+  assert.equal((await fetchVerifiedPublicInput('https://public.example.com/')).text, 'PUBLISHER');
+  const evidence = await fetchVerifiedPublicInput('https://public.example.com/article');
+  assert.equal(evidence.provenance.discovery, 'site-sitemap');
+  assert.equal(evidence.text, 'SITEMAP_ARTICLE');
+});
+
+test('setup previews a newly published public source through the actual processor', async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), 'setup-public-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const vault = path.join(base, 'vault'), stateRoot = configStateRoot({ home: base });
+  const config = { ...defaultConfig({ home: base }), vault_path: vault, vault_name: 'fixture', local_only_folders: [] };
+  for (const dir of Object.values(config.paths)) await mkdir(path.join(vault, dir), { recursive: true });
+  const source = 'https://public.example.com/';
+  const text = `---\nsource: ${source}\ncreated: 2025-01-01\n---\nPRIVATE_SETUP_BODY\n`;
+  await runNotePublish({ config, stateRoot, relativePath: '00 수집함/setup.md', source, replacementText: text,
+    activation: async () => ({ active: false }), apply: (options) => applyTransaction({ ...options, lockRoot: path.join(base, 'locks') }) });
+  website(t, {
+    '/': { body: '<html><body>PUBLIC_SETUP_PROJECTION</body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    const request = JSON.parse(options.body);
+    assert.equal(request.model, 'gpt-6.1-terra');
+    assert.equal(request.reasoning_effort, 'high');
+    assert.equal(options.body.includes('PRIVATE_SETUP_BODY'), false);
+    calls++;
+    return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ primary_topic: '개발 워크플로', secondary_topics: [], summary: '공개 근거', resource_form: '글', taxonomy_version: 'subject-v2' }) } }] }) };
+  });
+  const result = await runSetup({ home: base, ask: async ({ defaultValue }) => defaultValue, write: () => {},
+    deps: { load: async () => config, discover: async () => [], promptKey: async () => {}, withSecrets: async (value) => ({ ...value, providers: { ...value.providers, openai: { ...value.providers.openai, api_key: 'fixture' } } }), doctor: async () => ({ ok: true, checks: [] }) } });
+  assert.equal(result, 0);
+  assert.equal(calls, 1);
+  assert.equal(await readFile(path.join(vault, '00 수집함/setup.md'), 'utf8'), text);
+});
+
+test('first setup publishes to the selected unsaved vault, previews, and cancels without saving activation', async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), 'setup-first-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const vault = path.join(base, 'selected-vault');
+  await mkdir(vault);
+  const replacement = path.join(base, 'publication.md');
+  const source = 'https://public.example.com/';
+  const text = `---\nsource: ${source}\ncreated: 2025-01-01\n---\nPRIVATE_FIRST_SETUP\n`;
+  await writeFile(replacement, text);
+  website(t, {
+    '/': { body: '<html><body>PUBLIC_SETUP</body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    calls++;
+    assert.equal(options.body.includes('PRIVATE_FIRST_SETUP'), false);
+    return { ok: true, json: async () => ({ choices: [{ message: { content: JSON.stringify({ primary_topic: '개발 워크플로', secondary_topics: [], summary: '공개', resource_form: '글', taxonomy_version: 'subject-v2' }) } }] }) };
+  });
+  const answers = { vault_path: vault, vault_name: 'selected-vault', publish_path: '00 수집함/new.md', publish_source: source, publish_replacement_file: replacement, approve_install: 'no' };
+  const result = await runCli(['setup'], { home: base, write: () => {}, deps: {
+    ask: async ({ id, defaultValue }) => answers[id] ?? defaultValue,
+    discover: async () => [], promptKey: async () => {}, doctor: async () => ({ ok: true, checks: [] }),
+    withSecrets: async (value) => ({ ...value, providers: { ...value.providers, openai: { ...value.providers.openai, api_key: 'fixture' } } }),
+    notePublish: (options) => runNotePublish({ ...options, activation: async () => ({ active: false }) }),
+  } });
+  assert.equal(result, 0);
+  assert.equal(calls, 1);
+  assert.equal(await readFile(path.join(vault, '00 수집함/new.md'), 'utf8'), text);
+  await assert.rejects(readFile(path.join(configStateRoot({ home: base }), 'config.json')), { code: 'ENOENT' });
+});
+
+test('setup does not authorize an existing inbox note without publication lineage', async (t) => {
+  const base = await mkdtemp(path.join(tmpdir(), 'setup-legacy-'));
+  t.after(() => rm(base, { recursive: true, force: true }));
+  const vault = path.join(base, 'vault');
+  const config = { ...defaultConfig({ home: base }), vault_path: vault, vault_name: 'fixture', local_only_folders: [] };
+  for (const dir of Object.values(config.paths)) await mkdir(path.join(vault, dir), { recursive: true });
+  const text = '---\nsource: https://public.example.com/\ncreated: 2025-01-01\n---\nPRIVATE_EXISTING_BODY\n';
+  await writeFile(path.join(vault, '00 수집함/legacy.md'), text);
+  let calls = 0;
+  t.mock.method(globalThis, 'fetch', async () => { calls++; throw new Error('unexpected provider call'); });
+  const result = await runSetup({ home: base, ask: async ({ defaultValue }) => defaultValue, write: () => {},
+    deps: { load: async () => config, discover: async () => [], promptKey: async () => {}, withSecrets: async (value) => value, doctor: async () => ({ ok: true, checks: [] }) } });
+  assert.equal(result, 1);
+  assert.equal(calls, 0);
+  assert.equal(await readFile(path.join(vault, '00 수집함/legacy.md'), 'utf8'), text);
+});
+
+function githubFixture(t) {
+  const seen = [];
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url, options = {}) => {
+    seen.push({ url: String(url), headers: { ...(options.headers ?? {}) } });
+    if (String(url).endsWith('/readme')) {
+      const content = Buffer.from('# Fixture\n\nREADME_BODY_TEXT\n').toString('base64');
+      return { ok: true, text: async () => JSON.stringify({ encoding: 'base64', content, sha: 'a'.repeat(40) }) };
+    }
+    return { ok: true, text: async () => JSON.stringify({ private: false, visibility: 'public', full_name: 'Owner/Repo' }) };
+  };
+  t.after(() => { globalThis.fetch = savedFetch; });
+  return seen;
+}
+
+test('a configured GitHub token authenticates only the repository verification requests', async (t) => {
+  const seen = githubFixture(t);
+  const evidence = await fetchVerifiedPublicInput('https://github.com/Owner/Repo', { token: 'ghp_fixture' });
+  assert.match(evidence.text, /README_BODY_TEXT/u);
+  assert.equal(seen.length, 2);
+  for (const request of seen) {
+    assert.equal(request.headers.authorization, 'Bearer ghp_fixture');
+    assert.equal(request.url.startsWith('https://api.github.com/repos/Owner/Repo'), true);
+  }
+});
+
+test('an unauthenticated GitHub read sends no authorization header', async (t) => {
+  const seen = githubFixture(t);
+  await fetchVerifiedPublicInput('https://github.com/Owner/Repo');
+  assert.equal(seen.length, 2);
+  for (const request of seen) assert.equal(Object.hasOwn(request.headers, 'authorization'), false);
+});
+
+test('presentation-only markup still yields classification text', async (t) => {
+  const styled = `<html><body><div style="color:red" onclick="track()">${'STYLED_PUBLIC_TEXT '.repeat(20)}</div>`
+    + '<script>var tracked = 1;</script><table><tr><td>TABLE_CELL_TEXT</td></tr></table>'
+    + '<div hidden>HIDDEN_INSIDE_STYLED</div></body></html>';
+  website(t, {
+    '/styled': { body: styled },
+    '/': { body: '<html><body><a href="/styled">styled</a></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  const evidence = await fetchVerifiedPublicInput('https://public.example.com/styled');
+  assert.match(evidence.text, /STYLED_PUBLIC_TEXT/u);
+  assert.match(evidence.text, /TABLE_CELL_TEXT/u);
+  assert.equal(evidence.text.includes('var tracked'), false);
+  assert.equal(evidence.text.includes('HIDDEN_INSIDE_STYLED'), false);
+});
+
+test('a visible link inside presentation-only markup still authorizes its path', async (t) => {
+  website(t, {
+    '/styled-article': { body: `<html><body><div style="color:red">${'ARTICLE_PUBLIC_TEXT '.repeat(20)}</div></body></html>` },
+    '/': { body: '<html><body><nav style="display:flex"><a href="/styled-article">article</a></nav></body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  const evidence = await fetchVerifiedPublicInput('https://public.example.com/styled-article');
+  assert.match(evidence.text, /ARTICLE_PUBLIC_TEXT/u);
+});
+
+test('a GitHub blob URL verifies the pinned file instead of the repository readme', async (t) => {
+  const seen = [];
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    seen.push(String(url));
+    if (String(url).includes('/contents/')) {
+      return { ok: true, text: async () => JSON.stringify({
+        type: 'file', encoding: 'base64', sha: 'b'.repeat(40),
+        content: Buffer.from('# Feature flags\n\nBLOB_FILE_BODY\n').toString('base64'),
+      }) };
+    }
+    return { ok: true, text: async () => JSON.stringify({ private: false, visibility: 'public', full_name: 'Owner/Repo' }) };
+  };
+  t.after(() => { globalThis.fetch = savedFetch; });
+
+  const evidence = await fetchVerifiedPublicInput('https://github.com/Owner/Repo/blob/main/docs/flags.md');
+  assert.match(evidence.text, /BLOB_FILE_BODY/u);
+  assert.equal(evidence.provenance.kind, 'github-public-file');
+  assert.equal(evidence.provenance.path, 'docs/flags.md');
+  assert.equal(seen.length, 2);
+  assert.match(seen[1], /\/contents\/docs\/flags\.md\?ref=main$/u);
+});
+
+test('a blob URL with a traversing path is not treated as a repository file', async (t) => {
+  const savedFetch = globalThis.fetch;
+  let calls = 0;
+  globalThis.fetch = async () => { calls += 1; throw new Error('unexpected'); };
+  t.after(() => { globalThis.fetch = savedFetch; });
+  await assert.rejects(fetchVerifiedPublicInput('https://github.com/Owner/Repo/blob/main/../secret.md'), { code: 'public_source_unverifiable' });
+  assert.equal(calls, 0);
+});
+
+test('a large public README is truncated for classification instead of rejected', async (t) => {
+  const body = `# Huge\n\n${'X'.repeat(200_000)}\n`;
+  const savedFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => (String(url).endsWith('/readme')
+    ? { ok: true, text: async () => JSON.stringify({ encoding: 'base64', content: Buffer.from(body).toString('base64'), sha: 'c'.repeat(40) }) }
+    : { ok: true, text: async () => JSON.stringify({ private: false, visibility: 'public', full_name: 'Owner/Repo' }) });
+  t.after(() => { globalThis.fetch = savedFetch; });
+  const evidence = await fetchVerifiedPublicInput('https://github.com/Owner/Repo');
+  assert.equal(evidence.text.length, 40_000);
+});
+
+test('an arXiv abstract URL is verified through the publisher Atom API', async (t) => {
+  const seen = [];
+  const entry = `<entry><id>http://arxiv.org/abs/2606.14885v1</id>
+    <title>Dr-DCI: Scaling Direct Corpus Interaction</title>
+    <summary>Agents pull documents into a workspace.</summary>
+    <category term="cs.AI"/><category term="cs.CL"/></entry>`;
+  const atom = `<feed xmlns="http://www.w3.org/2005/Atom">${entry}</feed>`;
+  const fetchImpl = async (url) => { seen.push(String(url)); return { ok: true, text: async () => atom }; };
+  const evidence = await fetchVerifiedPublicInput('https://arxiv.org/abs/2606.14885', { fetchImpl });
+  assert.equal(evidence.provenance.kind, 'arxiv-abstract');
+  assert.equal(evidence.provenance.id, '2606.14885');
+  assert.match(evidence.text, /Direct Corpus Interaction/u);
+  assert.match(evidence.text, /Categories: cs\.AI, cs\.CL/u);
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /^https:\/\/export\.arxiv\.org\/api\/query\?id_list=2606\.14885$/u);
+});
+
+test('arXiv verification rejects an abstract whose identifier does not match the request', async (t) => {
+  const atom = '<feed><entry><id>http://arxiv.org/abs/9999.99999v1</id><title>T</title><summary>S</summary></entry></feed>';
+  const seen = [];
+  const fetchImpl = async (url) => { seen.push(String(url)); return { ok: true, text: async () => atom }; };
+  await assert.rejects(fetchVerifiedPublicInput('https://arxiv.org/abs/2606.14885', { fetchImpl }), { code: 'public_source_unverifiable' });
+  assert.equal(seen.length, 1);
+  assert.match(seen[0], /^https:\/\/export\.arxiv\.org\/api\/query\?id_list=2606\.14885$/u);
+});

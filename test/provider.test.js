@@ -1,155 +1,120 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-
-import * as provider from '../src/provider.js';
+import { completeJson } from '../src/provider.js';
+import { fetchVerifiedPublicInput, publicClassificationMessages } from '../src/public-input.js';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 
 async function withServer(handler, run) {
   const server = http.createServer(handler);
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-  try {
-    const { port } = server.address();
-    await run(`http://127.0.0.1:${port}`);
-  } finally {
-    await new Promise((resolve) => server.close(resolve));
-  }
+  try { await run(`http://127.0.0.1:${server.address().port}`); }
+  finally { await new Promise((resolve) => server.close(resolve)); }
 }
 
-function configs(baseUrl) {
-  return {
-    primary: 'openai',
-    fallback: 'local',
-    openai: { base_url: `${baseUrl}/openai/v1`, model: 'gpt-test', api_key: 'secret' },
-    local: { base_url: `${baseUrl}/local/v1`, model: 'local-test' },
-  };
-}
-
-for (const failure of [401, 429, 503, 'malformed']) {
-  test(`OpenAI ${failure} falls back only to the configured local provider`, async () => {
-    const calls = [];
-    await withServer((request, response) => {
-      calls.push(request.url);
-      response.setHeader('content-type', 'application/json');
-      if (request.url.startsWith('/openai/')) {
-        if (failure === 'malformed') {
-          response.end(JSON.stringify({ choices: [{ message: { content: '{not-json' } }] }));
-        } else {
-          response.statusCode = failure;
-          response.end(JSON.stringify({ error: { message: 'sensitive upstream response' } }));
-        }
-      } else {
-        response.end(JSON.stringify({
-          choices: [{ message: { content: JSON.stringify({ title: '로컬 결과' }) } }],
-        }));
-      }
-    }, async (baseUrl) => {
-      const result = await provider.completeJson({
-        providers: configs(baseUrl),
-        messages: [{ role: 'user', content: '본문' }],
-      });
-      assert.deepEqual(result, { provider: 'local', model: 'local-test', value: { title: '로컬 결과' } });
-    });
-    assert.equal(calls.length, 2);
-    assert.match(calls[0], /^\/openai\/v1\/chat\/completions$/);
-    assert.match(calls[1], /^\/local\/v1\/chat\/completions$/);
-  });
-}
-
-test('local_only sends no request to OpenAI', async () => {
-  const calls = [];
-  await withServer((request, response) => {
-    calls.push(request.url);
-    response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify({ choices: [{ message: { content: '{"title":"비공개"}' } }] }));
-  }, async (baseUrl) => {
-    const result = await provider.completeJson({
-      providers: configs(baseUrl),
-      localOnly: true,
-      messages: [{ role: 'user', content: '비공개 본문' }],
-    });
-    assert.equal(result.provider, 'local');
-  });
-  assert.deepEqual(calls, ['/local/v1/chat/completions']);
-});
-
-test('a structurally invalid primary response falls back before classification', async () => {
-  const calls = [];
-  await withServer((request, response) => {
-    calls.push(request.url);
-    response.setHeader('content-type', 'application/json');
-    response.end(JSON.stringify({
-      choices: [{ message: { content: request.url.startsWith('/openai/') ? '{}' : '{"title":"로컬"}' } }],
-    }));
-  }, async (baseUrl) => {
-    const result = await provider.completeJson({
-      providers: configs(baseUrl),
-      messages: [],
-      validate: (value) => {
-        if (!value.title) throw new Error('missing title');
-      },
-    });
-    assert.equal(result.provider, 'local');
-  });
-  assert.equal(calls.length, 2);
-});
-
-test('local_only rejects non-loopback endpoints before sending a request', async () => {
+test('unapproved, private and public-source-only inputs never reach a provider', async () => {
   let calls = 0;
-  const providers = configs('https://example.com');
-  providers.local.base_url = 'https://example.com/v1';
-  await assert.rejects(provider.completeJson({
-    providers,
-    localOnly: true,
-    messages: [{ role: 'user', content: 'private' }],
-    fetchImpl: async () => { calls += 1; },
-  }), { code: 'unsafe_local_endpoint' });
+  for (const inputPolicy of [undefined, 'private', 'public', 'public_source_only', 'verified_public_source']) {
+    await assert.rejects(completeJson({ inputPolicy, providers: { primary: 'openai', openai: { base_url: 'https://example.com', model: 'test', api_key: 'key' } }, messages: [{ role: 'user', content: 'sensitive' }], fetchImpl: async () => { calls += 1; } }), { code: 'input_not_authorized' });
+  }
   assert.equal(calls, 0);
 });
 
-test('local requests reject redirects so private bodies cannot leave loopback', async () => {
-  const providers = configs('http://127.0.0.1:1234');
-  const result = await provider.completeJson({
-    providers,
-    localOnly: true,
-    messages: [],
-    fetchImpl: async (_url, options) => {
-      assert.equal(options.redirect, 'error');
-      return new Response('{"choices":[{"message":{"content":"{}"}}]}');
-    },
+test('the fixed diagnostic reaches a real local HTTP provider with the configured effort', async () => {
+  let observed;
+  await withServer((request, response) => {
+    let body = '';
+    request.on('data', (chunk) => { body += chunk; });
+    request.on('end', () => { observed = JSON.parse(body); response.setHeader('content-type', 'application/json'); response.end('{"choices":[{"message":{"content":"{\\"ok\\":true}"}}]}'); });
+  }, async (baseUrl) => {
+    const result = await completeJson({ inputPolicy: 'local_diagnostic', localOnly: true, providers: { local: { base_url: baseUrl, model: 'test', reasoning_effort: 'high' } }, messages: [{ role: 'user', content: 'Return only an empty JSON object.' }] });
+    assert.equal(result.value.ok, true);
   });
-  assert.equal(result.provider, 'local');
+  assert.equal(observed.reasoning_effort, 'high');
 });
 
-test('a missing OpenAI key falls back without sending the body to OpenAI', async () => {
-  const providers = configs('http://127.0.0.1:1234');
-  delete providers.openai.api_key;
+test('local endpoint refuses non-loopback destinations for authorized input', async () => {
+  let calls = 0;
+  await assert.rejects(completeJson({ inputPolicy: 'local_diagnostic', providers: { local: { base_url: 'https://example.com', model: 'test' } }, localOnly: true, messages: [{ role: 'user', content: 'Return only an empty JSON object.' }], fetchImpl: async () => { calls += 1; } }), { code: 'unsafe_local_endpoint' });
+  assert.equal(calls, 0);
+});
+
+async function verifiedMessages(t) {
+  const saved = globalThis.fetch;
+  globalThis.fetch = async (url) => (String(url).endsWith('/readme')
+    ? { ok: true, text: async () => JSON.stringify({ encoding: 'base64', content: Buffer.from('# Fixture\n').toString('base64'), sha: 'a'.repeat(40) }) }
+    : { ok: true, text: async () => JSON.stringify({ private: false, visibility: 'public', full_name: 'Owner/Repo' }) });
+  t.after(() => { globalThis.fetch = saved; });
+  const evidence = await fetchVerifiedPublicInput('https://github.com/Owner/Repo');
+  return publicClassificationMessages(evidence, []);
+}
+
+function fakeSpawn({ stdout = '', code = 0, spawnError = null } = {}) {
   const calls = [];
-  const result = await provider.completeJson({
-    providers,
-    messages: [{ role: 'user', content: 'body' }],
-    fetchImpl: async (url) => {
-      calls.push(url);
-      return new Response('{"choices":[{"message":{"content":"{}"}}]}');
-    },
-  });
-  assert.equal(result.provider, 'local');
-  assert.deepEqual(calls, ['http://127.0.0.1:1234/local/v1/chat/completions']);
+  const spawnImpl = (command, args, options) => {
+    calls.push({ command, args, options });
+    const child = new EventEmitter();
+    child.stdout = new PassThrough();
+    child.stderr = new PassThrough();
+    child.kill = () => {};
+    process.nextTick(() => {
+      if (spawnError) { child.emit('error', spawnError); return; }
+      if (stdout) child.stdout.write(stdout);
+      child.stdout.end();
+      child.emit('close', code);
+    });
+    return child;
+  };
+  return { calls, spawnImpl };
+}
+
+const ompProviders = (overrides = {}) => ({
+  primary: 'omp',
+  fallback: null,
+  omp: { command: '/opt/homebrew/bin/omp', model: 'openai-codex/gpt-6.1-terra', reasoning_effort: 'high', ...overrides },
 });
 
-test('OpenAI requests include the configured reasoning effort', async () => {
-  const providers = configs('http://127.0.0.1:1234');
-  providers.fallback = null;
-  providers.openai.reasoning_effort = 'high';
-  let body;
+test('an authorized omp provider runs the configured CLI with fixed flags and parses its answer', async (t) => {
+  const messages = await verifiedMessages(t);
+  const { calls, spawnImpl } = fakeSpawn({ stdout: 'Working...\n```json\n{"primary_topic":"도구","claims":2}\n```\n' });
+  const result = await completeJson({ providers: ompProviders(), messages, inputPolicy: 'verified_public_source', spawnImpl });
+  assert.deepEqual(result.value, { primary_topic: '도구', claims: 2 });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].command, '/opt/homebrew/bin/omp');
+  assert.deepEqual(calls[0].args.slice(0, 6), ['-p', '--no-tools', '--no-skills', '--no-rules', '--no-context-files', '--no-session']);
+  assert.deepEqual(calls[0].args.slice(6, 10), ['--model', 'openai-codex/gpt-6.1-terra', '--thinking', 'high']);
+  assert.match(calls[0].args.at(-1), /^@\/.*\.md$/u);
+  assert.equal(calls[0].options.shell, false);
+});
 
-  await provider.completeJson({
-    providers,
-    messages: [{ role: 'user', content: 'body' }],
-    fetchImpl: async (_url, options) => {
-      body = JSON.parse(options.body);
-      return new Response('{"choices":[{"message":{"content":"{}"}}]}');
-    },
-  });
+test('the omp command must be an absolute path to omp and use an approved effort', async (t) => {
+  const messages = await verifiedMessages(t);
+  for (const overrides of [{ command: 'omp' }, { command: '/usr/local/bin/node' }, { reasoning_effort: 'maximal' }, { model: 'gpt-6.1-terra' }]) {
+    const { calls, spawnImpl } = fakeSpawn({ stdout: '{}' });
+    await assert.rejects(
+      completeJson({ providers: ompProviders(overrides), messages, inputPolicy: 'verified_public_source', spawnImpl }),
+      { code: 'provider_not_authorized' },
+    );
+    assert.equal(calls.length, 0);
+  }
+});
 
-  assert.equal(body.reasoning_effort, 'high');
+test('a failing omp process is reported as unreachable and never leaks the prompt to the result', async (t) => {
+  const messages = await verifiedMessages(t);
+  const failed = fakeSpawn({ code: 1 });
+  await assert.rejects(
+    completeJson({ providers: ompProviders(), messages, inputPolicy: 'verified_public_source', spawnImpl: failed.spawnImpl }),
+    { code: 'provider_unreachable' },
+  );
+  const crashed = fakeSpawn({ spawnError: new Error('EAGAIN') });
+  await assert.rejects(
+    completeJson({ providers: ompProviders(), messages, inputPolicy: 'verified_public_source', spawnImpl: crashed.spawnImpl }),
+    { code: 'provider_unreachable' },
+  );
+  const garbage = fakeSpawn({ stdout: 'no json here' });
+  await assert.rejects(
+    completeJson({ providers: ompProviders(), messages, inputPolicy: 'verified_public_source', spawnImpl: garbage.spawnImpl }),
+    { code: 'malformed_ai_response' },
+  );
 });

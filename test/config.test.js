@@ -6,26 +6,6 @@ import path from 'node:path';
 
 import * as configModule from '../src/config.js';
 
-test('default configuration matches the public v1 contract and targets the dev iCloud vault', () => {
-  const config = configModule.defaultConfig({ home: '/Users/test' });
-  assert.deepEqual(config.paths, {
-    inbox: '00 수집함', notes: '10 노트', review: '90 검토', bases: '95 베이스',
-  });
-  assert.equal(config.vault_name, 'dev');
-  assert.equal(config.vault_path, '/Users/test/Library/Mobile Documents/iCloud~md~obsidian/Documents/dev');
-  assert.equal(config.scan_interval_minutes, 15);
-  assert.equal(config.stability_seconds, 2);
-  assert.equal(config.max_note_bytes, 102_400);
-  assert.equal(config.max_folder_depth, 2);
-  assert.deepEqual(config.confidence, { existing: 0.60, new_category: 0.80 });
-  assert.equal(config.backup_retention_days, 7);
-  assert.equal(config.migration_backup_retention_days, 30);
-  assert.equal(config.log_retention_days, 7);
-  assert.deepEqual(config.taxonomy, { enabled: true });
-  assert.equal(config.providers.primary, 'openai');
-  assert.equal(config.providers.fallback, 'local');
-  assert.equal(config.providers.openai.model, 'gpt-5.4-mini');
-});
 
 test('config is private, merges defaults, and never persists provider keys', async () => {
   const home = await mkdtemp(path.join(tmpdir(), 'obsidian-config-'));

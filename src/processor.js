@@ -1,560 +1,244 @@
-import { mkdir, readFile, readdir, stat } from 'node:fs/promises';
+import { createHash, randomUUID } from 'node:crypto';
+import { readFile, readdir, stat, lstat, mkdir, writeFile, rename } from 'node:fs/promises';
 import path from 'node:path';
 
-import {
-  decideClassification,
-  isLocalOnly,
-  nextFailure,
-  normalizeClassification,
-  selectCandidates,
-} from './classifier.js';
-import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
-import { chooseMarkdownPath, resolveSafeVaultPath, validateFolderPath } from './paths.js';
+import { normalizeClassification } from './classifier.js';
+import { parseNote, updateFrontmatter, validateNote } from './note.js';
+import { resolveSafeVaultPath } from './paths.js';
 import { completeJson } from './provider.js';
-import { loadTaxonomy, recordTaxonomyCandidates, taxonomyPrompt } from './taxonomy.js';
+import { fetchVerifiedPublicInput, publicClassificationMessages, readPublicInput } from './public-input.js';
+import { loadTaxonomy, taxonomyPrompt } from './taxonomy.js';
+import { captureLinkSnapshot, createLinkInspector, linkSnapshotHash } from './link-audit.js';
+import { applyTransaction, moveWithObsidian } from './vault.js';
 import { verifyVaultBinding } from './doctor.js';
-import {
-  applyTransaction,
-  buildRelationWrites,
-  ensureBases,
-  moveWithObsidian,
-} from './vault.js';
+import { withVaultLock } from './vault-lock.js';
 
-const toPosix = (value) => value.split(path.sep).join('/');
-const LOCAL_REVIEW_FOLDER = '로컬 전용';
+const sha256 = (value) => createHash('sha256').update(value).digest('hex');
+const inside = (value, root) => typeof root === 'string' && (value === root || value.startsWith(`${root}/`));
+const digestPattern = /^[a-f0-9]{64}$/u;
 
-function noteIsLocalOnly(config, relativePath, data) {
-  return isLocalOnly(relativePath, data, [
-    ...(config.local_only_folders ?? []),
-    `${config.paths.review}/${LOCAL_REVIEW_FOLDER}`,
-  ]);
+function failure(code) {
+  return Object.assign(new Error(code), { code });
 }
 
-function localDate(now) {
-  const year = now.getFullYear();
-  const month = String(now.getMonth() + 1).padStart(2, '0');
-  const day = String(now.getDate()).padStart(2, '0');
-  return `${year}-${month}-${day}`;
+function allowedSource(config, relativePath, record, allowedPolicies) {
+  if (typeof relativePath !== 'string' || !relativePath.endsWith('.md')) return false;
+  if (!record || !allowedPolicies.includes(record.policy) || !digestPattern.test(record.sha256 ?? '')) return false;
+  if (record.locked !== false || record.local_only !== false || record.scope !== 'managed') return false;
+  if (![config.paths.inbox, config.paths.notes].some((root) => inside(relativePath, root))) return false;
+  if (typeof config.paths.review !== 'string') return false;
+  if (inside(relativePath.normalize('NFC').toLowerCase(), config.paths.review.normalize('NFC').toLowerCase())) return false;
+  return !(config.local_only_folders ?? []).some((root) => inside(relativePath.normalize('NFC').toLowerCase(), root.normalize('NFC').toLowerCase()));
 }
 
-async function markdownFiles(root, relativeRoot) {
-  const start = await resolveSafeVaultPath(root, relativeRoot);
-  const results = [];
-  async function visit(directory) {
-    let entries;
-    try {
-      entries = await readdir(directory, { withFileTypes: true });
-    } catch (error) {
-      if (error.code === 'ENOENT') return;
-      throw error;
-    }
-    for (const entry of entries) {
-      if (entry.isSymbolicLink()) continue;
-      const absolute = path.join(directory, entry.name);
-      if (entry.isDirectory()) await visit(absolute);
-      else if (entry.isFile() && entry.name.toLocaleLowerCase().endsWith('.md')) {
-        results.push(toPosix(path.relative(root, absolute)));
-      }
-    }
-  }
-  await visit(start);
-  return results;
+function allowedDestination(config, relativePath) {
+  const fold = (value) => typeof value === 'string' ? value.normalize('NFC').toLowerCase() : null;
+  const candidate = fold(relativePath);
+  const notes = fold(config.paths.notes);
+  if (!candidate || !notes || !inside(candidate, notes)) return false;
+  const protectedRoots = [config.paths.review, ...(config.local_only_folders ?? [])].map(fold);
+  return !protectedRoots.some((root) => root && inside(candidate, root));
 }
 
-function wikilink(relativePath) {
-  return `[[${relativePath.replace(/\.md$/iu, '')}]]`;
+function checkNote(note, record) {
+  if ((Object.hasOwn(note.data, 'classification_locked') && note.data.classification_locked !== false) || (Object.hasOwn(note.data, 'local_only') && note.data.local_only !== false)) throw failure('protected_note');
+  if (record.source !== undefined && note.data.source !== record.source) throw failure('stale_source');
 }
 
-async function noteIndex(config, sourceLocalOnly) {
-  // ponytail: O(n) scan fits the stated 10k-note ceiling; add a persistent index only if measured scans do not.
-  const paths = await markdownFiles(config.vault_path, config.paths.notes);
-  const notes = [];
-  for (const relativePath of paths) {
-    try {
-      const filePath = await resolveSafeVaultPath(config.vault_path, relativePath);
-      if ((await stat(filePath)).size > config.max_note_bytes) continue;
-      const text = await readFile(filePath, 'utf8');
-      const note = parseNote(text);
-      const privateNote = isLocalOnly(relativePath, note.data, config.local_only_folders ?? []);
-      notes.push({
-        path: relativePath,
-        link: wikilink(relativePath),
-        title: note.data.title ?? path.basename(relativePath, '.md'),
-        summary: note.data.summary ?? '',
-        text: note.body,
-        domains: Array.isArray(note.data.domains) ? note.data.domains : [],
-        privateNote,
-      });
-    } catch {
-      // Invalid existing notes are neither candidates nor a reason to stop a new note.
-    }
-  }
-  const visible = sourceLocalOnly ? notes : notes.filter((note) => !note.privateNote);
-  const existingDomains = new Set(visible.flatMap((note) => note.domains));
-  if (sourceLocalOnly) {
-    try {
-      const basesRoot = await resolveSafeVaultPath(config.vault_path, config.paths.bases);
-      for (const name of await readdir(basesRoot)) {
-        if (name.endsWith('.base') && name !== '검토.base') existingDomains.add(name.slice(0, -5));
-      }
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-  }
-  return { notes, visible, existingDomains };
-}
 
-function messagesFor(body, candidates, existingDomains, config, taxonomy) {
-  const controlled = taxonomy
-    ? ' primary_domain과 domains는 한국어로, tags와 topics는 제공된 taxonomy의 active 값(영어 kebab-case)만 정확히 사용하고 새 한국어 태그·주제를 만들지 않는다. 도입 판정이 명확하면 verdict를 adopted|trial|hold|avoid 중 하나로 기입하고 불명확하면 생략한다. domains는 primary_domain을 첫 값으로 최대 2개, folder_segments의 첫 값도 primary_domain으로 한다. tags는 0~6개·범주당 최대 2개, topics는 필요한 경우 2~5개·절대 최대 8개, entities는 공식 제품명을 최대 5개 사용한다. license와 maturity는 단일 문자열, platforms와 deployment는 배열이다.'
-    : '';
-  return [
-    {
-      role: 'system',
-      content: `Obsidian 노트를 JSON으로 분류하라. 설명 필드와 분야·이유·폴더명은 한국어로, 제목은 원문의 주언어로 작성한다. title에는 콜론을 포함한 파일명 금지문자를 사용하지 않는다(\\ / : # ^ [ ] |). folder_segments는 "${config.paths.notes}"를 제외하고 primary_domain부터 최대 ${config.max_folder_depth}단계, related_notes는 제공된 후보 wikilink 중 최대 5개만 사용한다.${controlled} title, summary, note_type, primary_domain, domains, topics, tags, entities, license, maturity, platforms, deployment, folder_segments, related_notes, confidence(0~1), reason를 반환한다. 해당 없는 선택 필드는 빈 배열 또는 생략한다.`,
-    },
-    {
-      role: 'user',
-      content: JSON.stringify({
-        body,
-        existing_domains: [...existingDomains],
-        ...(taxonomy ? { taxonomy: taxonomyPrompt(taxonomy) } : {}),
-        related_note_candidates: candidates.map(({ link, title, summary }) => ({ link, title, summary })),
-      }),
-    },
-  ];
-}
-
-function errorCode(error) {
-  return typeof error?.code === 'string' && /^[a-z0-9_-]+$/u.test(error.code)
-    ? error.code
-    : 'classification_failed';
-}
-
-async function defaultMove(config, from, to) {
-  await verifyVaultBinding(config);
-  await moveWithObsidian({ vaultName: config.vault_name, from, to });
-}
-
-async function reviewDestination(config, relativePath, now, localOnly) {
-  if (relativePath === config.paths.review || relativePath.startsWith(`${config.paths.review}/`)) return relativePath;
-  const reviewPath = localOnly ? `${config.paths.review}/${LOCAL_REVIEW_FOLDER}` : config.paths.review;
-  const directory = await resolveSafeVaultPath(config.vault_path, reviewPath);
-  const title = path.basename(relativePath, path.extname(relativePath));
-  return toPosix(path.relative(
-    config.vault_path,
-    await chooseMarkdownPath(directory, title, { date: localDate(now) }),
-  ));
-}
-
-async function sendToReview({
-  config,
-  stateRoot,
-  relativePath,
-  text,
-  patch,
-  error,
-  moveFile,
-  now,
-  dryRun,
-  localOnly = false,
-}) {
-  const destination = await reviewDestination(config, relativePath, now, localOnly);
-  if (dryRun) return { status: 'dry-run', action: 'review', path: relativePath, proposed_path: destination, error };
-  await mkdir(await resolveSafeVaultPath(config.vault_path, path.posix.dirname(destination)), { recursive: true });
-  await ensureBases({
-    vaultRoot: config.vault_path,
-    basesPath: config.paths.bases,
-    reviewPath: config.paths.review,
-    domains: [],
-  });
-  const effectivePatch = localOnly && patch ? { ...patch, local_only: true } : patch;
-  const writes = effectivePatch ? new Map([[relativePath, updateFrontmatter(text, effectivePatch)]]) : new Map();
-  await applyTransaction({
-    vaultRoot: config.vault_path,
-    stateRoot,
-    writes,
-    expected: text === undefined ? new Map() : new Map([[relativePath, text]]),
-    move: destination === relativePath ? undefined : { from: relativePath, to: destination },
-    moveFile: (from, to) => (moveFile ?? ((source, target) => defaultMove(config, source, target)))(from, to),
-  });
-  return { status: 'review', path: destination, error };
-}
-
-function classificationPatch({ data, classification, provider, model, hash, now, status, locked = false, localOnly = false }) {
-  const date = localDate(now);
+function classificationPatch(data, classification) {
   return {
-    title: classification.title,
-    summary: classification.summary,
-    note_type: classification.note_type,
-    primary_domain: classification.primary_domain,
-    domains: classification.domains,
-    topics: classification.topics,
-    tags: classification.tags,
-    entities: classification.entities ?? [],
-    platforms: classification.platforms ?? [],
-    deployment: classification.deployment ?? [],
-    ...(classification.license == null ? {} : { license: classification.license }),
-    ...(classification.maturity == null ? {} : { maturity: classification.maturity }),
-    ...(classification.verdict == null ? {} : { verdict: classification.verdict }),
-    related_notes: classification.related_notes,
-    created: data.created ?? date,
-    updated: date,
-    classification_status: status,
-    classification_confidence: classification.confidence,
-    classification_reason: classification.reason,
-    classification_provider: provider,
-    classification_model: model,
-    classified_at: now.toISOString(),
-    classification_version: 2,
-    content_hash: hash,
-    classification_attempts: 0,
-    classification_error: null,
-    classification_suggested_folder: status === 'review' ? classification.folder_path : null,
-    classification_locked: locked,
-    ...(localOnly ? { local_only: true } : {}),
+    primary_topic: classification.primary_topic,
+    secondary_topics: classification.secondary_topics,
+    summary: Object.hasOwn(data, 'summary') ? data.summary : classification.summary,
+    resource_form: classification.resource_form,
+    taxonomy_version: classification.taxonomy_version,
   };
 }
 
-async function proposedDestination(config, folderPath, title, currentPath, now) {
-  const relativeDirectory = `${config.paths.notes}/${folderPath}`;
-  const directory = await resolveSafeVaultPath(config.vault_path, relativeDirectory);
-  if (currentPath === `${relativeDirectory}/${title}.md`) return currentPath;
-  const absolute = await chooseMarkdownPath(directory, title, { date: localDate(now) });
-  return toPosix(path.relative(config.vault_path, absolute));
+function proposedDestination(config, relativePath, classification) {
+  return `${config.paths.notes}/${classification.primary_topic}/${path.posix.basename(relativePath)}`;
 }
 
-async function applyClassification({
-  config,
-  stateRoot,
-  relativePath,
-  text,
-  data,
-  classification,
-  provider,
-  model,
-  hash,
-  index,
-  now,
-  moveFile,
-  locked,
-  localOnly,
-}) {
-  const destination = await proposedDestination(config, classification.folder_path, classification.title, relativePath, now);
-  const destinationDirectory = await resolveSafeVaultPath(config.vault_path, path.posix.dirname(destination));
-  await mkdir(destinationDirectory, { recursive: true });
-  await ensureBases({
-    vaultRoot: config.vault_path,
-    basesPath: config.paths.bases,
-    reviewPath: config.paths.review,
-    domains: classification.domains,
-  });
-  const patched = updateFrontmatter(text, classificationPatch({
-    data, classification, provider, model, hash, now, status: 'classified', locked, localOnly,
-  }));
-  const candidatePaths = new Map(index.notes.map((note) => [note.link, note.path]));
-  const changes = await buildRelationWrites({
-    vaultRoot: config.vault_path,
-    currentPath: relativePath,
-    currentLink: wikilink(destination),
-    previousCurrentLink: wikilink(relativePath),
-    desiredLinks: classification.related_notes,
-    candidatePaths,
-    currentText: text,
-    nextCurrentText: patched,
-    allowLockedCurrent: locked,
-  });
-  await applyTransaction({
-    vaultRoot: config.vault_path,
-    stateRoot,
-    ...changes,
-    move: destination === relativePath ? undefined : { from: relativePath, to: destination },
-    moveFile: (from, to) => (moveFile ?? ((source, target) => defaultMove(config, source, target)))(from, to),
-  });
-  return { status: 'classified', path: destination };
+async function ensureSubjectDirectoryLocked({ config, stateRoot, topic }) {
+  if (!allowedDestination(config, `${config.paths.notes}/${topic}`)) throw failure('protected_destination');
+  const base = await resolveSafeVaultPath(config.vault_path, config.paths.notes);
+  let part = config.vault_path;
+  for (const segment of config.paths.notes.split('/')) {
+    part = path.join(part, segment);
+    const info = await lstat(part);
+    if (info.isSymbolicLink() || !info.isDirectory()) throw failure('unsafe_path');
+  }
+  const target = await resolveSafeVaultPath(config.vault_path, `${config.paths.notes}/${topic}`);
+  const journals = path.join(stateRoot, 'subject-directories');
+  let prior = [];
+  try { prior = await readdir(journals); } catch (error) { if (error.code !== 'ENOENT') throw error; }
+  for (const name of prior) {
+    if (!name.endsWith('.json')) throw failure('directory_journal_requires_reconciliation');
+    let journal;
+    try { journal = JSON.parse(await readFile(path.join(journals, name), 'utf8')); } catch { throw failure('directory_journal_requires_reconciliation'); }
+    if (journal.topic === topic && journal.status !== 'created') throw failure('directory_journal_requires_reconciliation');
+  }
+  const collator = new Intl.Collator('und', { usage: 'search', sensitivity: 'base' });
+  const entries = await readdir(base);
+  const match = entries.find((name) => collator.compare(name.normalize('NFC'), topic.normalize('NFC')) === 0);
+  if (match) {
+    if (match.normalize('NFC') !== topic.normalize('NFC')) throw failure('destination_directory_collision');
+    const info = await lstat(target);
+    if (info.isSymbolicLink() || !info.isDirectory()) throw failure('unsafe_path');
+    return;
+  }
+  // The pending record precedes the filesystem mutation; interrupted creation is held.
+  await mkdir(journals, { recursive: true, mode: 0o700 });
+  const file = path.join(journals, `${randomUUID()}.json`);
+  const journal = { status: 'pending', topic, created: false };
+  await writeFile(file, JSON.stringify(journal), { flag: 'wx', mode: 0o600 });
+  await mkdir(target);
+  const info = await lstat(target);
+  if (info.isSymbolicLink() || !info.isDirectory()) throw failure('unsafe_path');
+  const temp = `${file}.tmp`;
+  await writeFile(temp, JSON.stringify({ ...journal, status: 'created', created: true }), { flag: 'wx', mode: 0o600 });
+  await rename(temp, file);
 }
 
-async function approvedClassification(config, note) {
-  const prefix = `${config.paths.notes}/`;
-  const rawFolder = String(note.data.classification_suggested_folder ?? note.data.primary_domain ?? '');
-  const folderPath = validateFolderPath(rawFolder.startsWith(prefix) ? rawFolder.slice(prefix.length) : rawFolder, {
-    maxDepth: config.max_folder_depth,
+export async function validateSubjectDirectoryScopes({ config, taxonomy: suppliedTaxonomy }) {
+  const taxonomy = suppliedTaxonomy ?? await loadTaxonomy();
+  for (const topic of taxonomy.subjectNames) {
+    if (!allowedDestination(config, `${config.paths.notes}/${topic}`)) throw failure('protected_destination');
+  }
+}
+
+export async function prepareSubjectDirectories({ config, stateRoot, taxonomy: suppliedTaxonomy }) {
+  const taxonomy = suppliedTaxonomy ?? await loadTaxonomy();
+  await validateSubjectDirectoryScopes({ config, taxonomy });
+  return withVaultLock(config.vault_path, { purpose: 'subject-directories' }, async () => {
+    for (const topic of taxonomy.subjectNames) await ensureSubjectDirectoryLocked({ config, stateRoot, topic });
   });
-  const domains = Array.isArray(note.data.domains) ? note.data.domains : [note.data.primary_domain];
-  domains.forEach((domain) => {
-    validateFolderPath([domain], { maxDepth: 1 });
-    validateFolderPath([`${domain}.base`], { maxDepth: 1 });
-  });
-  const primaryDomain = note.data.primary_domain ?? folderPath.split('/')[0];
-  if (folderPath.split('/')[0] !== primaryDomain || !domains.includes(primaryDomain)) {
-    const error = new Error('approved folder must start with primary_domain');
-    error.code = 'unsafe_path';
+}
+
+async function checkDestination(config, from, to) {
+  const target = await resolveSafeVaultPath(config.vault_path, to);
+  if (from === to) return;
+  const directory = path.dirname(target);
+  let entries;
+  try { entries = await readdir(directory); } catch (error) {
+    if (error.code === 'ENOENT') throw failure('destination_directory_missing');
     throw error;
   }
-  return {
-    title: String(note.data.title ?? '').trim(),
-    summary: note.data.summary ?? '',
-    note_type: note.data.note_type ?? 'note',
-    primary_domain: primaryDomain,
-    domains,
-    topics: Array.isArray(note.data.topics) ? note.data.topics : [],
-    tags: Array.isArray(note.data.tags) ? note.data.tags : [],
-    related_notes: Array.isArray(note.data.related_notes) ? note.data.related_notes.slice(0, 5) : [],
-    confidence: Number(note.data.classification_confidence ?? 1),
-    reason: note.data.classification_reason ?? '사용자 승인',
-    folder_path: folderPath,
-  };
+  const collator = new Intl.Collator('und', { usage: 'search', sensitivity: 'base' });
+  if (entries.some((name) => collator.compare(name.normalize('NFC'), path.basename(target).normalize('NFC')) === 0)) throw failure('destination_exists');
 }
 
-export async function processNote({
-  config,
-  stateRoot,
-  relativePath,
-  complete = completeJson,
-  moveFile,
-  readText = (filePath) => readFile(filePath, 'utf8'),
-  now = () => new Date(),
-  dryRun = false,
-  taxonomy: suppliedTaxonomy,
-  includePrivateCandidates,
-  recordCandidates = recordTaxonomyCandidates,
-}) {
-  let source;
-  try {
-    await Promise.all(['inbox', 'notes', 'review', 'bases'].map((name) => (
-      resolveSafeVaultPath(config.vault_path, config.paths[name])
-    )));
-    source = await resolveSafeVaultPath(config.vault_path, relativePath);
-  } catch {
-    return { status: 'review', path: relativePath, error: 'unsafe_path' };
-  }
+function approvedClassification(entry, taxonomy) {
+  if (!entry || entry.decision !== 'apply' || entry.taxonomy_revision !== taxonomy.taxonomy_revision) throw failure('manifest_not_approved');
+  return normalizeClassification({ ...entry.classification, taxonomy_version: entry.taxonomy_revision }, { taxonomy });
+}
 
-  const pathLocalOnly = noteIsLocalOnly(config, relativePath, {});
-  let sourceSize;
-  try {
-    sourceSize = (await stat(source)).size;
-  } catch {
-    return { status: 'retry', path: relativePath, error: 'read_failed' };
-  }
-  if (sourceSize > config.max_note_bytes) {
-    return sendToReview({
-      config, stateRoot, relativePath, error: 'note_too_large', moveFile, now: now(), dryRun,
-      localOnly: true,
-    });
-  }
+async function applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry, moveFile, inspectLinks, automatic = false }) {
+  const destination = proposedDestination(config, relativePath, classification);
+  if (entry.destination !== destination) throw failure('manifest_destination_mismatch');
+  if (!digestPattern.test(entry.link_snapshot_sha256 ?? '')) throw failure('link_audit_required');
+  const audit = inspectLinks ?? createLinkInspector({ config, stateRoot });
+  let auditTransition;
+  const patched = updateFrontmatter(text, classificationPatch(parseNote(text).data, classification));
+  const validate = async () => {
+    if (!inspectLinks) await verifyVaultBinding(config);
+    if (!allowedDestination(config, destination)) throw failure('protected_destination');
+    if (!allowedSource(config, relativePath, record, automatic ? ['public_auto'] : ['approved_guarded_note', 'public_source_only'])) throw failure('input_not_authorized');
+    if (entry.taxonomy_revision !== taxonomy.taxonomy_revision || entry.source_sha256 !== record.sha256) throw failure('stale_manifest');
+    if (entry.destination !== destination || JSON.stringify(approvedClassification(entry, taxonomy)) !== JSON.stringify(classification)) throw failure('stale_manifest');
+    const current = await readFile(await resolveSafeVaultPath(config.vault_path, relativePath), 'utf8');
+    if (sha256(current) !== record.sha256 || current !== text) throw failure('stale_transaction');
+    checkNote(validateNote(current, { maxBytes: config.max_note_bytes }), record);
+    try { await checkDestination(config, relativePath, destination); } catch (error) {
+      if (error.code !== 'destination_directory_missing') throw error;
+    }
+    const impact = await audit({ phase: 'preflight', from: relativePath, to: destination, entry });
+    if (!impact || impact.complete !== true || impact.blocked === true || impact.snapshot_sha256 !== entry.link_snapshot_sha256 || impact.unauthorized_writes !== 0) throw failure('link_audit_blocked');
+    await ensureSubjectDirectoryLocked({ config, stateRoot, topic: classification.primary_topic });
+    await checkDestination(config, relativePath, destination);
+  };
+  const mover = async (from, to) => {
+    const before = await audit({ phase: 'beforemove', from, to, entry });
+    if (!before || before.complete !== true) throw failure('link_audit_blocked');
+    if (moveFile) await moveFile(from, to);
+    else {
+      await verifyVaultBinding(config);
+      await moveWithObsidian({ vaultName: config.vault_name, from, to });
+    }
+  };
+  const postApply = async () => {
+    const result = await audit({ phase: 'postmove', from: relativePath, to: destination, entry, expectedSource: patched });
+    if (!result || result.complete !== true || result.identity_mismatches !== 0 || result.unapproved_changes !== 0 || result.unauthorized_writes !== 0) throw failure('link_identity_mismatch');
+    if (!moveFile && destination !== relativePath && !digestPattern.test(result.source_sha256 ?? '')) throw failure('link_identity_mismatch');
+    if (result.next_snapshot_sha256) {
+      auditTransition = {
+        next_snapshot_sha256: result.next_snapshot_sha256,
+        changes: result.changes,
+        moved: { from: relativePath, to: destination, before_sha256: record.sha256, after_sha256: sha256(await readFile(await resolveSafeVaultPath(config.vault_path, destination))) },
+      };
+    }
+    return result.source_sha256;
+  };
+  const transactionId = await applyTransaction({
+    vaultRoot: config.vault_path,
+    stateRoot,
+    writes: new Map([[relativePath, patched]]),
+    expected: new Map([[relativePath, text]]),
+    move: destination === relativePath ? undefined : { from: relativePath, to: destination },
+    moveFile: mover,
+    validate,
+    postApply,
+    rollbackOnFailure: false,
+    retainEvidence: !automatic,
+    deferMoveVerification: !moveFile && destination !== relativePath,
+    subjectMove: destination !== relativePath,
+  });
+  return { status: 'classified', path: destination, transaction_id: transactionId, ...(auditTransition ? { audit_transition: auditTransition } : {}) };
+}
 
+export async function processNote({ config, stateRoot, relativePath, complete = completeJson, moveFile, readText = (filePath) => readFile(filePath, 'utf8'), dryRun = false, taxonomy: suppliedTaxonomy, manifestEntry, inspectLinks, snapshotLinks = captureLinkSnapshot }) {
+  const candidate = manifestEntry ? null : await readPublicInput({ config, stateRoot, relativePath });
+  const record = manifestEntry?.authorization ?? (candidate && { ...candidate, policy: 'public_auto', scope: 'managed', locked: false, local_only: false });
+  const allowedPolicies = manifestEntry ? ['approved_guarded_note', 'public_source_only'] : ['public_auto'];
+  if (!allowedSource(config, relativePath, record, allowedPolicies)) return { status: 'blocked', path: relativePath, error: 'input_not_authorized' };
   let text;
   try {
+    const source = await resolveSafeVaultPath(config.vault_path, relativePath);
+    if (!manifestEntry) {
+      const current = await stat(source);
+      if (!current.isFile() || current.size !== candidate.size || current.mtimeMs !== candidate.mtime_ms) throw failure('stale_source');
+    }
     text = await readText(source);
-  } catch {
-    return { status: 'retry', path: relativePath, error: 'read_failed' };
-  }
-  try {
-    await resolveSafeVaultPath(config.vault_path, relativePath);
-  } catch {
-    return { status: 'review', path: relativePath, error: 'unsafe_path' };
-  }
-
-  let note;
-  let sourceLocalOnly = pathLocalOnly;
-  try {
-    note = validateNote(text, { maxBytes: config.max_note_bytes });
-  } catch (error) {
-    let patch;
-    try {
-      const parsed = parseNote(text);
-      sourceLocalOnly = noteIsLocalOnly(config, relativePath, parsed.data);
-      patch = {
-        classification_status: 'review',
-        classification_reason: '자동 분류 전에 노트 검증이 필요함',
-        classification_error: errorCode(error),
-        classification_attempts: 0,
-        content_hash: contentHash(text),
-      };
-      if (Array.isArray(parsed.data.domains)) patch.domains = parsed.data.domains;
-    } catch {
-      patch = undefined;
-      if (errorCode(error) === 'invalid_yaml') sourceLocalOnly = true;
+    if (sha256(text) !== record.sha256) throw failure('stale_source');
+    const note = validateNote(text, { maxBytes: config.max_note_bytes });
+    checkNote(note, record);
+    const taxonomy = suppliedTaxonomy ?? await loadTaxonomy();
+    let classification;
+    if (manifestEntry) {
+      classification = approvedClassification(manifestEntry, taxonomy);
+      if (manifestEntry.source_sha256 !== record.sha256) throw failure('stale_manifest');
+    } else {
+      if (Object.hasOwn(note.data, 'classification_input_policy') && !['public', 'public_source_only'].includes(note.data.classification_input_policy)) throw failure('input_not_authorized');
+      if (note.data.classification_status === 'classified' || ['primary_topic', 'secondary_topics', 'resource_form', 'taxonomy_version'].some((key) => Object.hasOwn(note.data, key))) throw failure('manual_or_existing_classification');
+      const publicEvidence = await fetchVerifiedPublicInput(candidate.source, { token: config.github?.token });
+      const completion = await complete({ providers: config.providers, inputPolicy: 'verified_public_source', messages: publicClassificationMessages(publicEvidence, taxonomyPrompt(taxonomy)), timeoutMs: 600_000, validate: (value) => normalizeClassification(value, { taxonomy }) });
+      classification = normalizeClassification(completion.value, { taxonomy });
+      const latest = await readText(await resolveSafeVaultPath(config.vault_path, relativePath));
+      if (sha256(latest) !== record.sha256 || latest !== text) throw failure('stale_transaction');
     }
-    return sendToReview({
-      config, stateRoot, relativePath, text, patch, error: errorCode(error), moveFile, now: now(), dryRun,
-      localOnly: sourceLocalOnly,
-    });
-  }
-
-  if (note.data.classification_locked === true) return { status: 'locked', path: relativePath };
-  const initialHash = contentHash(text);
-  const currentTime = now();
-  sourceLocalOnly = noteIsLocalOnly(config, relativePath, note.data);
-
-  if (note.data.classification_status === 'classified' && note.data.content_hash === initialHash) {
-    return { status: 'unchanged', path: relativePath };
-  }
-
-  const taxonomy = config.taxonomy?.enabled ? (suppliedTaxonomy ?? await loadTaxonomy()) : undefined;
-  const index = await noteIndex(config, includePrivateCandidates ?? sourceLocalOnly);
-
-  if (note.data.classification_status === 'approved') {
-    try {
-      const classification = await approvedClassification(config, note);
-      const destination = await proposedDestination(config, classification.folder_path, classification.title, relativePath, currentTime);
-      if (dryRun) return { status: 'dry-run', action: 'apply', path: relativePath, proposed_path: destination };
-      return applyClassification({
-        config, stateRoot, relativePath, text, data: note.data, classification,
-        provider: 'manual', model: 'manual', hash: initialHash, index, now: currentTime, moveFile, locked: true,
-        localOnly: sourceLocalOnly,
-      });
-    } catch (error) {
-      return sendToReview({
-        config,
-        stateRoot,
-        relativePath,
-        text,
-        patch: {
-          classification_status: 'review',
-          classification_reason: '승인한 경로 또는 제목을 안전하게 적용할 수 없음',
-          classification_error: errorCode(error),
-        },
-        error: errorCode(error),
-        moveFile,
-        now: currentTime,
-        dryRun,
-        localOnly: sourceLocalOnly,
-      });
-    }
-  }
-
-  const previousAttempts = note.data.classification_status === 'retry'
-    ? 0
-    : note.data.classification_attempts;
-  let completion;
-  try {
-    const candidates = selectCandidates(note.body, index.visible.filter(({ path: notePath }) => notePath !== relativePath));
-    const candidateLinks = new Set(candidates.map((candidate) => candidate.link));
-    let completionError;
-    try {
-      completion = await complete({
-        providers: config.providers,
-        localOnly: sourceLocalOnly,
-        timeoutMs: 600_000,
-        messages: messagesFor(
-          note.body,
-          candidates,
-          taxonomy?.primaryDomains ?? index.existingDomains,
-          config,
-          taxonomy,
-        ),
-        validate: (value) => normalizeClassification(value, {
-          candidateLinks,
-          maxDepth: config.max_folder_depth,
-          taxonomy,
-          sourceText: note.body,
-        }),
-      });
-    } catch (error) {
-      completionError = error;
-    }
-
-    let latestText;
-    try {
-      const latestSource = await resolveSafeVaultPath(config.vault_path, relativePath);
-      latestText = await readText(latestSource);
-      if (contentHash(latestText) !== initialHash) return { status: 'rescheduled', path: relativePath };
-      text = latestText;
-      note = parseNote(latestText);
-      if (note.data.classification_locked === true) return { status: 'locked', path: relativePath };
-      if (noteIsLocalOnly(config, relativePath, note.data) !== sourceLocalOnly) {
-        return { status: 'rescheduled', path: relativePath };
-      }
-    } catch {
-      return { status: 'rescheduled', path: relativePath };
-    }
-
-    if (completionError) throw completionError;
-    const classification = normalizeClassification(completion.value, {
-      candidateLinks,
-      maxDepth: config.max_folder_depth,
-      taxonomy,
-      sourceText: note.body,
-    });
-    let folderExists = false;
-    try {
-      folderExists = (await stat(await resolveSafeVaultPath(
-        config.vault_path,
-        `${config.paths.notes}/${classification.folder_path}`,
-      ))).isDirectory();
-    } catch (error) {
-      if (error.code !== 'ENOENT') throw error;
-    }
-    const decision = decideClassification(classification, {
-      existingDomains: taxonomy?.primaryDomains ?? index.existingDomains,
-      folderExists,
-      existingThreshold: config.confidence.existing,
-      newCategoryThreshold: config.confidence.new_category,
-    });
-    const destination = await proposedDestination(config, classification.folder_path, classification.title, relativePath, currentTime);
-    if (dryRun) {
-      return { status: 'dry-run', action: decision.action, path: relativePath, proposed_path: destination, classification };
-    }
-    const finish = async (result) => {
-      if (!classification.taxonomy_candidates.length) return result;
-      try {
-        await recordCandidates(stateRoot, result.path, classification.taxonomy_candidates, { now: () => currentTime });
-        return result;
-      } catch {
-        return { ...result, candidate_report_error: 'taxonomy_candidate_report_failed' };
-      }
+    const destination = proposedDestination(config, relativePath, classification);
+    if (dryRun) return { status: 'dry-run', action: manifestEntry ? 'apply' : 'classify', path: relativePath, proposed_path: destination, classification };
+    if (manifestEntry) return await applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry: manifestEntry, moveFile, inspectLinks });
+    if (!inspectLinks) await verifyVaultBinding(config);
+    const snapshot = await snapshotLinks({ vaultName: config.vault_name });
+    const entry = {
+      id: `auto-${randomUUID()}`, decision: 'apply', taxonomy_revision: taxonomy.taxonomy_revision,
+      source_sha256: record.sha256, destination, classification,
+      link_snapshot_sha256: linkSnapshotHash(snapshot), authorized_backlinks: [],
     };
-    if (decision.action === 'review') {
-      return finish(await sendToReview({
-        config,
-        stateRoot,
-        relativePath,
-        text,
-        patch: classificationPatch({
-          data: note.data,
-          classification,
-          provider: completion.provider,
-          model: completion.model,
-          hash: initialHash,
-          now: currentTime,
-          status: 'review',
-          localOnly: sourceLocalOnly,
-        }),
-        moveFile,
-        now: currentTime,
-        localOnly: sourceLocalOnly,
-      }));
-    }
-    return finish(await applyClassification({
-      config, stateRoot, relativePath, text, data: note.data, classification,
-      provider: completion.provider, model: completion.model, hash: initialHash,
-      index, now: currentTime, moveFile, locked: false, localOnly: sourceLocalOnly,
-    }));
+    return await applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry, moveFile, inspectLinks, automatic: true });
   } catch (error) {
-    const failure = nextFailure(previousAttempts);
-    const patch = {
-      classification_status: failure.action === 'review' ? 'review' : 'retrying',
-      classification_reason: 'AI 분류를 완료하지 못함',
-      classification_attempts: failure.attempts,
-      classification_error: errorCode(error),
-      content_hash: initialHash,
-      ...(sourceLocalOnly ? { local_only: true } : {}),
-    };
-    if (failure.action === 'review') {
-      return sendToReview({
-        config, stateRoot, relativePath, text, patch, error: patch.classification_error,
-        moveFile, now: currentTime, dryRun, localOnly: sourceLocalOnly,
-      });
-    }
-    if (!dryRun) {
-      await applyTransaction({
-        vaultRoot: config.vault_path,
-        stateRoot,
-        writes: new Map([[relativePath, updateFrontmatter(text, patch)]]),
-        expected: new Map([[relativePath, text]]),
-      });
-    }
-    return { status: 'retry', path: relativePath, error: patch.classification_error };
+    return { status: 'blocked', path: relativePath, error: typeof error?.code === 'string' ? error.code : 'classification_failed', ...(error?.transaction_id ? { transaction_id: error.transaction_id } : {}) };
   }
 }

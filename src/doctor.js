@@ -98,6 +98,7 @@ export async function runDoctor(config, {
     requireCondition(Boolean(config.providers.local?.base_url), 'local_ai_not_configured');
     await completeJson({
       providers: config.providers,
+      inputPolicy: 'local_diagnostic',
       localOnly: true,
       messages: [{ role: 'user', content: 'Return only an empty JSON object.' }],
       fetchImpl,
