@@ -38,6 +38,7 @@ import {
 } from './migration.js';
 import { loadTaxonomy } from './taxonomy.js';
 import { applyLinkedNotes, planLinkedNotes } from './linked-notes.js';
+import { parseFieldFilter, parseFields, parseLimit, searchNotes } from './note-search.js';
 
 const PROJECT_ROOT = fileURLToPath(new URL('..', import.meta.url));
 
@@ -56,6 +57,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation metadata repair --dry-run [--domain <name>] [--external-preview]
   obsidian-automation linked-notes plan --source-uri <uri> [--vault-root <path>] [--refresh-remote]
   obsidian-automation linked-notes apply --plan <file> --packet <file> [--dry-run]
+  obsidian-automation note search [--field key=value]... [--topic <topic>]... [--tag <tag>]... [--text <query>] [--scope inbox|notes|review|all] [--fields a,b] [--limit <n>] [--json]
 `;
 
 export async function discoverVaults({ home = homedir() } = {}) {
@@ -285,6 +287,7 @@ export async function runCli(argv, {
     addExternalPreviews,
     planLinkedNotes,
     applyLinkedNotes,
+    searchNotes,
     reportsRoot: () => path.join(PROJECT_ROOT, 'reports', 'tag-migration'),
     ...deps,
   };
@@ -452,6 +455,57 @@ export async function runCli(argv, {
     if (command === 'worker') {
       const config = await d.loadRuntime();
       await workerCommand(config, d.stateRoot(), d);
+      return 0;
+    }
+    if (command === 'note' && subcommand === 'search') {
+      const singles = new Set(['--text', '--scope', '--limit', '--fields']);
+      const repeats = new Set(['--field', '--topic', '--tag']);
+      const options = { fields: [], topics: [], tags: [] };
+      let json = false;
+      for (let index = 0; index < rest.length; index += 1) {
+        const flag = rest[index];
+        if (flag === '--json') {
+          if (json) return 2;
+          json = true;
+          continue;
+        }
+        const value = rest[++index];
+        if (!value || value.startsWith('--')) return 2;
+        if (repeats.has(flag)) {
+          if (flag === '--field') options.fields.push(parseFieldFilter(value));
+          else if (flag === '--topic') options.topics.push(value);
+          else options.tags.push(value);
+          continue;
+        }
+        if (!singles.has(flag) || Object.hasOwn(options, flag)) return 2;
+        options[flag] = value;
+      }
+      const scope = options['--scope'] ?? 'all';
+      if (!['all', 'inbox', 'notes', 'review'].includes(scope)) return 2;
+      const limit = parseLimit(options['--limit']);
+      const config = await d.load();
+      const roots = scope === 'all'
+        ? [config.paths.inbox, config.paths.notes, config.paths.review]
+        : [config.paths[scope]];
+      const result = await d.searchNotes({
+        vaultRoot: config.vault_path,
+        roots,
+        fields: options.fields,
+        topics: options.topics,
+        tags: options.tags,
+        text: options['--text'] ?? null,
+        limit,
+        projection: parseFields(options['--fields']),
+      });
+      if (json) {
+        write(JSON.stringify(result, null, 2));
+        return 0;
+      }
+      write(`# ${result.matched}/${result.scanned}${result.truncated ? ` (limit ${limit})` : ''}`);
+      for (const note of result.notes) {
+        write([note.path, note.primary_topic ?? '', note.note_type ?? '', note.verdict ?? ''].join('\t'));
+      }
+      for (const error of result.errors) write(`! ${error.path}\t${error.code}`);
       return 0;
     }
     writeError(HELP);

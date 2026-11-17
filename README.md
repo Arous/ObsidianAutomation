@@ -51,6 +51,7 @@ taxonomy consolidate [--dry-run] [--extra-drops <file>]
 metadata repair --dry-run [--domain <name>] [--external-preview]
 linked-notes plan --source-uri <obsidian-uri> [--vault-root <path>] [--refresh-remote]
 linked-notes apply --plan <private-plan.json> --packet <private-packet.json> [--dry-run]
+note search [--field key=value]... [--topic <topic>]... [--tag <tag>]... [--text <query>] [--scope inbox|notes|review|all] [--fields a,b] [--limit <n>] [--json]
 ```
 
 `service uninstall`은 LaunchAgent만 중지·삭제합니다. vault, 설정, Keychain, 로그와 백업은 보존합니다.
