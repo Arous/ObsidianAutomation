@@ -1034,6 +1034,19 @@ export async function runNotePublish({
   return { status: 'published', path: relativePath, source, transaction_id: transactionId, classification_input: classificationInput };
 }
 
+// Older pipeline versions wrote candidates without the policy fields the classifier now requires,
+// so those notes silently drop out of the scan. Re-queue the note as it stands.
+export async function runNoteRequeue({ config, stateRoot, relativePath, readText = (filePath) => readFile(filePath, 'utf8') }) {
+  if (typeof relativePath !== 'string' || !relativePath.endsWith('.md')) fail('invalid_path', String(relativePath));
+  const absolute = await resolveSafeVaultPath(config.vault_path, relativePath);
+  const text = await readText(absolute);
+  const note = parseNote(text);
+  const source = note.data.source;
+  if (typeof source !== 'string' || !source) fail('source_missing', relativePath);
+  const queued = await queuePublicInput({ config, stateRoot, relativePath, source, text });
+  return { status: queued ? 'queued' : 'held', path: relativePath, source };
+}
+
 export async function runNoteReviewRetry({
   config,
   relativePath,

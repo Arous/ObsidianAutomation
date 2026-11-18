@@ -36,6 +36,7 @@ import {
   clearWorkerParticipant,
   readNoteFile,
   runNotePublish,
+  runNoteRequeue,
   runNoteReviewRetry,
   runNoteUpdate,
   writeWorkerParticipant,
@@ -60,6 +61,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation linked-notes apply --plan <file> --packet <file> [--dry-run]
   obsidian-automation note update --path <vault-relative.md> --source <canonical-url> --expected-file <file> --replacement-file <file>
   obsidian-automation note publish --path <vault-relative.md> --source <canonical-url> --replacement-file <file>
+  obsidian-automation note requeue --path <vault-relative.md>
   obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
   obsidian-automation note search [--field key=value]... [--topic <topic>]... [--tag <tag>]... [--text <query>] [--scope inbox|notes|review|all] [--fields a,b] [--limit <n>] [--json]
   obsidian-automation lock status [--vault <path>]
@@ -382,6 +384,7 @@ export async function runCli(argv, {
     readNoteFile,
     noteUpdate: runNoteUpdate,
     notePublish: runNotePublish,
+    noteRequeue: runNoteRequeue,
     noteReviewRetry: runNoteReviewRetry,
     searchNotes,
     writeWorkerParticipant,
@@ -523,6 +526,7 @@ export async function runCli(argv, {
         update: new Set(['--path', '--source', '--expected-file', '--replacement-file']),
         publish: new Set(['--path', '--source', '--replacement-file']),
         'review-retry': new Set(['--path', '--source', '--expected-file']),
+        requeue: new Set(['--path']),
       }[subcommand];
       if (!allowed) return 2;
       const options = {};
@@ -533,12 +537,18 @@ export async function runCli(argv, {
         if (!value || value.startsWith('--')) return 2;
         options[flag] = value;
       }
-      if (!options['--path'] || !options['--source']) return 2;
-      if (subcommand === 'publish' ? !options['--replacement-file'] : !options['--expected-file']) return 2;
+      if (!options['--path']) return 2;
+      if (subcommand !== 'requeue' && !options['--source']) return 2;
+      if (subcommand !== 'requeue' && (subcommand === 'publish' ? !options['--replacement-file'] : !options['--expected-file'])) return 2;
       if (subcommand === 'update' && !options['--replacement-file']) return 2;
 
       const config = await d.load();
       const stateRoot = d.stateRoot();
+      if (subcommand === 'requeue') {
+        const result = await d.noteRequeue({ config, stateRoot, relativePath: options['--path'] });
+        write(JSON.stringify(result, null, 2));
+        return result.status === 'queued' ? 0 : 1;
+      }
       const expectedText = options['--expected-file']
         ? await d.readNoteFile(options['--expected-file'])
         : undefined;

@@ -17,6 +17,7 @@ import {
   readNoteFile,
   readWorkerParticipant,
   runNotePublish,
+  runNoteRequeue,
   runNoteReviewRetry,
   runNoteUpdate,
   stopParticipantServer,
@@ -1060,4 +1061,17 @@ test('update may advance author-owned paper state fields but still freezes other
     apply: space.apply,
     activation: space.activation,
   })), 'field_changed');
+});
+
+test('requeue refreshes the public candidate for a managed note and holds a local-only one', async (t) => {
+  const space = await workspace(t);
+  await space.write('10 노트/기술.md', noteText({ extra: 'paper_id: arXiv:2606.14885v1\n' }));
+
+  const queued = await runNoteRequeue({ config: space.config, stateRoot: space.stateRoot, relativePath: '10 노트/기술.md' });
+  assert.equal(queued.status, 'queued');
+  assert.equal(queued.source, SOURCE);
+
+  const heldConfig = { ...space.config, local_only_folders: ['10 노트/기술.md'] };
+  const held = await runNoteRequeue({ config: heldConfig, stateRoot: space.stateRoot, relativePath: '10 노트/기술.md' });
+  assert.equal(held.status, 'held');
 });
