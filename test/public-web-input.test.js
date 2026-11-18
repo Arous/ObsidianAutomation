@@ -414,3 +414,23 @@ test('arXiv verification rejects an abstract whose identifier does not match the
   assert.equal(seen.length, 1);
   assert.match(seen[0], /^https:\/\/export\.arxiv\.org\/api\/query\?id_list=2606\.14885$/u);
 });
+
+test('an oversized root page falls back to the publisher description', async (t) => {
+  const filler = 'X'.repeat(1_100_000);
+  website(t, {
+    '/': { body: `<html><head><meta name="description" content="BIG_PAGE_DESCRIPTION"></head><body>${filler}</body></html>` },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  const evidence = await fetchVerifiedPublicInput('https://public.example.com/');
+  assert.equal(evidence.text, 'BIG_PAGE_DESCRIPTION');
+  assert.equal(evidence.provenance.truncated, true);
+});
+
+test('an oversized page without a description stays unavailable', async (t) => {
+  const filler = 'X'.repeat(1_100_000);
+  website(t, {
+    '/': { body: `<html><head></head><body>${filler}</body></html>` },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/'), { code: 'public_source_too_large' });
+});

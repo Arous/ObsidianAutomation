@@ -42,14 +42,25 @@ async function request(url) {
       const length = Number(res.headers['content-length']);
       if (Number.isFinite(length) && length > MAX_BYTES) { res.destroy(); reject(fail('public_source_too_large')); return; }
       const chunks = [];
-      let size = 0;
+      let size = 0, truncated = false;
       res.on('data', (chunk) => {
+        if (truncated) return;
+        const remaining = MAX_BYTES - size;
+        if (chunk.length > remaining) {
+          // Keep what fits and let the caller fall back to publisher-supplied metadata;
+          // a truncated body is still enough to read the document head.
+          chunks.push(chunk.subarray(0, remaining));
+          size = MAX_BYTES;
+          truncated = true;
+          res.destroy();
+          return;
+        }
         size += chunk.length;
-        if (size > MAX_BYTES) { res.destroy(); reject(fail('public_source_too_large')); return; }
         chunks.push(chunk);
       });
       res.on('error', () => reject(fail('public_source_unavailable')));
-      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks) }));
+      res.on('end', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks), truncated }));
+      res.on('close', () => resolve({ status: res.statusCode, headers: res.headers, body: Buffer.concat(chunks), truncated }));
     });
     req.on('timeout', () => req.destroy());
     req.on('error', () => reject(fail('public_source_unavailable')));
@@ -71,7 +82,13 @@ async function get(value, { sameOrigin = false, samePath = false } = {}) {
     }
     if (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') throw fail('public_source_unverifiable');
     let body;
-    try { body = new TextDecoder('utf-8', { fatal: true }).decode(response.body); } catch { throw fail('public_source_unverifiable'); }
+    try {
+      // A truncated capture can end mid-character; replacement characters are fine here
+      // because only the document head is used.
+      body = response.truncated
+        ? new TextDecoder('utf-8').decode(response.body)
+        : new TextDecoder('utf-8', { fatal: true }).decode(response.body);
+    } catch { throw fail('public_source_unverifiable'); }
     return { ...response, url, body };
   }
   throw fail('public_source_unverifiable');
@@ -335,11 +352,32 @@ async function sitemapIncludes(robots, target) {
   return false;
 }
 
+// Oversized pages cannot be parsed, but the publisher's own description is still an
+// anonymous projection of the source, exactly like the JavaScript-only fallback.
+function descriptionOnly(html) {
+  const values = [];
+  for (const match of html.matchAll(/<meta\b[^>]*>/giu)) {
+    const attrs = attributes(match[0]);
+    if (attrs.has(duplicateAttribute)) continue;
+    const name = (attrs.get('name') ?? attrs.get('property') ?? '').toLowerCase();
+    if (name !== 'description' && name !== 'og:description') continue;
+    const content = attrs.get('content')?.trim();
+    if (content) values.push(decodeEntities(content).replace(/\s+/gu, ' ').trim());
+  }
+  const text = [...new Set(values)].join(' ');
+  if (!text) throw fail('public_source_too_large');
+  return text.slice(0, 40000);
+}
+
 export async function fetchPublicWebsite(source) {
   const target = publicWebsiteUrl(source);
   if (!target) throw fail('public_source_unverifiable');
   const isRoot = target.pathname === '/';
   const home = await get(new URL('/', target), { sameOrigin: !isRoot, samePath: true });
+  if (home.truncated) {
+    if (!isRoot) throw fail('public_source_too_large');
+    return { text: descriptionOnly(home.body), provenance: { kind: 'anonymous-public-website', origin: home.url.origin, discovery: 'site-root', truncated: true } };
+  }
   const homeTags = checkPage(home);
   const robots = await get(new URL('/robots.txt', home.url), { sameOrigin: true, samePath: true });
   if (![200, 404, 410].includes(robots.status)
