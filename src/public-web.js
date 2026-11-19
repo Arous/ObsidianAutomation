@@ -17,6 +17,21 @@ export function publicWebsiteUrl(value) {
   return url;
 }
 
+// A tiny public-suffix list is enough to recognise that a redirect only moved between
+// hosts of the same publisher; anything unknown falls back to the last two labels.
+const MULTI_LABEL_SUFFIXES = new Set([
+  'co.uk', 'org.uk', 'ac.uk', 'co.jp', 'or.jp', 'ne.jp', 'co.kr', 'or.kr', 'com.au', 'net.au',
+  'org.au', 'com.br', 'com.cn', 'com.tw', 'co.in', 'co.nz', 'com.mx', 'com.sg', 'com.tr', 'co.za',
+  'github.io', 'vercel.app', 'pages.dev', 'workers.dev', 'netlify.app', 'herokuapp.com', 'blogspot.com',
+]);
+
+function registrableDomain(hostname) {
+  const labels = hostname.toLowerCase().split('.').filter(Boolean);
+  if (labels.length <= 2) return labels.join('.');
+  const lastTwo = labels.slice(-2).join('.');
+  return MULTI_LABEL_SUFFIXES.has(lastTwo) ? labels.slice(-3).join('.') : lastTwo;
+}
+
 function publicAddress(address) {
   if (net.isIP(address) !== 4) return false;
   const [a, b, c] = address.split('.').map(Number);
@@ -68,16 +83,21 @@ async function request(url) {
   });
 }
 
-async function get(value, { sameOrigin = false, samePath = false } = {}) {
+async function get(value, { sameOrigin = false, samePath = false, relatedOrigin = false } = {}) {
   let url = publicWebsiteUrl(value);
   if (!url) throw fail('public_source_unverifiable');
   const origin = url.origin, pathname = url.pathname.replace(/\/$/u, '');
+  const domain = registrableDomain(url.hostname);
   for (let redirects = 0; redirects <= 3; redirects++) {
     const response = await request(url);
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       if (redirects === 3 || typeof response.headers.location !== 'string') throw fail('public_source_unverifiable');
       try { url = publicWebsiteUrl(new URL(response.headers.location, url)); } catch { url = null; }
-      if (!url || (sameOrigin && url.origin !== origin) || (samePath && url.pathname.replace(/\/$/u, '') !== pathname)) throw fail('public_source_unverifiable');
+      // A relaxed note may follow a redirect between hosts of the same publisher
+      // (code.claude.com -> www.claude.com) but never to an unrelated domain.
+      const sameDestination = relatedOrigin && registrableDomain(url.hostname) === domain;
+      if (!url || (sameOrigin && url.origin !== origin && !sameDestination)
+        || (samePath && url.pathname.replace(/\/$/u, '') !== pathname)) throw fail('public_source_unverifiable');
       continue;
     }
     if (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') throw fail('public_source_unverifiable');
@@ -375,7 +395,24 @@ export async function fetchPublicWebsite(source, { relaxed = false } = {}) {
   const target = publicWebsiteUrl(source);
   if (!target) throw fail('public_source_unverifiable');
   const isRoot = target.pathname === '/';
-  const home = await get(new URL('/', target), { sameOrigin: !isRoot, samePath: true });
+  let home = null;
+  try {
+    home = await get(new URL('/', target), { sameOrigin: !isRoot, samePath: true, relatedOrigin: relaxed });
+  } catch (error) {
+    if (!relaxed) throw error;
+  }
+  if (!home) {
+    // The site root moved to another host, so an opted-in note authorises the requested path
+    // from that origin's own robots file instead of a root that no longer advertises it.
+    const robots = await get(new URL('/robots.txt', target), { sameOrigin: true, samePath: true });
+    if (![200, 404, 410].includes(robots.status)
+      || (robots.status === 200 && (!/^text\/plain(?:\s*;|$)/iu.test(robots.headers['content-type'] ?? '') || !robotsAllows(robots.body, target.pathname)))) {
+      throw fail('public_source_unverifiable');
+    }
+    const page = await get(target, { sameOrigin: true, samePath: true, relatedOrigin: relaxed });
+    const parsed = checkPage(page);
+    return { text: visibleText(page.body, parsed, { relaxed }), provenance: { kind: 'anonymous-public-website', origin: page.url.origin, discovery: 'robots-allow', relaxed: true } };
+  }
   if (home.truncated) {
     if (!isRoot) throw fail('public_source_too_large');
     return { text: descriptionOnly(home.body), provenance: { kind: 'anonymous-public-website', origin: home.url.origin, discovery: 'site-root', truncated: true } };
@@ -396,7 +433,7 @@ export async function fetchPublicWebsite(source, { relaxed = false } = {}) {
     else if (relaxed && robotsAllows(robots.body ?? '', target.pathname)) discovery = 'robots-allow';
     else throw fail('public_source_unverifiable');
   }
-  const page = isRoot ? home : await get(target, { sameOrigin: true, samePath: true });
+  const page = isRoot ? home : await get(target, { sameOrigin: true, samePath: true, relatedOrigin: relaxed });
   const parsed = isRoot ? homeTags : checkPage(page);
   return { text: visibleText(page.body, parsed, { relaxed }), provenance: { kind: 'anonymous-public-website', origin: page.url.origin, discovery, ...(relaxed ? { relaxed: true } : {}) } };
 }

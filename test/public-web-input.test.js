@@ -463,3 +463,25 @@ test('relaxed discovery needs robots permission and still refuses a disallowed p
   assert.equal(allowed.provenance.discovery, 'robots-allow');
   await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/private', { relaxed: true }), { code: 'public_source_unverifiable' });
 });
+
+test('a relaxed note reads a path whose site root moved to another host', async (t) => {
+  website(t, {
+    '/': { status: 302, headers: { location: 'https://www.example.com/product' }, body: '' },
+    '/product': { body: '<html><body>PRODUCT_PAGE</body></html>' },
+    '/docs/sub-agents': { body: `<html><body><div style="color:red">${'DOCS_BODY_TEXT '.repeat(20)}</div></body></html>` },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  const evidence = await fetchVerifiedPublicInput('https://code.claude.com/docs/sub-agents', { relaxed: true });
+  assert.match(evidence.text, /DOCS_BODY_TEXT/u);
+  assert.equal(evidence.provenance.discovery, 'robots-allow');
+});
+
+test('the same moved root stays blocked when robots refuses the path', async (t) => {
+  website(t, {
+    '/': { status: 302, headers: { location: 'https://www.example.com/product' }, body: '' },
+    '/product': { body: '<html><body>PRODUCT_PAGE</body></html>' },
+    '/docs/private': { body: '<html><body>PRIVATE_DOCS</body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nDisallow: /docs/private\n' },
+  });
+  await assert.rejects(fetchVerifiedPublicInput('https://code.claude.com/docs/private', { relaxed: true }), { code: 'public_source_unverifiable' });
+});
