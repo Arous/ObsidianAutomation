@@ -38,6 +38,8 @@ const RETRY_ERROR = /^provider_(?:unreachable|http_429|http_5\d\d)$/u;
 // cannot be silently rewritten by an update.
 const AROUS_RESEARCH_FIELDS = new Set([
   'source_title', 'source_author', 'published', 'accessed', 'diagrams',
+  'github_stars', 'github_stars_checked',
+  'github_latest_release', 'github_release_checked',
   'read_state', 'evidence_strength', 'reproducible', 'claims_checked',
 ]);
 const AUTOMATION_FIELDS = new Set([

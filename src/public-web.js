@@ -229,7 +229,9 @@ function hiddenRoot(parsed) {
   return parsed.some((tag) => !tag.closing && (tag.name === 'html' || tag.name === 'body') && hiddenTag(tag));
 }
 
-const looseEligible = (parsed) => !stylesheetPresent(parsed) && !hiddenRoot(parsed);
+// `relaxed` lets an explicitly opted-in note read a stylesheet page; a hidden document root
+// still withholds the whole document either way.
+const looseEligible = (parsed, relaxed = false) => (relaxed || !stylesheetPresent(parsed)) && !hiddenRoot(parsed);
 
 function looseLinks(html) {
   let projected = html;
@@ -286,9 +288,9 @@ function looseText(html) {
   return decodeEntities(projected).replace(/\s+/gu, ' ').trim();
 }
 
-function visibleText(html, parsed) {
+function visibleText(html, parsed, { relaxed = false } = {}) {
   let text = decodeEntities(staticProjection(html, parsed).text).replace(/\s+/gu, ' ').trim();
-  if (!text && looseEligible(parsed)) {
+  if (!text && looseEligible(parsed, relaxed)) {
     const fallback = looseText(html);
     if (fallback.length >= LOOSE_TEXT_MINIMUM) text = fallback;
   }
@@ -369,7 +371,7 @@ function descriptionOnly(html) {
   return text.slice(0, 40000);
 }
 
-export async function fetchPublicWebsite(source) {
+export async function fetchPublicWebsite(source, { relaxed = false } = {}) {
   const target = publicWebsiteUrl(source);
   if (!target) throw fail('public_source_unverifiable');
   const isRoot = target.pathname === '/';
@@ -391,9 +393,10 @@ export async function fetchPublicWebsite(source) {
     });
     if (linked) discovery = 'site-root-link';
     else if (robots.status === 200 && await sitemapIncludes(robots, target)) discovery = 'site-sitemap';
+    else if (relaxed && robotsAllows(robots.body ?? '', target.pathname)) discovery = 'robots-allow';
     else throw fail('public_source_unverifiable');
   }
   const page = isRoot ? home : await get(target, { sameOrigin: true, samePath: true });
   const parsed = isRoot ? homeTags : checkPage(page);
-  return { text: visibleText(page.body, parsed), provenance: { kind: 'anonymous-public-website', origin: page.url.origin, discovery } };
+  return { text: visibleText(page.body, parsed, { relaxed }), provenance: { kind: 'anonymous-public-website', origin: page.url.origin, discovery, ...(relaxed ? { relaxed: true } : {}) } };
 }

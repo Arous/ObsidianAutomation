@@ -434,3 +434,32 @@ test('an oversized page without a description stays unavailable', async (t) => {
   });
   await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/'), { code: 'public_source_too_large' });
 });
+
+test('a note that opts in may read a stylesheet page while hidden containers stay excluded', async (t) => {
+  const body = `<html><head><link rel="stylesheet" href="/site.css"></head><body>`
+    + `<div class="hero" style="display:flex">${'RELAXED_PUBLIC_TEXT '.repeat(20)}</div>`
+    + '<div hidden>HIDDEN_STILL_EXCLUDED</div></body></html>';
+  website(t, {
+    '/': { body: '<html><body><a href="/styled">article</a></body></html>' },
+    '/styled': { body },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' },
+  });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/styled'), { code: 'public_source_unverifiable' });
+  const evidence = await fetchVerifiedPublicInput('https://public.example.com/styled', { relaxed: true });
+  assert.match(evidence.text, /RELAXED_PUBLIC_TEXT/u);
+  assert.equal(evidence.text.includes('HIDDEN_STILL_EXCLUDED'), false);
+  assert.equal(evidence.provenance.relaxed, true);
+});
+
+test('relaxed discovery needs robots permission and still refuses a disallowed path', async (t) => {
+  website(t, {
+    '/': { body: '<html><body><a href="/other">other</a></body></html>' },
+    '/walkthrough': { body: '<html><body>WALKTHROUGH_TEXT</body></html>' },
+    '/private': { body: '<html><body>PRIVATE_TEXT</body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\nDisallow: /private\n' },
+  });
+  const allowed = await fetchVerifiedPublicInput('https://public.example.com/walkthrough', { relaxed: true });
+  assert.match(allowed.text, /WALKTHROUGH_TEXT/u);
+  assert.equal(allowed.provenance.discovery, 'robots-allow');
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/private', { relaxed: true }), { code: 'public_source_unverifiable' });
+});

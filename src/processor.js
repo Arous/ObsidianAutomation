@@ -221,7 +221,10 @@ export async function processNote({ config, stateRoot, relativePath, complete = 
     } else {
       if (Object.hasOwn(note.data, 'classification_input_policy') && !['public', 'public_source_only'].includes(note.data.classification_input_policy)) throw failure('input_not_authorized');
       if (note.data.classification_status === 'classified' || ['primary_topic', 'secondary_topics', 'resource_form', 'taxonomy_version'].some((key) => Object.hasOwn(note.data, key))) throw failure('manual_or_existing_classification');
-      const publicEvidence = await fetchVerifiedPublicInput(candidate.source, { token: config.github?.token });
+      const publicEvidence = await fetchVerifiedPublicInput(candidate.source, {
+        token: config.github?.token,
+        relaxed: note.data.source_access === 'relaxed',
+      });
       const completion = await complete({ providers: config.providers, inputPolicy: 'verified_public_source', messages: publicClassificationMessages(publicEvidence, taxonomyPrompt(taxonomy)), timeoutMs: 600_000, validate: (value) => normalizeClassification(value, { taxonomy }) });
       classification = normalizeClassification(completion.value, { taxonomy });
       const latest = await readText(await resolveSafeVaultPath(config.vault_path, relativePath));

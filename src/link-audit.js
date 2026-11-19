@@ -17,7 +17,7 @@ export function createCacheFence({ vaultName, run = execute }) {
   const key = `__obsidian_automation_${randomUUID().replaceAll('-', '')}`;
   const quoted = JSON.stringify(key);
   const evaluate = async (code) => {
-    const { stdout } = await run('obsidian', [`vault=${vaultName}`, 'eval', `code=${code}`], { timeout: 30000 });
+    const { stdout } = await run('obsidian', [`vault=${vaultName}`, 'eval', `code=${code}`], { timeout: 30000, killSignal: 'SIGKILL' });
     return stdout.trim().replace(/^=>\s*/u, '');
   };
   return {
@@ -40,7 +40,7 @@ export function createCacheFence({ vaultName, run = execute }) {
 }
 
 export async function captureLinkSnapshot({ vaultName, run = execute }) {
-  const { stdout } = await run('obsidian', [`vault=${vaultName}`, 'eval', `code=${CAPTURE}`], { timeout: 30000, maxBuffer: 64 * 1024 * 1024 });
+  const { stdout } = await run('obsidian', [`vault=${vaultName}`, 'eval', `code=${CAPTURE}`], { timeout: 30000, maxBuffer: 64 * 1024 * 1024, killSignal: 'SIGKILL' });
   let rows;
   try {
     rows = JSON.parse(stdout.trim().replace(/^=>\s*/u, ''));
@@ -71,7 +71,7 @@ export async function captureLinkSnapshot({ vaultName, run = execute }) {
 
 export async function captureCanvasPaths({ vaultName, run = execute }) {
   const code = `JSON.stringify(app.vault.getFiles().filter(f=>f.extension==='canvas').map(f=>f.path).sort())`;
-  const { stdout } = await run('obsidian', [`vault=${vaultName}`, 'eval', `code=${code}`], { timeout: 30000, maxBuffer: 8 * 1024 * 1024 });
+  const { stdout } = await run('obsidian', [`vault=${vaultName}`, 'eval', `code=${code}`], { timeout: 30000, maxBuffer: 8 * 1024 * 1024, killSignal: 'SIGKILL' });
   let value;
   try {
     value = JSON.parse(stdout.trim().replace(/^=>\s*/u, ''));

@@ -1063,6 +1063,44 @@ test('update may advance author-owned paper state fields but still freezes other
   })), 'field_changed');
 });
 
+test('update may refresh GitHub star and release metadata but still freezes other user fields', async (t) => {
+  const space = await workspace(t);
+  const original = noteText({
+    extra: 'github_stars: 17948\ngithub_stars_checked: 2026-11-14\ngithub_latest_release: "v1.0.0"\ngithub_release_checked: 2026-11-14\nuser_note: keep\n',
+  });
+  await space.write('10 노트/기술.md', original);
+
+  const refreshed = noteText({
+    extra: 'github_stars: 18012\ngithub_stars_checked: 2026-11-18\ngithub_latest_release: "v1.1.0"\ngithub_release_checked: 2026-11-18\nuser_note: keep\n',
+  });
+  const result = await runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    source: SOURCE,
+    expectedText: original,
+    replacementText: refreshed,
+    apply: space.apply,
+    activation: space.activation,
+  });
+  assert.equal(result.status, 'updated');
+  assert.equal(await readFile(space.file('10 노트/기술.md'), 'utf8'), refreshed);
+
+  const tampered = noteText({
+    extra: 'github_stars: 18012\ngithub_stars_checked: 2026-11-18\nuser_note: changed\n',
+  });
+  assert.equal(await errorCode(runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    source: SOURCE,
+    expectedText: refreshed,
+    replacementText: tampered,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'field_changed');
+});
+
 test('requeue refreshes the public candidate for a managed note and holds a local-only one', async (t) => {
   const space = await workspace(t);
   await space.write('10 노트/기술.md', noteText({ extra: 'paper_id: arXiv:2606.14885v1\n' }));

@@ -138,12 +138,12 @@ async function arxivEvidence(identifier, fetchImpl) {
   return evidence;
 }
 
-export async function fetchVerifiedPublicInput(source, { token, fetchImpl = globalThis.fetch } = {}) {
+export async function fetchVerifiedPublicInput(source, { token, relaxed = false, fetchImpl = globalThis.fetch } = {}) {
   const repository = githubRepository(source);
   if (!repository) {
     const identifier = arxivIdentifier(source);
     if (identifier) return await arxivEvidence(identifier, fetchImpl);
-    const result = await fetchPublicWebsite(source);
+    const result = await fetchPublicWebsite(source, { relaxed });
     const evidence = Object.freeze({ text: result.text, provenance: Object.freeze(result.provenance) });
     issuedEvidence.add(evidence);
     return evidence;
