@@ -1061,6 +1061,21 @@ test('update may advance author-owned paper state fields but still freezes other
     apply: space.apply,
     activation: space.activation,
   })), 'field_changed');
+
+  // The relaxed-access switch is author-owned: it may be added and removed on update.
+  const paperState = 'paper_id: arXiv:2606.14885v1\nread_state: analyzed\nevidence_strength: partial\nreproducible: untested\nclaims_checked: 5\n';
+  const optedIn = noteText({ extra: `${paperState}source_access: relaxed\n`, body: '갱신 본문\n' });
+  assert.equal((await runNoteUpdate({
+    config: space.config, stateRoot: space.stateRoot, relativePath: '10 노트/기술.md',
+    source: SOURCE, expectedText: advanced, replacementText: optedIn,
+    apply: space.apply, activation: space.activation,
+  })).status, 'updated');
+  const optedOut = noteText({ extra: paperState, body: '갱신 본문\n' });
+  assert.equal((await runNoteUpdate({
+    config: space.config, stateRoot: space.stateRoot, relativePath: '10 노트/기술.md',
+    source: SOURCE, expectedText: optedIn, replacementText: optedOut,
+    apply: space.apply, activation: space.activation,
+  })).status, 'updated');
 });
 
 test('update may refresh GitHub star and release metadata but still freezes other user fields', async (t) => {

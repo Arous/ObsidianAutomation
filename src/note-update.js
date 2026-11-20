@@ -40,7 +40,7 @@ const AROUS_RESEARCH_FIELDS = new Set([
   'source_title', 'source_author', 'published', 'accessed', 'diagrams',
   'github_stars', 'github_stars_checked',
   'github_latest_release', 'github_release_checked',
-  'read_state', 'evidence_strength', 'reproducible', 'claims_checked',
+  'read_state', 'evidence_strength', 'reproducible', 'claims_checked', 'source_access',
 ]);
 const AUTOMATION_FIELDS = new Set([
   'title', 'summary', 'note_type', 'primary_domain', 'domains', 'topics', 'tags', 'entities',
