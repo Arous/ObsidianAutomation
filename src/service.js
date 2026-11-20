@@ -161,6 +161,7 @@ export async function installService({
   cliPath = null,
   projectRoot = fileURLToPath(new URL('..', import.meta.url)),
   snapshot = snapshotRuntime,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   uid = process.getuid(),
   doctor = runDoctor,
   run = runCommand,
@@ -194,10 +195,12 @@ export async function installService({
       return typeof stdout === 'string' && stdout.includes(plistPath) && stdout.includes(runtime.cliPath);
     } catch { return false; }
   };
+  // launchd occasionally refuses the first bootstrap right after a bootout; give each retry
+  // a longer settle window before concluding that the job did not load.
   let lastError;
-  for (let attempt = 0; attempt < 3; attempt += 1) {
+  for (let attempt = 0; attempt < 5; attempt += 1) {
     try { await load(); } catch (error) { lastError = error; }
-    await new Promise((resolve) => setTimeout(resolve, attempt === 0 ? 250 : 500));
+    await sleep(300 * 2 ** attempt);
     if (await registered()) {
       await pruneRuntimes({ home, active: runtime.projectRoot }).catch(() => {});
       return plistPath;

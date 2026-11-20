@@ -113,6 +113,7 @@ test('install treats an already registered job as success when bootstrap reports
     config: config(), home,
     doctor: async () => ({ ok: true, checks: [] }),
     snapshot: async () => ({ cliPath: '/runtime/bin/obsidian-automation.js', projectRoot: '/runtime' }),
+    sleep: async () => {},
     run: async (command, args) => {
       const joined = args.join(' ');
       calls.push(joined);
@@ -133,6 +134,7 @@ test('install surfaces the bootstrap failure when the retry also fails', async (
   await assert.rejects(service.installService({
     config: config(), home,
     doctor: async () => ({ ok: true, checks: [] }),
+    sleep: async () => {},
     run: async (command, args) => {
       const joined = args.join(' ');
       calls.push(joined);
@@ -142,7 +144,7 @@ test('install surfaces the bootstrap failure when the retry also fails', async (
       return { stdout: '', stderr: '' };
     },
   }), { code: 'command_failed' });
-  assert.equal(calls.filter((c) => c.startsWith('bootstrap')).length, 3);
+  assert.equal(calls.filter((c) => c.startsWith('bootstrap')).length, 5);
 });
 
 test('install deploys a runtime snapshot instead of the source checkout', async (t) => {
