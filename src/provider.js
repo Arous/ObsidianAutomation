@@ -59,7 +59,8 @@ function authorizedDestination(providers) {
     const omp = providers.omp;
     if (!omp || typeof omp.command !== 'string' || !path.isAbsolute(omp.command)
       || path.basename(omp.command) !== 'omp') return null;
-    if (typeof omp.model !== 'string' || !/^[a-z0-9][a-z0-9._-]*\/[a-z0-9][a-z0-9._-]*$/iu.test(omp.model)) return null;
+    // Model ids may carry more than one slash (opengateway/deepseek/deepseek-v4.1-flash-eco).
+    if (typeof omp.model !== 'string' || !/^[a-z0-9][a-z0-9._-]*(?:\/[a-z0-9][a-z0-9._-]*)+$/iu.test(omp.model)) return null;
     if (!OMP_EFFORTS.has(omp.reasoning_effort)) return null;
     return { name: 'omp', config: omp };
   }

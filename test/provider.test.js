@@ -90,7 +90,7 @@ test('an authorized omp provider runs the configured CLI with fixed flags and pa
 
 test('the omp command must be an absolute path to omp and use an approved effort', async (t) => {
   const messages = await verifiedMessages(t);
-  for (const overrides of [{ command: 'omp' }, { command: '/usr/local/bin/node' }, { reasoning_effort: 'maximal' }, { model: 'gpt-6.1-terra' }]) {
+  for (const overrides of [{ command: 'omp' }, { command: '/usr/local/bin/node' }, { reasoning_effort: 'maximal' }, { model: 'gpt-6.1-terra' }, { model: 'a/b//c' }]) {
     const { calls, spawnImpl } = fakeSpawn({ stdout: '{}' });
     await assert.rejects(
       completeJson({ providers: ompProviders(overrides), messages, inputPolicy: 'verified_public_source', spawnImpl }),
@@ -117,4 +117,15 @@ test('a failing omp process is reported as unreachable and never leaks the promp
     completeJson({ providers: ompProviders(), messages, inputPolicy: 'verified_public_source', spawnImpl: garbage.spawnImpl }),
     { code: 'malformed_ai_response' },
   );
+});
+
+test('a multi-segment model id is an authorized omp destination', async (t) => {
+  const messages = await verifiedMessages(t);
+  const { calls, spawnImpl } = fakeSpawn({ stdout: '{"ok":true}' });
+  const result = await completeJson({
+    providers: ompProviders({ model: 'opengateway/deepseek/deepseek-v4.1-flash-eco' }),
+    messages, inputPolicy: 'verified_public_source', spawnImpl,
+  });
+  assert.equal(result.value.ok, true);
+  assert.equal(calls[0].args[7], 'opengateway/deepseek/deepseek-v4.1-flash-eco');
 });
