@@ -10,7 +10,14 @@ import path from 'node:path';
 import { defaultConfig, stateRoot as configStateRoot } from '../src/config.js';
 import { runNotePublish, runNoteUpdate } from '../src/note-update.js';
 import { processNote } from '../src/processor.js';
-import { fetchVerifiedPublicInput } from '../src/public-input.js';
+import {
+  fetchVerifiedPublicInput,
+  isQueueablePublicSource,
+  publicClassificationMessages,
+  queuePublicInput,
+  readPublicInput,
+} from '../src/public-input.js';
+import { publicWebsiteUrl, robotsAllows } from '../src/public-web.js';
 import { runCli, runSetup } from '../src/cli.js';
 import { applyTransaction } from '../src/vault.js';
 
@@ -484,4 +491,271 @@ test('the same moved root stays blocked when robots refuses the path', async (t)
     '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nDisallow: /docs/private\n' },
   });
   await assert.rejects(fetchVerifiedPublicInput('https://code.claude.com/docs/private', { relaxed: true }), { code: 'public_source_unverifiable' });
+});
+
+test('robotsAllows follows RFC 9309 user-agent groups, longest match, wildcards, and end anchors', () => {
+  const otherBotBlock = [
+    '# comment',
+    'User-agent: Bytespider',
+    'User-agent: CCBot',
+    'User-agent: GPTBot',
+    'User-agent: SemrushBot',
+    'Disallow: /',
+    '',
+    'User-agent: *',
+    'Allow: /',
+  ].join('\n');
+  assert.equal(robotsAllows(otherBotBlock, '/article'), true);
+
+  assert.equal(robotsAllows('User-agent: *\nDisallow: /\n', '/article'), false);
+
+  const specificOverridesWildcard = [
+    'User-agent: ObsidianAutomation',
+    'Allow: /',
+    '',
+    'User-agent: *',
+    'Disallow: /',
+  ].join('\n');
+  assert.equal(robotsAllows(specificOverridesWildcard, '/article'), true);
+
+  const specificDisallow = [
+    'User-agent: obsidianautomation/1.0',
+    'Disallow: /secret',
+    '',
+    'User-agent: *',
+    'Allow: /',
+  ].join('\n');
+  assert.equal(robotsAllows(specificDisallow, '/secret/note'), false);
+  assert.equal(robotsAllows(specificDisallow, '/public'), true);
+
+  const specificityAndAnchor = [
+    'User-agent: *',
+    'Disallow: /docs',
+    'Allow: /docs/public',
+    'Disallow: /*.pdf$',
+    'Allow: /a',
+    'Disallow: /a',
+  ].join('\n');
+  assert.equal(robotsAllows(specificityAndAnchor, '/docs/private'), false);
+  assert.equal(robotsAllows(specificityAndAnchor, '/docs/public/intro'), true);
+  assert.equal(robotsAllows(specificityAndAnchor, '/docs/public/paper.pdf'), true);
+  assert.equal(robotsAllows(specificityAndAnchor, '/files/paper.pdf'), false);
+  assert.equal(robotsAllows(specificityAndAnchor, '/files/paper.pdf2'), true);
+  assert.equal(robotsAllows(specificityAndAnchor, '/a'), true);
+});
+
+test('fetchVerifiedPublicInput allows site when robots.txt blocks unrelated bots but allows wildcard', async (t) => {
+  website(t, {
+    '/': { body: '<html><body>PUBLIC_AFTER_ROBOTS</body></html>' },
+    '/robots.txt': { type: 'text/plain', body: 'User-agent: Bytespider\nDisallow: /\n\nUser-agent: *\nAllow: /\n' },
+  });
+  const evidence = await fetchVerifiedPublicInput('https://public.example.com/');
+  assert.equal(evidence.text, 'PUBLIC_AFTER_ROBOTS');
+});
+
+test('GitHub tree URL prefers subpath README and falls back to repo README plus description', async () => {
+  const seen = [];
+  const fetchImpl = async (url) => {
+    seen.push(String(url));
+    if (String(url).endsWith('/contents/packages/core/README.md?ref=main')) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          type: 'file',
+          encoding: 'base64',
+          sha: 'd'.repeat(40),
+          content: Buffer.from('# Core Package\n\nSUBTREE_README_BODY\n').toString('base64'),
+        }),
+      };
+    }
+    if (String(url).includes('/contents/missing/README.md')) {
+      return { ok: false, text: async () => '' };
+    }
+    if (String(url).endsWith('/readme')) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          encoding: 'base64',
+          sha: 'e'.repeat(40),
+          content: Buffer.from('# Root\n\nROOT_FALLBACK_README\n').toString('base64'),
+        }),
+      };
+    }
+    return {
+      ok: true,
+      text: async () => JSON.stringify({
+        private: false,
+        visibility: 'public',
+        full_name: 'Owner/Repo',
+        description: 'REPO_DESCRIPTION_TEXT',
+      }),
+    };
+  };
+
+  const subEvidence = await fetchVerifiedPublicInput('https://github.com/Owner/Repo/tree/main/packages/core', { fetchImpl });
+  assert.equal(subEvidence.provenance.kind, 'github-public-tree');
+  assert.equal(subEvidence.provenance.path, 'packages/core');
+  assert.match(subEvidence.text, /SUBTREE_README_BODY/u);
+
+  const fallbackEvidence = await fetchVerifiedPublicInput('https://github.com/Owner/Repo/tree/main/missing', { fetchImpl });
+  assert.equal(fallbackEvidence.provenance.kind, 'github-public-tree');
+  assert.match(fallbackEvidence.text, /REPO_DESCRIPTION_TEXT/u);
+  assert.match(fallbackEvidence.text, /ROOT_FALLBACK_README/u);
+});
+
+test('GitHub release URL verifies release metadata and falls back to repo README when release body is empty', async () => {
+  const fetchImpl = async (url) => {
+    const target = String(url);
+    if (target.endsWith('/releases/tags/v1.2.0')) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          name: 'Release 1.2',
+          tag_name: 'v1.2.0',
+          body: 'RELEASE_NOTES_BODY',
+        }),
+      };
+    }
+    if (target.endsWith('/releases/tags/v1.0.0')) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          name: 'Release 1.0',
+          tag_name: 'v1.0.0',
+          body: '   ',
+        }),
+      };
+    }
+    if (target.endsWith('/readme')) {
+      return {
+        ok: true,
+        text: async () => JSON.stringify({
+          encoding: 'base64',
+          sha: 'f'.repeat(40),
+          content: Buffer.from('# Repo\n\nREADME_FALLBACK_FOR_RELEASE\n').toString('base64'),
+        }),
+      };
+    }
+    return {
+      ok: true,
+      text: async () => JSON.stringify({
+        private: false,
+        visibility: 'public',
+        full_name: 'Owner/Repo',
+        description: 'PUBLIC_REPO_DESC',
+      }),
+    };
+  };
+
+  const withBody = await fetchVerifiedPublicInput('https://github.com/Owner/Repo/releases/tag/v1.2.0', { fetchImpl });
+  assert.equal(withBody.provenance.kind, 'github-public-release');
+  assert.equal(withBody.provenance.tag, 'v1.2.0');
+  assert.match(withBody.text, /Owner\/Repo/u);
+  assert.match(withBody.text, /PUBLIC_REPO_DESC/u);
+  assert.match(withBody.text, /Release 1\.2/u);
+  assert.match(withBody.text, /RELEASE_NOTES_BODY/u);
+
+  const emptyBody = await fetchVerifiedPublicInput('https://github.com/Owner/Repo/releases/tag/v1.0.0', { fetchImpl });
+  assert.equal(emptyBody.provenance.kind, 'github-public-release');
+  assert.match(emptyBody.text, /README_FALLBACK_FOR_RELEASE/u);
+});
+
+test('arxiv.org/html and huggingface.co/papers verify through the arXiv Atom API', async () => {
+  const seen = [];
+  const atom = `<feed xmlns="http://www.w3.org/2005/Atom"><entry><id>http://arxiv.org/abs/2606.14885v1</id>
+    <title>Unified Paper Title</title><summary>Unified Paper Summary</summary><category term="cs.LG"/></entry></feed>`;
+  const fetchImpl = async (url) => {
+    seen.push(String(url));
+    return { ok: true, text: async () => atom };
+  };
+
+  const htmlEvidence = await fetchVerifiedPublicInput('https://arxiv.org/html/2606.14885v1', { fetchImpl });
+  assert.equal(htmlEvidence.provenance.kind, 'arxiv-abstract');
+  assert.equal(htmlEvidence.provenance.id, '2606.14885v1');
+  assert.match(htmlEvidence.text, /Unified Paper Title/u);
+
+  const hfEvidence = await fetchVerifiedPublicInput('https://huggingface.co/papers/2606.14885', { fetchImpl });
+  assert.equal(hfEvidence.provenance.kind, 'arxiv-abstract');
+  assert.equal(hfEvidence.provenance.id, '2606.14885');
+  assert.match(hfEvidence.text, /Unified Paper Summary/u);
+  assert.deepEqual(seen, [
+    'https://export.arxiv.org/api/query?id_list=2606.14885v1',
+    'https://export.arxiv.org/api/query?id_list=2606.14885',
+  ]);
+});
+
+test('YouTube URLs queue cleanly and verify through oEmbed while non-YouTube query URLs remain rejected', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'youtube-queue-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const vault = path.join(root, 'vault');
+  const stateRoot = path.join(root, 'state');
+  const config = { ...defaultConfig({ home: root }), vault_path: vault, local_only_folders: [] };
+  await mkdir(path.join(vault, '00 수집함'), { recursive: true });
+
+  const youtubeUrls = [
+    'https://www.youtube.com/watch?v=dQw4w9WgXcQ&t=12',
+    'https://youtu.be/dQw4w9WgXcQ?si=share123',
+    'https://youtube.com/shorts/dQw4w9WgXcQ',
+    'https://youtube.com/live/dQw4w9WgXcQ',
+  ];
+
+  for (let i = 0; i < youtubeUrls.length; i++) {
+    const source = youtubeUrls[i];
+    assert.equal(isQueueablePublicSource(source), true);
+    const relativePath = `00 수집함/yt-${i}.md`;
+    const text = `---\nsource: ${source}\ncreated: 2025-01-01\n---\nLOCAL_NOTE\n`;
+    await writeFile(path.join(vault, relativePath), text);
+    assert.equal(await queuePublicInput({ config, stateRoot, relativePath, source, text }), true);
+    const queued = await readPublicInput({ config, stateRoot, relativePath });
+    assert.equal(queued?.source, source);
+  }
+
+  assert.equal(publicWebsiteUrl('https://public.example.com/?token=secret'), null);
+  assert.equal(isQueueablePublicSource('https://public.example.com/?token=secret'), false);
+  const badPath = '00 수집함/bad-query.md';
+  const badText = '---\nsource: https://public.example.com/?token=secret\n---\nLOCAL\n';
+  await writeFile(path.join(vault, badPath), badText);
+  assert.equal(await queuePublicInput({
+    config,
+    stateRoot,
+    relativePath: badPath,
+    source: 'https://public.example.com/?token=secret',
+    text: badText,
+  }), false);
+
+  const seen = [];
+  const fetchImpl = async (url, options) => {
+    seen.push({ url: String(url), redirect: options.redirect });
+    return {
+      ok: true,
+      text: async () => JSON.stringify({ title: 'Test Video Title', author_name: 'Test Channel' }),
+    };
+  };
+
+  for (const source of youtubeUrls) {
+    const evidence = await fetchVerifiedPublicInput(source, { fetchImpl });
+    assert.equal(evidence.provenance.kind, 'youtube-oembed');
+    assert.equal(evidence.provenance.video_id, 'dQw4w9WgXcQ');
+    assert.equal(
+      evidence.text,
+      'YouTube Video: Test Video Title\nChannel: Test Channel\nURL: https://www.youtube.com/watch?v=dQw4w9WgXcQ',
+    );
+    const messages = publicClassificationMessages(evidence, []);
+    assert.equal(messages.length, 2);
+  }
+  assert.equal(seen.length, youtubeUrls.length);
+  for (const call of seen) {
+    assert.equal(
+      call.url,
+      'https://www.youtube.com/oembed?url=https%3A%2F%2Fwww.youtube.com%2Fwatch%3Fv%3DdQw4w9WgXcQ&format=json',
+    );
+    assert.equal(call.redirect, 'error');
+  }
+
+  await assert.rejects(
+    fetchVerifiedPublicInput('https://youtu.be/dQw4w9WgXcQ', {
+      fetchImpl: async () => ({ ok: true, text: async () => JSON.stringify({ title: 'No Author' }) }),
+    }),
+    { code: 'public_source_unverifiable' },
+  );
 });
