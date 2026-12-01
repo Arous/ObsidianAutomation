@@ -3,6 +3,7 @@ import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/
 import path from 'node:path';
 import { parseNote } from './note.js';
 import { fetchPublicWebsite, publicWebsiteUrl } from './public-web.js';
+import { extractArxivId, extractYoutubeVideoId, parseGithubUrl } from './url-normalize.js';
 
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const fail = (code) => Object.assign(new Error(code), { code });
@@ -21,20 +22,8 @@ export function publicClassificationMessages(evidence, taxonomy) {
 
 export const isVerifiedPublicMessages = (messages) => issuedMessages.has(messages);
 
-function githubRepository(source) {
-  let url;
-  try { url = new URL(source); } catch { return null; }
-  if (url.protocol !== 'https:' || url.hostname.toLowerCase() !== 'github.com' || url.username || url.password || url.port || url.search || url.hash) return null;
-  const match = /^\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9_.-]{1,100})(?:\/blob\/([^/]+)\/(.+?))?\/?$/u.exec(url.pathname);
-  if (!match || match[1].startsWith('-') || match[2] === '.' || match[2] === '..') return null;
-  const owner = match[1];
-  const repo = match[2].replace(/\.git$/u, '');
-  if (match[3] === undefined) return { owner, repo };
-  const ref = match[3];
-  const filePath = match[4];
-  // A blob URL pins one file; keep the reference and path segments safe to re-encode.
-  if (!ref || ref.startsWith('-') || filePath.split('/').some((segment) => !segment || segment === '.' || segment === '..')) return null;
-  return { owner, repo, ref, filePath };
+export function isQueueablePublicSource(source) {
+  return publicWebsiteUrl(source) !== null || extractYoutubeVideoId(source) !== null;
 }
 
 async function recordPath(vaultRoot, stateRoot, relativePath) {
@@ -43,12 +32,12 @@ async function recordPath(vaultRoot, stateRoot, relativePath) {
 }
 
 export async function queuePublicInput({ config, stateRoot, relativePath, source, text }) {
-  const publicSource = publicWebsiteUrl(source);
+  const queueable = isQueueablePublicSource(source);
   const note = parseNote(text);
   const protectedFlag = (key) => Object.hasOwn(note.data, key) && note.data[key] !== false;
   const policy = note.data.classification_input_policy;
   const fold = (value) => value.normalize('NFC').toLowerCase();
-  if (!publicSource || protectedFlag('classification_locked') || protectedFlag('local_only') || (policy != null && !['public', 'public_source_only'].includes(policy)) || ![config.paths.inbox, config.paths.notes].some((root) => relativePath.startsWith(`${root}/`)) || (config.local_only_folders ?? []).some((root) => fold(relativePath) === fold(root) || fold(relativePath).startsWith(`${fold(root)}/`))) return false;
+  if (!queueable || protectedFlag('classification_locked') || protectedFlag('local_only') || (policy != null && !['public', 'public_source_only'].includes(policy)) || ![config.paths.inbox, config.paths.notes].some((root) => relativePath.startsWith(`${root}/`)) || (config.local_only_folders ?? []).some((root) => fold(relativePath) === fold(root) || fold(relativePath).startsWith(`${fold(root)}/`))) return false;
   const current = await stat(path.join(config.vault_path, relativePath));
   const file = await recordPath(config.vault_path, stateRoot, relativePath);
   await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
@@ -63,7 +52,7 @@ export async function queuePublicInput({ config, stateRoot, relativePath, source
 export async function readPublicInput({ config, stateRoot, relativePath }) {
   let value;
   try { value = JSON.parse(await readFile(await recordPath(config.vault_path, stateRoot, relativePath), 'utf8')); } catch { return null; }
-  if (value?.version !== 2 || value.origin !== 'published' || value.path !== relativePath || !/^[a-f0-9]{64}$/u.test(value.sha256 ?? '') || !Number.isFinite(value.mtime_ms) || !Number.isSafeInteger(value.size) || !publicWebsiteUrl(value.source)) return null;
+  if (value?.version !== 2 || value.origin !== 'published' || value.path !== relativePath || !/^[a-f0-9]{64}$/u.test(value.sha256 ?? '') || !Number.isFinite(value.mtime_ms) || !Number.isSafeInteger(value.size) || !isQueueablePublicSource(value.source)) return null;
   return value;
 }
 
@@ -80,26 +69,114 @@ async function githubJson(url, token, fetchImpl = globalThis.fetch) {
   try { return JSON.parse(data); } catch { throw fail('public_source_unverifiable'); }
 }
 
-async function githubFileEvidence(base, repository, token, fetchImpl = globalThis.fetch) {
-  const encoded = repository.filePath.split('/').map((segment) => encodeURIComponent(segment)).join('/');
-  const file = await githubJson(`${base}/contents/${encoded}?ref=${encodeURIComponent(repository.ref)}`, token, fetchImpl);
-  if (file?.type !== 'file' || file.encoding !== 'base64' || typeof file.content !== 'string' || typeof file.sha !== 'string') throw fail('public_source_unverifiable');
-  const content = Buffer.from(file.content.replace(/\s/gu, ''), 'base64');
+function decodeGithubBase64(payload, { requireFileType = false } = {}) {
+  if (!payload || (requireFileType && payload.type !== 'file')
+    || payload.encoding !== 'base64' || typeof payload.content !== 'string' || typeof payload.sha !== 'string') {
+    throw fail('public_source_unverifiable');
+  }
+  const content = Buffer.from(payload.content.replace(/\s/gu, ''), 'base64');
   if (!content.length || content.includes(0)) throw fail('public_source_unverifiable');
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(content);
-  const evidence = Object.freeze({ text: text.slice(0, 40000), provenance: Object.freeze({ kind: 'github-public-file', repository: `${repository.owner}/${repository.repo}`, path: repository.filePath, blob_sha: file.sha }) });
+  try {
+    return { text: new TextDecoder('utf-8', { fatal: true }).decode(content), sha: payload.sha };
+  } catch {
+    throw fail('public_source_unverifiable');
+  }
+}
+
+function encodeGithubPath(filePath) {
+  return filePath.split('/').map((segment) => encodeURIComponent(segment)).join('/');
+}
+
+async function githubFileEvidence(base, repository, token, fetchImpl = globalThis.fetch) {
+  const encoded = encodeGithubPath(repository.filePath);
+  const file = await githubJson(`${base}/contents/${encoded}?ref=${encodeURIComponent(repository.ref)}`, token, fetchImpl);
+  const decoded = decodeGithubBase64(file, { requireFileType: true });
+  const evidence = Object.freeze({ text: decoded.text.slice(0, 40000), provenance: Object.freeze({ kind: 'github-public-file', repository: `${repository.owner}/${repository.repo}`, path: repository.filePath, blob_sha: decoded.sha }) });
   issuedEvidence.add(evidence);
   return evidence;
 }
 
-const ARXIV_PATH = /^\/(?:abs|pdf)\/(\d{4}\.\d{4,5})(v\d+)?\/?(?:\.pdf)?$/u;
+async function githubTreeEvidence(base, repository, metadata, token, fetchImpl = globalThis.fetch) {
+  if (repository.filePath) {
+    const encoded = encodeGithubPath(repository.filePath);
+    try {
+      const subReadme = await githubJson(`${base}/contents/${encoded}/README.md?ref=${encodeURIComponent(repository.ref)}`, token, fetchImpl);
+      const decoded = decodeGithubBase64(subReadme, { requireFileType: true });
+      const evidence = Object.freeze({
+        text: decoded.text.slice(0, 40000),
+        provenance: Object.freeze({
+          kind: 'github-public-tree',
+          repository: metadata.full_name,
+          ref: repository.ref,
+          path: repository.filePath,
+          readme_sha: decoded.sha,
+        }),
+      });
+      issuedEvidence.add(evidence);
+      return evidence;
+    } catch (error) {
+      if (error?.code !== 'public_source_unavailable' && error?.code !== 'public_source_unverifiable') throw error;
+    }
+  }
 
-function arxivIdentifier(source) {
-  let url;
-  try { url = new URL(source); } catch { return null; }
-  if (url.protocol !== 'https:' || url.hostname !== 'arxiv.org' || url.search || url.hash || url.port) return null;
-  const match = ARXIV_PATH.exec(url.pathname.replace(/\.pdf$/u, ''));
-  return match ? `${match[1]}${match[2] ?? ''}` : null;
+  const description = typeof metadata.description === 'string' ? metadata.description.trim() : '';
+  let readmeText = '';
+  let readmeSha = '';
+  try {
+    const readme = await githubJson(`${base}/readme`, token, fetchImpl);
+    const decoded = decodeGithubBase64(readme);
+    readmeText = decoded.text;
+    readmeSha = decoded.sha;
+  } catch (error) {
+    if (!description) throw error;
+  }
+  const combined = [description, readmeText].filter(Boolean).join('\n\n');
+  if (!combined) throw fail('public_source_unverifiable');
+  const evidence = Object.freeze({
+    text: combined.slice(0, 40000),
+    provenance: Object.freeze({
+      kind: 'github-public-tree',
+      repository: metadata.full_name,
+      ref: repository.ref,
+      ...(repository.filePath ? { path: repository.filePath } : {}),
+      ...(readmeSha ? { readme_sha: readmeSha } : {}),
+    }),
+  });
+  issuedEvidence.add(evidence);
+  return evidence;
+}
+
+async function githubReleaseEvidence(base, repository, metadata, token, fetchImpl = globalThis.fetch) {
+  const release = await githubJson(`${base}/releases/tags/${encodeURIComponent(repository.tag)}`, token, fetchImpl);
+  if (!release || typeof release !== 'object' || release.draft === true || typeof release.tag_name !== 'string' || !release.tag_name.trim()) {
+    throw fail('public_source_unverifiable');
+  }
+  let bodyText = typeof release.body === 'string' ? release.body.trim() : '';
+  if (!bodyText) {
+    try {
+      const readme = await githubJson(`${base}/readme`, token, fetchImpl);
+      bodyText = decodeGithubBase64(readme).text.trim();
+    } catch (error) {
+      if (error?.code !== 'public_source_unavailable' && error?.code !== 'public_source_unverifiable') throw error;
+    }
+  }
+  const header = [
+    metadata.full_name,
+    typeof metadata.description === 'string' && metadata.description.trim() ? metadata.description.trim() : '',
+    typeof release.name === 'string' && release.name.trim() ? release.name.trim() : '',
+    release.tag_name.trim(),
+  ].filter(Boolean).join('\n');
+  const text = [header, bodyText].filter(Boolean).join('\n\n').slice(0, 40000);
+  const evidence = Object.freeze({
+    text,
+    provenance: Object.freeze({
+      kind: 'github-public-release',
+      repository: metadata.full_name,
+      tag: release.tag_name,
+    }),
+  });
+  issuedEvidence.add(evidence);
+  return evidence;
 }
 
 const xmlText = (value) => value
@@ -138,11 +215,43 @@ async function arxivEvidence(identifier, fetchImpl) {
   return evidence;
 }
 
+async function youtubeEvidence(videoId, fetchImpl) {
+  const canonicalUrl = `https://www.youtube.com/watch?v=${videoId}`;
+  const oembedUrl = `https://www.youtube.com/oembed?url=${encodeURIComponent(canonicalUrl)}&format=json`;
+  let response;
+  try {
+    response = await fetchImpl(oembedUrl, {
+      headers: { accept: 'application/json', 'user-agent': 'ObsidianAutomation' },
+      redirect: 'error',
+      signal: AbortSignal.timeout(20000),
+    });
+  } catch { throw fail('public_source_unavailable'); }
+  if (!response.ok) throw fail('public_source_unavailable');
+  const raw = await response.text();
+  if (Buffer.byteLength(raw) > 512000) throw fail('public_source_too_large');
+  let data;
+  try { data = JSON.parse(raw); } catch { throw fail('public_source_unverifiable'); }
+  if (!data || typeof data !== 'object' || Array.isArray(data)
+    || typeof data.title !== 'string' || !data.title.trim()
+    || typeof data.author_name !== 'string' || !data.author_name.trim()) {
+    throw fail('public_source_unverifiable');
+  }
+  const text = `YouTube Video: ${data.title.trim()}\nChannel: ${data.author_name.trim()}\nURL: ${canonicalUrl}`.slice(0, 40000);
+  const evidence = Object.freeze({
+    text,
+    provenance: Object.freeze({ kind: 'youtube-oembed', video_id: videoId }),
+  });
+  issuedEvidence.add(evidence);
+  return evidence;
+}
+
 export async function fetchVerifiedPublicInput(source, { token, relaxed = false, fetchImpl = globalThis.fetch } = {}) {
-  const repository = githubRepository(source);
+  const repository = parseGithubUrl(source);
   if (!repository) {
-    const identifier = arxivIdentifier(source);
-    if (identifier) return await arxivEvidence(identifier, fetchImpl);
+    const arxiv = extractArxivId(source);
+    if (arxiv) return await arxivEvidence(arxiv.id, fetchImpl);
+    const youtube = extractYoutubeVideoId(source);
+    if (youtube) return await youtubeEvidence(youtube.videoId, fetchImpl);
     const result = await fetchPublicWebsite(source, { relaxed });
     const evidence = Object.freeze({ text: result.text, provenance: Object.freeze(result.provenance) });
     issuedEvidence.add(evidence);
@@ -151,15 +260,14 @@ export async function fetchVerifiedPublicInput(source, { token, relaxed = false,
   const base = `https://api.github.com/repos/${repository.owner}/${repository.repo}`;
   const metadata = await githubJson(base, token, fetchImpl);
   if (metadata.private !== false || metadata.visibility !== 'public' || typeof metadata.full_name !== 'string' || metadata.full_name.toLowerCase() !== `${repository.owner}/${repository.repo}`.toLowerCase()) throw fail('public_source_unverifiable');
-  if (repository.filePath) return await githubFileEvidence(base, repository, token, fetchImpl);
+  if (repository.kind === 'blob') return await githubFileEvidence(base, repository, token, fetchImpl);
+  if (repository.kind === 'tree') return await githubTreeEvidence(base, repository, metadata, token, fetchImpl);
+  if (repository.kind === 'release') return await githubReleaseEvidence(base, repository, metadata, token, fetchImpl);
   const readme = await githubJson(`${base}/readme`, token, fetchImpl);
-  if (readme.encoding !== 'base64' || typeof readme.content !== 'string' || typeof readme.sha !== 'string') throw fail('public_source_unverifiable');
-  const content = Buffer.from(readme.content.replace(/\s/gu, ''), 'base64');
-  if (!content.length || content.includes(0)) throw fail('public_source_unverifiable');
-  const text = new TextDecoder('utf-8', { fatal: true }).decode(content);
+  const decoded = decodeGithubBase64(readme);
   // Match the website path: classification reads the opening 40k characters rather than
   // rejecting large but perfectly public READMEs.
-  const evidence = Object.freeze({ text: text.slice(0, 40000), provenance: Object.freeze({ kind: 'github-public-repository', repository: metadata.full_name, readme_sha: readme.sha }) });
+  const evidence = Object.freeze({ text: decoded.text.slice(0, 40000), provenance: Object.freeze({ kind: 'github-public-repository', repository: metadata.full_name, readme_sha: decoded.sha }) });
   issuedEvidence.add(evidence);
   return evidence;
 }

@@ -114,16 +114,63 @@ async function get(value, { sameOrigin = false, samePath = false, relatedOrigin 
   throw fail('public_source_unverifiable');
 }
 
-function robotsAllows(body, pathname) {
-  // Treat rules from every agent conservatively: an exclusion is never overridden
-  // by a permissive rule for some other crawler.
-  for (const line of body.split(/\r?\n/u)) {
-    const match = /^\s*disallow\s*:\s*([^#\s]*)/iu.exec(line);
-    if (!match || !match[1]) continue;
-    const pattern = match[1].replace(/[.+?^${}()|[\]\\]/gu, '\\$&').replace(/\*/gu, '.*');
-    if (new RegExp(`^${pattern}`, 'u').test(pathname)) return false;
+const BOT_USER_AGENT = 'obsidianautomation/1.0';
+
+function parseRobotsGroups(body) {
+  const groups = [];
+  let current = null;
+  for (const rawLine of body.replace(/^\uFEFF/u, '').split(/\r?\n/u)) {
+    const line = rawLine.replace(/#.*$/u, '').trim();
+    if (!line) continue;
+    const colon = line.indexOf(':');
+    if (colon < 0) continue;
+    const field = line.slice(0, colon).trim().toLowerCase();
+    const value = line.slice(colon + 1).trim();
+    if (field === 'user-agent') {
+      if (!current || current.hasDirective) {
+        current = { agents: [], rules: [], hasDirective: false };
+        groups.push(current);
+      }
+      if (value) current.agents.push(value.toLowerCase());
+      continue;
+    }
+    if (!current) continue;
+    if (field === 'allow' || field === 'disallow') {
+      current.hasDirective = true;
+      if (value) current.rules.push({ allow: field === 'allow', pattern: value });
+    } else if (field !== 'sitemap') {
+      current.hasDirective = true;
+    }
   }
-  return true;
+  return groups;
+}
+
+function robotsPatternMatches(pattern, pathname) {
+  const anchored = pattern.endsWith('$');
+  const core = anchored ? pattern.slice(0, -1) : pattern;
+  const escaped = core.replace(/[.+?^${}()|[\]\\]/gu, '\\$&').replace(/\*/gu, '.*');
+  return new RegExp(`^${escaped}${anchored ? '$' : ''}`, 'u').test(pathname);
+}
+
+export function robotsAllows(body, pathname) {
+  const groups = parseRobotsGroups(body);
+  const specific = groups.filter((group) => group.agents.some((agent) => agent !== '*' && BOT_USER_AGENT.startsWith(agent)));
+  const selected = specific.length ? specific : groups.filter((group) => group.agents.includes('*'));
+  if (!selected.length) return true;
+
+  let bestLength = -1;
+  let allowed = true;
+  for (const group of selected) {
+    for (const rule of group.rules) {
+      if (!robotsPatternMatches(rule.pattern, pathname)) continue;
+      const length = rule.pattern.length;
+      if (length > bestLength || (length === bestLength && rule.allow)) {
+        bestLength = length;
+        allowed = rule.allow;
+      }
+    }
+  }
+  return allowed;
 }
 
 const duplicateAttribute = Symbol('duplicate attribute');
