@@ -16,12 +16,14 @@ import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { runCommand } from './config.js';
-import { contentHash, parseNote, validateNote } from './note.js';
+import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
 import { resolveSafeVaultPath } from './paths.js';
 import { SERVICE_LABEL } from './service.js';
 import { applyTransaction } from './vault.js';
 import { queuePublicInput, readPublicInput } from './public-input.js';
 import { defaultLockRoot } from './vault-lock.js';
+import { loadTaxonomy } from './taxonomy.js';
+import { normalizeClassification } from './classifier.js';
 
 // Protocol 2 requires a live per-pid endpoint next to the stamp. A protocol 1 stamp
 // proves nothing about the process that owns the pid now, so it fails closed.
@@ -848,7 +850,7 @@ function checkDiagramSubset(original, replacement) {
   }
 }
 
-export function planUpdate({ originalText, replacementText, relativePath, source, config }) {
+export function planUpdate({ originalText, replacementText, relativePath, source, config, localOnly = false }) {
   const original = validateNote(originalText, { maxBytes: config.max_note_bytes });
   const replacement = validateNote(replacementText, { maxBytes: config.max_note_bytes });
 
@@ -856,7 +858,8 @@ export function planUpdate({ originalText, replacementText, relativePath, source
   // Adding a BOM the replacement does not carry would write bytes nobody approved, and
   // dropping the original BOM would rewrite the note's encoding, so a mismatch stops here.
   if (original.bom !== replacement.bom) fail('bom_mismatch', relativePath);
-  if (sourceIdentity(original.data.source) !== sourceIdentity(source)) {
+  if (localOnly && replacement.data.local_only !== true) fail('local_only_required', relativePath);
+  if (!localOnly && sourceIdentity(original.data.source) !== sourceIdentity(source)) {
     fail('source_mismatch', relativePath);
   }
   if (replacement.data.source !== original.data.source) fail('source_changed', relativePath);
@@ -958,10 +961,24 @@ export async function runNoteUpdate({
   source,
   expectedText,
   replacementText,
+  localOnly = false,
   walk = walkNotes,
   apply = applyTransaction,
   activation = checkWorkerActivation,
 }) {
+  if (localOnly) {
+    if (source !== undefined) fail('source_local_only_conflict');
+    assertManagedPath(config, relativePath, { roots: [config.paths.inbox, config.paths.notes, config.paths.review, 'LORE'] });
+    const planned = planUpdate({ originalText: expectedText, replacementText, relativePath, source, config, localOnly: true });
+    await activation({ vaultRoot: config.vault_path });
+    const validate = async () => {
+      const current = (await noteText(config.vault_path, relativePath)).text;
+      if (current !== expectedText) fail('stale_transaction', relativePath);
+      planUpdate({ originalText: current, replacementText, relativePath, source, config, localOnly: true });
+    };
+    const transactionId = await apply({ vaultRoot: config.vault_path, stateRoot, writes: new Map([[relativePath, planned]]), expected: new Map([[relativePath, expectedText]]), validate });
+    return { status: 'updated', path: relativePath, local_only: true, transaction_id: transactionId, classification_input: 'local_only' };
+  }
   assertCanonicalSource(source);
   assertManagedPath(config, relativePath);
   const planned = planUpdate({ originalText: expectedText, replacementText, relativePath, source, config });
@@ -1001,10 +1018,22 @@ export async function runNotePublish({
   relativePath,
   source,
   replacementText,
+  localOnly = false,
   walk = walkNotes,
   apply = applyTransaction,
   activation = checkWorkerActivation,
 }) {
+  if (localOnly) {
+    if (source !== undefined) fail('source_local_only_conflict');
+    assertManagedPath(config, relativePath, { roots: [config.paths.inbox, 'LORE'] });
+    const note = validateNote(replacementText, { maxBytes: config.max_note_bytes });
+    if (note.data.local_only !== true) fail('local_only_required', relativePath);
+    for (const key of Object.keys(note.data)) if (automationField(key)) fail('automation_field_added', key);
+    await activation({ vaultRoot: config.vault_path });
+    const validate = async () => { await managedNotePath(config.vault_path, relativePath); };
+    const transactionId = await apply({ vaultRoot: config.vault_path, stateRoot, writes: new Map([[relativePath, replacementText]]), expected: new Map([[relativePath, null]]), validate });
+    return { status: 'published', path: relativePath, local_only: true, transaction_id: transactionId, classification_input: 'local_only' };
+  }
   assertCanonicalSource(source);
   assertManagedPath(config, relativePath, { roots: [config.paths.inbox] });
   planPublish({ replacementText, relativePath, source, config });
@@ -1034,6 +1063,25 @@ export async function runNotePublish({
     if (await queuePublicInput({ config, stateRoot, relativePath, source, text: replacementText })) classificationInput = 'queued';
   } catch { classificationInput = 'queue_failed'; }
   return { status: 'published', path: relativePath, source, transaction_id: transactionId, classification_input: classificationInput };
+}
+
+export async function runNoteClassify({ config, stateRoot, relativePath, primaryTopic, secondaryTopics = [], resourceForm = null, apply = applyTransaction }) {
+  assertManagedPath(config, relativePath);
+  const taxonomy = await loadTaxonomy();
+  const { summary, ...classification } = normalizeClassification({
+    primary_topic: primaryTopic, secondary_topics: secondaryTopics, resource_form: resourceForm,
+    taxonomy_version: taxonomy.taxonomy_revision, summary: 'manual',
+  }, { taxonomy });
+  const { text } = await noteText(config.vault_path, relativePath);
+  if (validateNote(text, { maxBytes: config.max_note_bytes }).data.classification_locked === true) fail('protected_note', relativePath);
+  const patched = updateFrontmatter(text, classification);
+  const validate = async () => {
+    const current = (await noteText(config.vault_path, relativePath)).text;
+    if (current !== text) fail('stale_transaction', relativePath);
+    if (validateNote(current, { maxBytes: config.max_note_bytes }).data.classification_locked === true) fail('protected_note', relativePath);
+  };
+  const transactionId = await apply({ vaultRoot: config.vault_path, stateRoot, writes: new Map([[relativePath, patched]]), expected: new Map([[relativePath, text]]), validate });
+  return { status: 'classified', path: relativePath, transaction_id: transactionId, classification };
 }
 
 // Older pipeline versions wrote candidates without the policy fields the classifier now requires,

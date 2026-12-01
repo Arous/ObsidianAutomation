@@ -35,6 +35,7 @@ import { applyLinkedNotes, planLinkedNotes } from './linked-notes.js';
 import {
   clearWorkerParticipant,
   readNoteFile,
+  runNoteClassify,
   runNotePublish,
   runNoteRequeue,
   runNoteReviewRetry,
@@ -50,6 +51,7 @@ const HELP = `Obsidian AI 자동 분류 v1
 사용법:
   obsidian-automation setup
   obsidian-automation doctor
+  obsidian-automation worker --once
   obsidian-automation github-token <token>
   obsidian-automation run-once --dry-run [vault-relative-note.md]
   obsidian-automation service install|uninstall|status
@@ -61,11 +63,15 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation linked-notes apply --plan <file> --packet <file> [--dry-run]
   obsidian-automation note update --path <vault-relative.md> --source <canonical-url> --expected-file <file> --replacement-file <file>
   obsidian-automation note publish --path <vault-relative.md> --source <canonical-url> --replacement-file <file>
+  obsidian-automation note publish --path <vault-relative.md> --local-only --replacement-file <file>
+  obsidian-automation note update --path <vault-relative.md> --local-only --expected-file <file> --replacement-file <file>
+  obsidian-automation note classify --path <vault-relative.md> --primary-topic <topic> [--secondary-topic <topic>]... [--resource-form <form|null>]
   obsidian-automation note requeue --path <vault-relative.md>
   obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
   obsidian-automation note search [--field key=value]... [--topic <topic>]... [--tag <tag>]... [--text <query>] [--scope inbox|notes|review|all] [--fields a,b] [--limit <n>] [--json]
   obsidian-automation lock status [--vault <path>]
   obsidian-automation lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
+  각 명령에서 --config-root <dir>을 지정할 수 있습니다.
 `;
 
 export async function discoverVaults({ home = homedir() } = {}) {
@@ -108,6 +114,7 @@ function interactiveAsk() {
 
 export async function runSetup({
   home = homedir(),
+  stateRoot,
   ask,
   write = console.log,
   deps = {},
@@ -115,10 +122,10 @@ export async function runSetup({
   const interactive = ask ? null : interactiveAsk();
   const question = ask ?? interactive.ask;
   const d = {
-    load: () => loadConfig({ home }),
+    load: () => loadConfig({ home, stateRoot }),
     discover: () => discoverVaults({ home }),
     promptKey: () => promptOpenAIKey(),
-    save: (value) => saveConfig(value, { home }),
+    save: (value) => saveConfig(value, { home, stateRoot }),
     withSecrets: configWithSecrets,
     doctor: runDoctor,
     prepareDirectories: defaultPrepareDirectories,
@@ -165,8 +172,8 @@ export async function runSetup({
 
     await d.validateSubjectScopes({ config });
     await d.prepareDirectories(config);
-    await d.prepareSubjects({ config, stateRoot: configStateRoot({ home }) });
-    let inbox = await d.listInbox(config, { stateRoot: configStateRoot({ home }) });
+    await d.prepareSubjects({ config, stateRoot: configStateRoot({ home, stateRoot }) });
+    let inbox = await d.listInbox(config, { stateRoot: configStateRoot({ home, stateRoot }) });
     if (!inbox.length) {
       write('기존 노트는 자동 승인하지 않습니다. 선택한 Vault에 신규 공개 노트를 게시하거나 비워서 취소하세요.');
       const relativePath = await question({ id: 'publish_path', question: '신규 수집함 노트 경로', defaultValue: '' });
@@ -174,10 +181,10 @@ export async function runSetup({
       const source = await question({ id: 'publish_source', question: '공개 출처 URL', defaultValue: '' });
       const replacementFile = await question({ id: 'publish_replacement_file', question: '준비한 노트 파일 경로', defaultValue: '' });
       if (!source || !replacementFile) return 1;
-      const result = await d.notePublish({ config, stateRoot: configStateRoot({ home }), relativePath, source, replacementText: await d.readNoteFile(replacementFile) });
+      const result = await d.notePublish({ config, stateRoot: configStateRoot({ home, stateRoot }), relativePath, source, replacementText: await d.readNoteFile(replacementFile) });
       write(JSON.stringify(result, null, 2));
       if (result.status !== 'published') return 1;
-      inbox = await d.listInbox(config, { stateRoot: configStateRoot({ home }) });
+      inbox = await d.listInbox(config, { stateRoot: configStateRoot({ home, stateRoot }) });
       if (!inbox.includes(relativePath)) return 1;
     }
     const selected = await question({
@@ -186,7 +193,7 @@ export async function runSetup({
     if (!inbox.includes(selected)) throw new Error('선택한 노트가 수집함에 없습니다.');
     const preview = await d.process({
       config: runtimeConfig,
-      stateRoot: configStateRoot({ home }),
+      stateRoot: configStateRoot({ home, stateRoot }),
       relativePath: selected,
       dryRun: true,
     });
@@ -211,10 +218,10 @@ export async function runSetup({
   }
 }
 
-async function runtimeConfig(home) {
-  const config = await loadConfig({ home });
+async function runtimeConfig(home, { stateRoot } = {}) {
+  const config = await loadConfig({ home, stateRoot });
   try {
-    return await configWithSecrets(config);
+    return await configWithSecrets(config, { home, stateRoot });
   } catch {
     if (config.providers.openai) config.providers.openai.api_key = '';
     return config;
@@ -362,11 +369,22 @@ export async function runCli(argv, {
   writeError = console.error,
   deps = {},
 } = {}) {
+  let rootOverride;
+  const stripped = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] !== '--config-root') { stripped.push(argv[index]); continue; }
+    const value = argv[++index];
+    if (rootOverride !== undefined || !value || value.startsWith('--')) {
+      writeError('invalid --config-root');
+      return 2;
+    }
+    rootOverride = value;
+  }
   const d = {
-    load: () => loadConfig({ home }),
-    loadRuntime: () => runtimeConfig(home),
+    load: () => loadConfig({ home, stateRoot: rootOverride }),
+    loadRuntime: () => runtimeConfig(home, { stateRoot: rootOverride }),
     setGitHubToken: (token) => setGitHubToken(token),
-    stateRoot: () => configStateRoot({ home }),
+    stateRoot: () => configStateRoot({ home, stateRoot: rootOverride }),
     doctor: runDoctor,
     process: processNote,
     scan: scanPaths,
@@ -383,6 +401,7 @@ export async function runCli(argv, {
     applyLinkedNotes,
     readNoteFile,
     noteUpdate: runNoteUpdate,
+    noteClassify: runNoteClassify,
     notePublish: runNotePublish,
     noteRequeue: runNoteRequeue,
     noteReviewRetry: runNoteReviewRetry,
@@ -394,14 +413,14 @@ export async function runCli(argv, {
     readLockState,
     ...deps,
   };
-  const [command = 'help', subcommand, ...rest] = argv;
+  const [command = 'help', subcommand, ...rest] = stripped;
 
   try {
     if (command === 'help' || command === '--help' || command === '-h') {
       write(HELP);
       return 0;
     }
-    if (command === 'setup') return runSetup({ home, write, ask: deps.ask, deps });
+    if (command === 'setup') return runSetup({ home, stateRoot: rootOverride, write, ask: deps.ask, deps });
     if (command === 'github-token') {
       const token = (subcommand ?? '').trim();
       if (!token) {
@@ -523,27 +542,38 @@ export async function runCli(argv, {
     }
     if (command === 'note') {
       const allowed = {
-        update: new Set(['--path', '--source', '--expected-file', '--replacement-file']),
-        publish: new Set(['--path', '--source', '--replacement-file']),
+        update: new Set(['--path', '--source', '--local-only', '--expected-file', '--replacement-file']),
+        publish: new Set(['--path', '--source', '--local-only', '--replacement-file']),
         'review-retry': new Set(['--path', '--source', '--expected-file']),
         requeue: new Set(['--path']),
+        classify: new Set(['--path', '--primary-topic', '--secondary-topic', '--resource-form']),
       }[subcommand];
       if (!allowed) return 2;
       const options = {};
+      options['--secondary-topic'] = [];
       for (let index = 0; index < rest.length; index += 1) {
         const flag = rest[index];
-        if (!allowed.has(flag) || Object.hasOwn(options, flag)) return 2;
+        if (!allowed.has(flag) || (flag !== '--secondary-topic' && Object.hasOwn(options, flag))) return 2;
+        if (flag === '--local-only') { options[flag] = true; continue; }
         const value = rest[++index];
         if (!value || value.startsWith('--')) return 2;
-        options[flag] = value;
+        if (flag === '--secondary-topic') options[flag].push(value);
+        else options[flag] = value;
       }
       if (!options['--path']) return 2;
-      if (subcommand !== 'requeue' && !options['--source']) return 2;
-      if (subcommand !== 'requeue' && (subcommand === 'publish' ? !options['--replacement-file'] : !options['--expected-file'])) return 2;
+      if (options['--local-only'] && options['--source']) return 2;
+      if (!['requeue', 'classify'].includes(subcommand) && !options['--local-only'] && !options['--source']) return 2;
+      if (subcommand === 'classify' && !options['--primary-topic']) return 2;
+      if (!['requeue', 'classify'].includes(subcommand) && (subcommand === 'publish' ? !options['--replacement-file'] : !options['--expected-file'])) return 2;
       if (subcommand === 'update' && !options['--replacement-file']) return 2;
 
       const config = await d.load();
       const stateRoot = d.stateRoot();
+      if (subcommand === 'classify') {
+        const result = await d.noteClassify({ config, stateRoot, relativePath: options['--path'], primaryTopic: options['--primary-topic'], secondaryTopics: options['--secondary-topic'], resourceForm: !options['--resource-form'] || options['--resource-form'] === 'null' ? null : options['--resource-form'] });
+        write(JSON.stringify(result, null, 2));
+        return 0;
+      }
       if (subcommand === 'requeue') {
         const result = await d.noteRequeue({ config, stateRoot, relativePath: options['--path'] });
         write(JSON.stringify(result, null, 2));
@@ -557,6 +587,7 @@ export async function runCli(argv, {
         stateRoot,
         relativePath: options['--path'],
         source: options['--source'],
+        localOnly: options['--local-only'] === true,
       };
       const result = subcommand === 'update'
         ? await d.noteUpdate({
@@ -678,7 +709,21 @@ export async function runCli(argv, {
       return 0;
     }
     if (command === 'worker') {
+      if (subcommand && (subcommand !== '--once' || rest.length)) return 2;
       const config = await d.loadRuntime();
+      if (subcommand === '--once') {
+        if (!config.activation_approved_at) throw Object.assign(new Error('activation_not_approved'), { code: 'activation_not_approved' });
+        const stateRoot = d.stateRoot();
+        const processed = [];
+        for (const relativePath of await d.scan(config, { stateRoot })) {
+          const started = Date.now();
+          const result = await d.process({ config, stateRoot, relativePath });
+          await d.log(stateRoot, 'processed', { path: result.path ?? relativePath, status: result.status, error: result.error, duration_ms: Date.now() - started }).catch(() => {});
+          processed.push(result);
+        }
+        write(JSON.stringify({ processed }));
+        return 0;
+      }
       await workerCommand(config, d.stateRoot(), d);
       return 0;
     }

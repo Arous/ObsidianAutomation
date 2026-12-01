@@ -46,11 +46,11 @@ function checkNote(note, record) {
 }
 
 
-function classificationPatch(data, classification) {
+function classificationPatch(data, classification, { automatic = false } = {}) {
   return {
     primary_topic: classification.primary_topic,
     secondary_topics: classification.secondary_topics,
-    summary: Object.hasOwn(data, 'summary') ? data.summary : classification.summary,
+    ...(!automatic ? { summary: Object.hasOwn(data, 'summary') ? data.summary : classification.summary } : {}),
     resource_form: classification.resource_form,
     taxonomy_version: classification.taxonomy_version,
   };
@@ -135,28 +135,30 @@ function approvedClassification(entry, taxonomy) {
 }
 
 async function applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry, moveFile, inspectLinks, automatic = false }) {
-  const destination = proposedDestination(config, relativePath, classification);
+  const destination = automatic ? relativePath : proposedDestination(config, relativePath, classification);
   if (entry.destination !== destination) throw failure('manifest_destination_mismatch');
-  if (!digestPattern.test(entry.link_snapshot_sha256 ?? '')) throw failure('link_audit_required');
-  const audit = inspectLinks ?? createLinkInspector({ config, stateRoot });
+  if (!automatic && !digestPattern.test(entry.link_snapshot_sha256 ?? '')) throw failure('link_audit_required');
+  const audit = automatic ? null : (inspectLinks ?? createLinkInspector({ config, stateRoot }));
   let auditTransition;
-  const patched = updateFrontmatter(text, classificationPatch(parseNote(text).data, classification));
+  const patched = updateFrontmatter(text, classificationPatch(parseNote(text).data, classification, { automatic }));
   const validate = async () => {
-    if (!inspectLinks) await verifyVaultBinding(config);
-    if (!allowedDestination(config, destination)) throw failure('protected_destination');
+    if (!automatic && !inspectLinks) await verifyVaultBinding(config);
     if (!allowedSource(config, relativePath, record, automatic ? ['public_auto'] : ['approved_guarded_note', 'public_source_only'])) throw failure('input_not_authorized');
+    if (!automatic && !allowedDestination(config, destination)) throw failure('protected_destination');
     if (entry.taxonomy_revision !== taxonomy.taxonomy_revision || entry.source_sha256 !== record.sha256) throw failure('stale_manifest');
     if (entry.destination !== destination || JSON.stringify(approvedClassification(entry, taxonomy)) !== JSON.stringify(classification)) throw failure('stale_manifest');
     const current = await readFile(await resolveSafeVaultPath(config.vault_path, relativePath), 'utf8');
     if (sha256(current) !== record.sha256 || current !== text) throw failure('stale_transaction');
     checkNote(validateNote(current, { maxBytes: config.max_note_bytes }), record);
-    try { await checkDestination(config, relativePath, destination); } catch (error) {
-      if (error.code !== 'destination_directory_missing') throw error;
+    if (!automatic) {
+      try { await checkDestination(config, relativePath, destination); } catch (error) {
+        if (error.code !== 'destination_directory_missing') throw error;
+      }
+      const impact = await audit({ phase: 'preflight', from: relativePath, to: destination, entry });
+      if (!impact || impact.complete !== true || impact.blocked === true || impact.snapshot_sha256 !== entry.link_snapshot_sha256 || impact.unauthorized_writes !== 0) throw failure('link_audit_blocked');
+      await ensureSubjectDirectoryLocked({ config, stateRoot, topic: classification.primary_topic });
+      await checkDestination(config, relativePath, destination);
     }
-    const impact = await audit({ phase: 'preflight', from: relativePath, to: destination, entry });
-    if (!impact || impact.complete !== true || impact.blocked === true || impact.snapshot_sha256 !== entry.link_snapshot_sha256 || impact.unauthorized_writes !== 0) throw failure('link_audit_blocked');
-    await ensureSubjectDirectoryLocked({ config, stateRoot, topic: classification.primary_topic });
-    await checkDestination(config, relativePath, destination);
   };
   const mover = async (from, to) => {
     const before = await audit({ phase: 'beforemove', from, to, entry });
@@ -188,7 +190,7 @@ async function applyClassification({ config, stateRoot, relativePath, text, reco
     move: destination === relativePath ? undefined : { from: relativePath, to: destination },
     moveFile: mover,
     validate,
-    postApply,
+    postApply: automatic ? undefined : postApply,
     rollbackOnFailure: false,
     retainEvidence: !automatic,
     deferMoveVerification: !moveFile && destination !== relativePath,
@@ -230,17 +232,11 @@ export async function processNote({ config, stateRoot, relativePath, complete = 
       const latest = await readText(await resolveSafeVaultPath(config.vault_path, relativePath));
       if (sha256(latest) !== record.sha256 || latest !== text) throw failure('stale_transaction');
     }
-    const destination = proposedDestination(config, relativePath, classification);
+    const destination = manifestEntry ? proposedDestination(config, relativePath, classification) : relativePath;
     if (dryRun) return { status: 'dry-run', action: manifestEntry ? 'apply' : 'classify', path: relativePath, proposed_path: destination, classification };
     if (manifestEntry) return await applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry: manifestEntry, moveFile, inspectLinks });
-    if (!inspectLinks) await verifyVaultBinding(config);
-    const snapshot = await snapshotLinks({ vaultName: config.vault_name });
-    const entry = {
-      id: `auto-${randomUUID()}`, decision: 'apply', taxonomy_revision: taxonomy.taxonomy_revision,
-      source_sha256: record.sha256, destination, classification,
-      link_snapshot_sha256: linkSnapshotHash(snapshot), authorized_backlinks: [],
-    };
-    return await applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry, moveFile, inspectLinks, automatic: true });
+    const entry = { decision: 'apply', taxonomy_revision: taxonomy.taxonomy_revision, source_sha256: record.sha256, destination, classification };
+    return await applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry, automatic: true });
   } catch (error) {
     return { status: 'blocked', path: relativePath, error: typeof error?.code === 'string' ? error.code : 'classification_failed', ...(error?.transaction_id ? { transaction_id: error.transaction_id } : {}) };
   }

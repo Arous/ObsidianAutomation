@@ -101,8 +101,13 @@ test('producer-queued candidates with private frontmatter changes never enter an
   assert.match(prompt, /PUBLIC_VERIFIED_REMOTE_ONLY/u);
   for (const secret of ['PRIVATE_CANDIDATE_TITLE', 'PRIVATE_CANDIDATE_SUMMARY', 'PRIVATE_CANDIDATE_TAG', 'PRIVATE_MAIN_TITLE', 'PRIVATE_MAIN_SEED', 'PRIVATE_MAIN_BODY', 'locked.md', 'local.md', 'scope.md', 'new.md']) assert.equal(prompt.includes(secret), false);
   for (const item of candidates) assert.equal(await readFile(path.join(vault, item.relativePath), 'utf8'), item.changed);
-  const classified = parseNote(await readFile(path.join(vault, '10 노트/개발 워크플로/new.md'), 'utf8'));
+  const classified = parseNote(await readFile(path.join(vault, main.relativePath), 'utf8'));
   assert.equal(classified.body, parseNote(mainText).body);
+  assert.equal(classified.data.primary_topic, classification.primary_topic);
+  assert.deepEqual(classified.data.secondary_topics, classification.secondary_topics);
+  assert.equal(classified.data.resource_form, classification.resource_form);
+  assert.equal(classified.data.taxonomy_version, classification.taxonomy_version);
+  assert.equal(Object.hasOwn(classified.data, 'summary'), false);
 });
 
 test('an existing public-source-only update without approved projection is held without remote requests', async (t) => {

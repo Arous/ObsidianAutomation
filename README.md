@@ -1,6 +1,6 @@
 # Obsidian AI 자동 분류 v1
 
-> 전환 중: `subject-v2` registry·processor·입력 가드와 manifest/link audit이 구현 중입니다. 기존 domain migration CLI는 제거되었습니다. 실제 Obsidian 이동·링크 자동 갱신·Base 조회 공개 fixture는 아직 검증하지 않았습니다. 서비스 재시작 및 실제 Vault 적용 금지.
+`subject-v2` 자동 분류는 노트를 이동하지 않고 현재 위치의 주제 필드만 갱신합니다.
 
 ### 주제 전환 준비 계약
 
@@ -13,7 +13,7 @@
 - `buildSubjectBases`는 대표 또는 연관 주제로 조회하는 Base 20개와 진입목차를 만들고, `stageSubjectBases`는 Vault 밖 staging 디렉터리에 새 파일로만 씁니다. 기존 Vault Base는 건드리지 않습니다. 공식 [Bases syntax](https://help.obsidian.md/bases/syntax)의 YAML·필터·열 구성을 따르지만 실제 Base query와 렌더링은 후속 공개 fixture에서 검증해야 합니다.
 - 전체 manifest는 확정된 172-final, A10, 보호 공개 최종결정과 fresh inventory를 결합합니다. `public_source_only`는 공개 출처 판정이며 로컬 개인 본문 의미 검증 또는 모델 입력 승인이 아닙니다. 링크 자동 갱신 동작은 사용자 설정을 바꾸지 않고 단계 III 전 공개 fixture에서 확인합니다.
 
-macOS에서 Obsidian vault의 `00 수집함` 노트를 AI로 분류하고 `10 노트`로 이동하는 단일 로컬 워커입니다. 본문과 첫 H1은 수정하지 않으며, 이동은 Obsidian CLI를 거쳐 내부 링크를 갱신합니다.
+macOS에서 Obsidian vault의 공개 입력 후보를 AI로 분류하는 단일 로컬 워커입니다. 자동 분류는 본문과 경로를 변경하지 않습니다.
 
 ## 요구 사항
 
@@ -22,8 +22,7 @@ macOS에서 Obsidian vault의 `00 수집함` 노트를 AI로 분류하고 `10 �
 - Obsidian 설정에서 CLI, Bases 코어 플러그인, `Automatically update internal links` 활성화
 - 선택한 vault가 Obsidian에 동일한 고유 이름/경로로 등록되어 있어야 함
 - OpenAI API 키
-- 자동 분류는 기존 OpenAI 인증 경로의 `gpt-6.1-terra` / `high`만 사용하며 fallback은 사용하지 않습니다.
-- 로컬 모델은 고정 진단 요청에만 사용할 수 있으며, 개인 노트 본문을 대체 provider로 보내지 않습니다.
+- 자동 분류는 공개 근거만 `openai` 또는 `omp` provider에 전달합니다. `local` provider는 진단 요청용입니다.
 
 ## 설치와 최초 활성화
 
@@ -53,6 +52,7 @@ obsidian-automation run-once --dry-run "00 수집함/샘플.md"
 ```text
 setup
 doctor
+worker --once
 run-once --dry-run [vault-relative-note.md]
 service install|uninstall|status
 restore list|<transaction-id>
@@ -63,11 +63,17 @@ linked-notes plan --source-uri <obsidian-uri> [--vault-root <path>] [--refresh-r
 linked-notes apply --plan <private-plan.json> --packet <private-packet.json> [--dry-run]
 note update --path <vault-relative.md> --source <canonical-url> --expected-file <full-original.md> --replacement-file <full-new.md>
 note publish --path <vault-relative.md> --source <canonical-url> --replacement-file <full-new.md>
+note publish --path <vault-relative.md> --local-only --replacement-file <full-new.md>
+note update --path <vault-relative.md> --local-only --expected-file <full-original.md> --replacement-file <full-new.md>
+note classify --path <vault-relative.md> --primary-topic <topic> [--secondary-topic <topic>]... [--resource-form <form|null>]
+note requeue --path <vault-relative.md>
 note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <full-current.md>
 note search [--field key=value]... [--topic <topic>]... [--tag <tag>]... [--text <query>] [--scope inbox|notes|review|all] [--fields a,b] [--limit <n>] [--json]
 lock status [--vault <path>]
 lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
 ```
+
+모든 명령에서 `--config-root <dir>`를 지정하면 설정, 로그, 백업 및 transaction 상태를 해당 디렉터리에 둡니다. vault 잠금과 Keychain은 별도로 공유됩니다. `worker --once`는 인가된 후보를 한 번 순차 처리하고 종료합니다.
 
 `service uninstall`은 LaunchAgent만 중지·삭제합니다. vault, 설정, Keychain, 로그와 백업은 보존합니다.
 
@@ -78,7 +84,7 @@ lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-pr
 - 익명 공개 응답과 경로 공개는 발행자의 실수로 공개된 내용이 없다는 보장이 아닙니다. CSS/스크립트와 description이 함께 없는 경우, 미등재 경로, 쿼리가 필요한 페이지, IPv6 전용 사이트 등은 보류될 수 있습니다. 로컬 본문·제목·요약·태그·연관 이름은 모델에 보내지 않습니다.
 - 공개 분류 prompt에는 관련 노트 후보 색인을 넣지 않습니다. 본문 hash가 같더라도 frontmatter 변경은 후보의 전체 파일 SHA로 감지하며, 보호 경로·잠금·local-only 변경을 공개 전송 근거로 취급하지 않습니다.
 - `approved_guarded_note`의 인가 범위는 기존 safe-input 발췌와 별도로 확인된 공개 근거뿐입니다. 현재 자동 경로는 기존 safe-input 발췌를 재전송하지 않으며, 해당 발췌에 대한 별도 실행 계약이 없는 기존 노트는 보류합니다. source SHA는 stale 검사용입니다.
-- 신규 공개 후보는 모델 응답을 검증한 후 잠금·목적지·Obsidian 링크 identity 감사를 통과해야 이동합니다. 자동 경로는 어떤 역링크 쓰기도 묵시적으로 승인하지 않습니다. 기존 재분류는 별도 승인 manifest의 결정만 모델 재호출 없이 적용합니다.
+- 신규 공개 후보는 모델 응답을 검증한 후 vault 잠금과 원본 검사를 거쳐 기존 위치의 네 주제 필드만 갱신합니다. 기존 재분류는 별도 승인 manifest의 결정만 모델 재호출 없이 적용합니다.
 - 대표 주제 하나와 연관 주제 배열을 사용합니다. 연관 주제 0~2개는 권고이며 상한이 아닙니다. 불확실한 자료형태는 `null`입니다. `classification_locked`, `local_only`, 별도 scope는 보호합니다.
 
 ## 주제 체계
@@ -150,6 +156,7 @@ note review-retry --path "90 검토/기술.md" --source https://example.com/tech
 - `publish`는 `paths.inbox`에만 쓰고, 대상이 없을 때만 생성하며, 잠금 안에서 같은 `source` 노트가 없는지 다시 확인합니다. `created`가 필요하고 automation 소유 필드를 미리 채운 노트는 거부합니다. 첨부 파일 생성은 이 명령의 범위가 아니며, 기존 파일을 덮어쓰지 않는 생성 규칙을 따로 지켜야 합니다.
 - 게시·갱신 결과의 `classification_input`은 `queued`, `held`, `queue_failed` 중 하나입니다. `queued`는 공개 근거 검증 전의 후보 상태일 뿐 분류 완료가 아닙니다. 기존 수동 주제 필드가 있는 노트는 자동 덮어쓰지 않습니다.
 - `review-retry`는 적격성 및 기대 바이트를 확인한 뒤 `held`와 `review_retry_not_authorized`를 반환합니다. `classification_status`나 retry 횟수를 변경하지 않으며 기존 개인 본문을 공개 입력으로 승격하지 않습니다.
+- `--local-only` 게시와 갱신에는 `local_only: true`가 필요하며 공개 입력 후보를 생성하지 않습니다. 게시 경로는 수집함 또는 `LORE/`, 갱신 경로는 관리 폴더 또는 `LORE/`입니다. `note classify`는 잠긴 노트를 거부하고 taxonomy에 맞는 주제 필드만 변경합니다.
 - 실패 코드에는 `stale_transaction`, `source_missing`, `source_ambiguous`, `source_moved`, `source_unverifiable`, `duplicate_source`, `destination_exists`, `automation_field_removed|changed|added`, `attachment_removed`, `attachment_unverifiable`, `bom_mismatch`, `retry_not_eligible`, `invalid_path`, `symlink_not_supported`, `lock_busy`, `lock_guard_busy`, `unprotected_writer`가 있습니다. 기존 노트의 BOM과 준비한 파일의 BOM이 다르면 갱신을 거부합니다.
 
 출처 검색은 관리 폴더 안의 심볼릭 링크를 따라가지 않고 작업을 중단합니다. YAML이 잘못된 노트는 단순한 한 줄짜리 최상위 속성에서 출처를 확실히 읽을 수 있을 때만 검색에 포함합니다. 복잡하거나 모호한 frontmatter는 `source_unverifiable`로 중단합니다. 기존 파일명은 검색할 수 있지만, 변경 대상 경로는 `resolveSafeVaultPath`의 제한을 통과해야 합니다.
@@ -176,7 +183,7 @@ obsidian-automation lock release [--vault <path>] --owner-none --confirm-process
 
 잠금은 새 코드를 로드한 프로세스만 참여시킵니다. note 명령은 `launchctl`에서 워커 pid를 읽고 `<lockRoot>/participants/<vault-hash>/<pid>.json`의 protocol 2 스탬프와 해당 프로세스의 로컬 Unix 소켓 challenge 응답을 확인합니다. 스탬프만 남은 종료 프로세스나 이전 프로토콜의 워커는 `unprotected_writer`로 거부합니다. 소켓은 같은 사용자만 접근하는 `/tmp/obsidian-automation-<uid>/` 아래에 생성됩니다. 실행 중인 워커를 재시작할 때는 진행 중인 작업이 끝나도록 정상 종료를 사용합니다. note 명령과 스킬은 서비스를 자동으로 재시작하지 않습니다. 서비스가 로드되지 않았을 때 별도로 실행 중인 구버전 프로세스는 탐지하지 못하므로 업그레이드할 때 중지해야 합니다.
 
-이 게이트는 note 명령에 적용됩니다. `subject apply`, `linked-notes apply`, `restore`는 같은 잠금에 참여하지만 워커 스탬프를 확인하지 않습니다. 전환 검증이 끝나기 전에는 서비스를 재시작하거나 운영 명령을 실행하지 마세요.
+이 게이트는 게시·갱신과 review-retry에 적용됩니다. `note classify`, `subject apply`, `linked-notes apply`, `restore`는 같은 잠금에 참여하지만 워커 스탬프를 확인하지 않습니다.
 
 ## 테스트
 

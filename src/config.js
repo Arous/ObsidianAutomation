@@ -43,8 +43,8 @@ function run(argv) {
 }
 `;
 
-export function stateRoot({ home = homedir() } = {}) {
-  return path.join(home, 'Library', 'Application Support', 'ObsidianAutomation');
+export function stateRoot({ home = homedir(), stateRoot: override } = {}) {
+  return override ?? path.join(home, 'Library', 'Application Support', 'ObsidianAutomation');
 }
 
 export function configPath(options = {}) {
@@ -98,8 +98,8 @@ function withoutKeys(value, parentKey = '') {
     .map(([key, child]) => [key, withoutKeys(child, key)]));
 }
 
-export async function saveConfig(config, { home = homedir() } = {}) {
-  const filePath = configPath({ home });
+export async function saveConfig(config, { home = homedir(), stateRoot } = {}) {
+  const filePath = configPath({ home, stateRoot });
   await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const temporary = path.join(path.dirname(filePath), `.config-${randomUUID()}.tmp`);
   try {
@@ -111,10 +111,10 @@ export async function saveConfig(config, { home = homedir() } = {}) {
   }
 }
 
-export async function loadConfig({ home = homedir() } = {}) {
+export async function loadConfig({ home = homedir(), stateRoot } = {}) {
   let saved = {};
   try {
-    saved = JSON.parse(await readFile(configPath({ home }), 'utf8'));
+    saved = JSON.parse(await readFile(configPath({ home, stateRoot }), 'utf8'));
   } catch (error) {
     if (error.code !== 'ENOENT') throw error;
   }
