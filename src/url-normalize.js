@@ -66,7 +66,7 @@ export function extractYoutubeVideoId(source) {
     const match = /^\/([A-Za-z0-9_-]{11})\/?$/u.exec(url.pathname);
     if (match) videoId = match[1];
   } else if (YOUTUBE_HOSTS.has(host)) {
-    if (url.pathname === '/watch') {
+    if (/^\/watch\/?$/u.test(url.pathname)) {
       const candidates = url.searchParams.getAll('v');
       if (candidates.length === 1 && YOUTUBE_ID_RE.test(candidates[0])) {
         videoId = candidates[0];

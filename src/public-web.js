@@ -114,8 +114,6 @@ async function get(value, { sameOrigin = false, samePath = false, relatedOrigin 
   throw fail('public_source_unverifiable');
 }
 
-const BOT_USER_AGENT = 'obsidianautomation/1.0';
-
 function parseRobotsGroups(body) {
   const groups = [];
   let current = null;
@@ -148,13 +146,13 @@ function parseRobotsGroups(body) {
 function robotsPatternMatches(pattern, pathname) {
   const anchored = pattern.endsWith('$');
   const core = anchored ? pattern.slice(0, -1) : pattern;
-  const escaped = core.replace(/[.+?^${}()|[\]\\]/gu, '\\$&').replace(/\*/gu, '.*');
+  const escaped = core.replace(/[.+?^${}()|[\]\\]/gu, '\\$&').replace(/\*+/gu, '.*');
   return new RegExp(`^${escaped}${anchored ? '$' : ''}`, 'u').test(pathname);
 }
 
 export function robotsAllows(body, pathname) {
   const groups = parseRobotsGroups(body);
-  const specific = groups.filter((group) => group.agents.some((agent) => agent !== '*' && BOT_USER_AGENT.startsWith(agent)));
+  const specific = groups.filter((group) => group.agents.some((agent) => agent === 'obsidianautomation' || agent === 'obsidianautomation/1.0'));
   const selected = specific.length ? specific : groups.filter((group) => group.agents.includes('*'));
   if (!selected.length) return true;
 

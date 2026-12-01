@@ -420,7 +420,13 @@ export async function runCli(argv, {
       write(HELP);
       return 0;
     }
-    if (command === 'setup') return runSetup({ home, stateRoot: rootOverride, write, ask: deps.ask, deps });
+    if (command === 'setup') {
+      if (rootOverride !== undefined) {
+        writeError('setup refuses LaunchAgent mutation with --config-root');
+        return 2;
+      }
+      return runSetup({ home, stateRoot: rootOverride, write, ask: deps.ask, deps });
+    }
     if (command === 'github-token') {
       const token = (subcommand ?? '').trim();
       if (!token) {

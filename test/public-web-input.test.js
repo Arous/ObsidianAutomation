@@ -508,6 +508,9 @@ test('robotsAllows follows RFC 9309 user-agent groups, longest match, wildcards,
   assert.equal(robotsAllows(otherBotBlock, '/article'), true);
 
   assert.equal(robotsAllows('User-agent: *\nDisallow: /\n', '/article'), false);
+  assert.equal(robotsAllows('User-agent: obsidian\nAllow: /\nUser-agent: *\nDisallow: /\n', '/article'), false);
+  assert.equal(robotsAllows(`User-agent: *\nDisallow: /${'*'.repeat(100)}blocked$\n`, `/${'a'.repeat(100)}open`), true);
+  assert.equal(robotsAllows('User-agent: *\nDisallow: /a***blocked$\n', '/abcblocked'), false);
 
   const specificOverridesWildcard = [
     'User-agent: ObsidianAutomation',

@@ -12,6 +12,7 @@ test('extractYoutubeVideoId accepts watch, youtu.be, shorts, and live URLs and s
   const expected = { videoId: id, canonicalUrl: `https://www.youtube.com/watch?v=${id}` };
   for (const url of [
     `https://youtube.com/watch?v=${id}`,
+    `https://youtube.com/watch/?v=${id}`,
     `https://www.youtube.com/watch?v=${id}&t=42&si=abc123&feature=youtu.be`,
     `https://m.youtube.com/watch?v=${id}&list=PL123&pp=ygUI`,
     `https://youtu.be/${id}?si=sharetoken&utm_source=x`,
@@ -32,6 +33,7 @@ test('extractYoutubeVideoId rejects non-https, credentials, port, hash, or inval
     'https://youtu.be/dQw4w9WgXcQ#frag',
     'https://www.youtube.com/watch?v=too_short',
     'https://www.youtube.com/watch?v=dQw4w9WgXcQ&v=other123456',
+    'https://www.youtube.com/watch//?v=dQw4w9WgXcQ',
     'https://www.youtube.com/channel/UC12345678901',
     'not a url',
   ]) {

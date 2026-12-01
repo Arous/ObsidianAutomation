@@ -1026,6 +1026,11 @@ export async function runNotePublish({
     if (note.data.local_only !== true) fail('local_only_required', relativePath);
     for (const key of Object.keys(note.data)) if (automationField(key)) fail('automation_field_added', key);
     await activation({ vaultRoot: config.vault_path });
+    const { filePath } = await noteText(config.vault_path, relativePath).catch((error) => {
+      if (error.code === 'target_missing') return { filePath: null };
+      throw error;
+    });
+    if (filePath) fail('destination_exists', relativePath);
     const validate = async () => { await managedNotePath(config.vault_path, relativePath); };
     const transactionId = await apply({ vaultRoot: config.vault_path, stateRoot, writes: new Map([[relativePath, replacementText]]), expected: new Map([[relativePath, null]]), validate });
     return { status: 'published', path: relativePath, local_only: true, transaction_id: transactionId, classification_input: 'local_only' };

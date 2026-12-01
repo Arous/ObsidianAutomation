@@ -47,6 +47,9 @@ test('isolated CLI local notes, manual classification, and one-shot worker', asy
     assert.equal(await cli(['--config-root', stateRoot, 'note', 'update', '--path', note, '--local-only', '--expected-file', first, '--replacement-file', next]), 0, errors.join(' '));
     assert.equal(await readFile(path.join(vault, note), 'utf8'), replacement);
   }
+  assert.equal(await cli(['--config-root', stateRoot, 'note', 'publish', '--path', 'LORE/b.md', '--local-only', '--replacement-file', first]), 1);
+  assert.ok(errors.includes('destination_exists'));
+  assert.equal(await readFile(path.join(vault, 'LORE/b.md'), 'utf8'), replacement);
   assert.equal(await cli(['note', 'classify', '--path', '00 수집함/a.md', '--primary-topic', '개발 워크플로', '--secondary-topic', '에이전트 실행·관리', '--resource-form', 'null', '--config-root', stateRoot]), 0, errors.join(' '));
   const note = parseNote(await readFile(path.join(vault, '00 수집함/a.md'), 'utf8'));
   assert.equal(note.body, 'Updated\n');
@@ -180,6 +183,11 @@ test('published YouTube input is queued and classified in place', async (t) => {
 test('isolated config root refuses service install and uninstall', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'phase1-service-'));
   t.after(() => rm(root, { recursive: true, force: true }));
+  for (const args of [['--config-root', root, 'setup'], ['setup', '--config-root', root]]) {
+    const errors = [];
+    assert.equal(await runCli(args, { home: root, write: assert.fail, writeError: (value) => errors.push(value), deps: { ask: assert.fail, install: assert.fail } }), 2);
+    assert.match(errors[0], /LaunchAgent.*--config-root/u);
+  }
   for (const command of ['install', 'uninstall']) {
     const errors = [];
     const result = await runCli(['--config-root', root, 'service', command], {
