@@ -24,6 +24,7 @@ import { queuePublicInput, readPublicInput } from './public-input.js';
 import { defaultLockRoot } from './vault-lock.js';
 import { loadTaxonomy } from './taxonomy.js';
 import { normalizeClassification } from './classifier.js';
+import { canonicalSourceIdentity } from './url-normalize.js';
 
 // Protocol 2 requires a live per-pid endpoint next to the stamp. A protocol 1 stamp
 // proves nothing about the process that owns the pid now, so it fails closed.
@@ -390,12 +391,7 @@ function sourceIdentity(source) {
   try {
     const url = new URL(source);
     if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password) return null;
-    url.hash = '';
-    for (const key of [...url.searchParams.keys()]) {
-      if (key.toLowerCase().startsWith('utm_')) url.searchParams.delete(key);
-    }
-    url.search = url.searchParams.toString();
-    return url.href;
+    return canonicalSourceIdentity(source);
   } catch {
     return null;
   }
@@ -986,7 +982,7 @@ export async function runNoteUpdate({
 
   const text = await currentNoteText({ config, relativePath, source, walk });
   const priorCandidate = await readPublicInput({ config, stateRoot, relativePath });
-  const continuesPublishedInput = priorCandidate?.source === source
+  const continuesPublishedInput = priorCandidate && sourceIdentity(priorCandidate.source) === sourceIdentity(source)
     && priorCandidate.sha256 === createHash('sha256').update(expectedText).digest('hex');
   if (text !== expectedText) fail('stale_transaction', 'expected file does not match the note on disk');
 
@@ -1007,7 +1003,7 @@ export async function runNoteUpdate({
   });
   let classificationInput = 'held';
   try {
-    if (continuesPublishedInput && await queuePublicInput({ config, stateRoot, relativePath, source, text: planned })) classificationInput = 'queued';
+    if (continuesPublishedInput && await queuePublicInput({ config, stateRoot, relativePath, source: priorCandidate.source, text: planned })) classificationInput = 'queued';
   } catch { classificationInput = 'queue_failed'; }
   return { status: 'updated', path: relativePath, source, transaction_id: transactionId, classification_input: classificationInput };
 }

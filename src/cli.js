@@ -672,6 +672,10 @@ export async function runCli(argv, {
       return result.status === 'applied' ? 0 : 1;
     }
     if (command === 'service') {
+      if (rootOverride !== undefined && ['install', 'uninstall'].includes(subcommand)) {
+        writeError('service install/uninstall refuses LaunchAgent mutation with --config-root');
+        return 2;
+      }
       if (subcommand === 'install') {
         const plistPath = await d.install(await d.loadRuntime());
         write(plistPath);

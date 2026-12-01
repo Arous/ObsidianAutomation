@@ -110,3 +110,83 @@ test('worker once classifies queued public input in place without summary or lin
   assert.equal(note.data.primary_topic, '개발 워크플로');
   assert.equal(Object.hasOwn(note.data, 'summary'), false);
 });
+
+test('canonical source variants block duplicate publishes', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'phase1-identity-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const vault = path.join(root, 'vault');
+  const stateRoot = path.join(root, 'state');
+  for (const dir of ['00 수집함', '10 노트', '90 검토']) await mkdir(path.join(vault, dir), { recursive: true });
+  const config = { ...defaultConfig({ home: root }), vault_path: vault, activation_approved_at: 'yes' };
+  await saveConfig(config, { home: root, stateRoot });
+  const errors = [];
+  const cli = (args) => runCli(['--config-root', stateRoot, ...args], {
+    home: root, write: () => {}, writeError: (value) => errors.push(value),
+    deps: { notePublish: (args) => runNotePublish({ ...args, activation: async () => {}, apply: (opts) => applyTransaction({ ...opts, lockRoot: path.join(root, 'locks') }) }) },
+  });
+  const cases = [
+    ['https://github.com/ChromeDevTools/demo', 'https://github.com/chromedevtools/demo'],
+    ['https://arxiv.org/html/2611.29062v1', 'https://arxiv.org/abs/2611.29062v2', 'https://huggingface.co/papers/2611.29062'],
+    ['https://youtu.be/dQw4w9WgXcQ?si=xyz', 'https://www.youtube.com/watch?v=dQw4w9WgXcQ'],
+  ];
+  for (const [index, variants] of cases.entries()) {
+    for (const [variant, source] of variants.entries()) {
+      const replacement = path.join(root, 'replacement.md');
+      await writeFile(replacement, `---\nsource: ${source}\ncreated: 2026-01-01\n---\nBody\n`);
+      const result = await cli(['note', 'publish', '--path', `00 수집함/${index}-${variant}.md`, '--source', source, '--replacement-file', replacement]);
+      assert.equal(result, variant === 0 ? 0 : 1, errors.join(' '));
+      if (variant) assert.equal(errors.at(-1), 'detail: 00 수집함/' + index + '-0.md');
+      if (variant) assert.ok(errors.includes('duplicate_source'));
+    }
+  }
+});
+
+test('published YouTube input is queued and classified in place', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'phase1-youtube-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const vault = path.join(root, 'vault');
+  const stateRoot = path.join(root, 'state');
+  for (const dir of ['00 수집함', '10 노트', '90 검토']) await mkdir(path.join(vault, dir), { recursive: true });
+  const config = { ...defaultConfig({ home: root }), vault_path: vault, activation_approved_at: 'yes' };
+  await saveConfig(config, { home: root, stateRoot });
+  const source = 'https://youtu.be/dQw4w9WgXcQ?si=xyz';
+  const relativePath = '00 수집함/video.md';
+  const replacement = path.join(root, 'replacement.md');
+  await writeFile(replacement, `---\nsource: ${source}\ncreated: 2026-01-01\n---\n# Original\n`);
+  const output = [];
+  const deps = {
+    notePublish: (args) => runNotePublish({ ...args, activation: async () => {}, apply: (opts) => applyTransaction({ ...opts, lockRoot: path.join(root, 'locks') }) }),
+    process: (args) => processNote({ ...args, complete: async () => ({ value: {
+      primary_topic: '개발 워크플로', secondary_topics: [], summary: 'generated', resource_form: null, taxonomy_version: 'subject-v2',
+    } }) }),
+    log: async () => {},
+  };
+  const cli = (args) => runCli(['--config-root', stateRoot, ...args], { home: root, deps, write: (value) => output.push(value), writeError: assert.fail });
+  assert.equal(await cli(['note', 'publish', '--path', relativePath, '--source', source, '--replacement-file', replacement]), 0);
+  assert.equal(JSON.parse(output.at(-1)).classification_input, 'queued');
+  const oldFetch = globalThis.fetch;
+  globalThis.fetch = async (url) => {
+    assert.ok(String(url).startsWith('https://www.youtube.com/oembed?'));
+    return new Response(JSON.stringify({ title: 'Video', author_name: 'Channel' }), { status: 200 });
+  };
+  t.after(() => { globalThis.fetch = oldFetch; });
+  assert.equal(await cli(['worker', '--once']), 0);
+  assert.equal(JSON.parse(output.at(-1)).processed[0].status, 'classified');
+  const note = parseNote(await readFile(path.join(vault, relativePath), 'utf8'));
+  assert.equal(note.body, '# Original\n');
+  assert.equal(note.data.primary_topic, '개발 워크플로');
+});
+
+test('isolated config root refuses service install and uninstall', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'phase1-service-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  for (const command of ['install', 'uninstall']) {
+    const errors = [];
+    const result = await runCli(['--config-root', root, 'service', command], {
+      home: root, write: assert.fail, writeError: (value) => errors.push(value),
+      deps: { install: assert.fail, uninstall: assert.fail },
+    });
+    assert.equal(result, 2);
+    assert.match(errors[0], /LaunchAgent.*--config-root/u);
+  }
+});
