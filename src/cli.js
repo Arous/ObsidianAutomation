@@ -561,7 +561,13 @@ export async function runCli(argv, {
         options[flag] = value;
       }
       if (!options['--json'] || !options['--path'] || !options['--publish-transaction'] || !options['--expected-vault-root'] || !options['--expected-state-root']) return 2;
-      const config = await d.load();
+      let config;
+      try {
+        config = await d.load();
+      } catch {
+        write(JSON.stringify({ version: 1, relation: 'unlinked', savedRevision: null, currentRevision: null, transactionIds: [], backupSha256: null, observedAt: new Date().toISOString(), reason: 'evidence_unavailable' }));
+        return 1;
+      }
       const result = await d.noteEvidence({
         vaultRoot: config.vault_path,
         stateRoot: d.stateRoot(),

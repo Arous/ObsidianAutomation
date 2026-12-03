@@ -1,11 +1,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { runCli } from '../src/cli.js';
+import { readNoteEvidence } from '../src/note-evidence.js';
 import { applyTransaction } from '../src/vault.js';
 
 const note = 'inbox/note.md';
@@ -115,6 +116,74 @@ test('stale expected revision and mismatched canonical roots fail closed', async
   assert.equal(stale.code, 1);
   const wrongRoot = await f.invoke([], { stateRoot: () => f.root });
   assert.equal(wrongRoot.value.reason, 'evidence_unavailable');
+});
+
+test('root alias retarget and canonical directory replacement during evidence read fail closed', async (t) => {
+  for (const kind of ['vault-alias', 'state-alias', 'vault-replaced', 'state-replaced']) {
+    const f = await fixture(t);
+    const isVault = kind.startsWith('vault');
+    const target = isVault ? f.vault : f.state;
+    const alias = path.join(f.root, 'alias');
+    const alternate = path.join(f.root, 'alternate');
+    await mkdir(alternate);
+    await symlink(target, alias);
+    const result = await readNoteEvidence({
+      vaultRoot: isVault ? alias : f.vault,
+      stateRoot: isVault ? f.state : alias,
+      expectedVaultRoot: f.vault,
+      expectedStateRoot: f.state,
+      publishTransaction: f.publish,
+      relativePath: note,
+    }, {
+      afterFirstJournal: async () => {
+        if (kind.endsWith('alias')) {
+          await rm(alias);
+          await symlink(alternate, alias);
+        } else {
+          await rename(target, `${target}-old`);
+          await mkdir(target);
+        }
+      },
+    });
+    assert.equal(result.relation, 'unlinked', kind);
+    assert.equal(result.reason, 'stale_snapshot', kind);
+  }
+});
+
+test('array-valued hashes cannot be emitted or accepted in chain entries', async (t) => {
+  const f = await fixture(t);
+  const original = JSON.parse(await readFile(f.journal, 'utf8'));
+  await writeFile(f.journal, JSON.stringify({ ...original, entries: [{ ...original.entries[0], after_hash: [sha('saved')] }] }));
+  let result = (await f.invoke()).value;
+  assert.equal(result.reason, 'broken_chain');
+  assert.equal(result.savedRevision, null);
+  await writeFile(f.journal, JSON.stringify(original));
+  const id = await f.apply('next', 'saved');
+  const edgePath = path.join(f.state, 'transactions', `${id}.json`);
+  const edge = JSON.parse(await readFile(edgePath, 'utf8'));
+  for (const field of ['before_hash', 'after_hash']) {
+    await writeFile(edgePath, JSON.stringify({ ...edge, entries: [{ ...edge.entries[0], [field]: [edge.entries[0][field]] }] }));
+    result = (await f.invoke()).value;
+    assert.equal(result.reason, 'broken_chain', field);
+    assert.equal(result.relation, 'unlinked');
+  }
+});
+
+test('malformed config produces a closed diagnostic without private excerpts', async (t) => {
+  const f = await fixture(t);
+  const privateText = 'SECRET_CONFIG_SENTINEL';
+  await writeFile(path.join(f.state, 'config.json'), `{\"vault_path\": \"${privateText}\" invalid}`);
+  const output = [];
+  const errors = [];
+  const code = await runCli(['--config-root', f.state, 'note', 'evidence', '--publish-transaction', f.publish, '--path', note, '--expected-vault-root', f.vault, '--expected-state-root', f.state, '--json'], {
+    home: f.root,
+    write: (value) => output.push(value),
+    writeError: (value) => errors.push(value),
+  });
+  assert.equal(code, 1);
+  assert.equal(JSON.parse(output[0]).reason, 'evidence_unavailable');
+  assert.equal(JSON.stringify({ output, errors }).includes(privateText), false);
+  assert.deepEqual(errors, []);
 });
 
 test('invalid journals and unsupported moves do not disclose content', async (t) => {
