@@ -1,4 +1,5 @@
 #define _DARWIN_C_SOURCE
+#define _GNU_SOURCE
 #include <sys/types.h>
 #include <sys/stat.h>
 #include <fcntl.h>
@@ -8,6 +9,10 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <linux/openat2.h>
+#endif
 
 /* fd 3 is the already-open vault or state directory. */
 static int fail(void) {
@@ -18,31 +23,26 @@ static int fail(void) {
 
 static int open_beneath(const char *relative, int directory) {
   if (!relative[0] || relative[0] == '/' || strlen(relative) > 4096) { errno = EINVAL; return -1; }
-  char *copy = strdup(relative);
-  if (!copy) return -1;
-  int parent = dup(3);
-  if (parent < 0) { free(copy); return -1; }
-  char *part = copy;
-  for (;;) {
-    char *slash = strchr(part, '/');
-    if (slash) *slash = '\0';
-    if (!*part || !strcmp(part, ".") || !strcmp(part, "..")) { errno = EINVAL; close(parent); free(copy); return -1; }
-    int flags = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
-    if (slash || directory) flags |= O_DIRECTORY;
-    int next = openat(parent, part, flags);
-    if (next < 0) {
-      int saved = errno;
-      struct stat info;
-      if (fstatat(parent, part, &info, AT_SYMLINK_NOFOLLOW) == 0 && S_ISLNK(info.st_mode)) saved = ELOOP;
-      close(parent); free(copy); errno = saved; return -1;
-    }
-    close(parent);
-    parent = next;
+  const char *part = relative;
+  while (*part) {
+    const char *slash = strchr(part, '/');
+    size_t length = slash ? (size_t)(slash - part) : strlen(part);
+    if (!length || (length == 1 && part[0] == '.') || (length == 2 && part[0] == '.' && part[1] == '.')) { errno = EINVAL; return -1; }
     if (!slash) break;
     part = slash + 1;
+    if (!*part) { errno = EINVAL; return -1; }
   }
-  free(copy);
-  return parent;
+  int flags = O_RDONLY | O_NONBLOCK | O_CLOEXEC;
+  if (directory) flags |= O_DIRECTORY;
+#if defined(__APPLE__) && defined(O_RESOLVE_BENEATH) && defined(O_NOFOLLOW_ANY)
+  return openat(3, relative, flags | O_RESOLVE_BENEATH | O_NOFOLLOW_ANY);
+#elif defined(__linux__) && defined(SYS_openat2)
+  struct open_how how = { .flags = (unsigned long long)(flags | O_NOFOLLOW), .resolve = RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS };
+  return (int)syscall(SYS_openat2, 3, relative, &how, sizeof(how));
+#else
+  errno = ENOTSUP;
+  return -1;
+#endif
 }
 
 static int same_stat(const struct stat *a, const struct stat *b) {

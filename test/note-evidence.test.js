@@ -18,6 +18,12 @@ const sha = (value) => createHash('sha256').update(value).digest('hex');
 const helper = fileURLToPath(new URL('../native/evidence-reader', import.meta.url));
 const helperHash = async () => sha(await readFile(helper));
 
+test.before(() => {
+  const source = fileURLToPath(new URL('../native/evidence-reader.c', import.meta.url));
+  const result = spawnSync('cc', ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-O2', '-Wall', '-Wextra', '-Werror', '-o', helper, source], { encoding: 'utf8' });
+  assert.equal(result.status, 0, result.error?.message ?? result.stderr);
+});
+
 async function fixture(t) {
   const root = await mkdtemp(path.join(tmpdir(), 'note-evidence-'));
   t.after(() => rm(root, { recursive: true, force: true }));
@@ -242,6 +248,11 @@ test('malformed unrelated journal routing fails closed', async (t) => {
     { entries: [null], move: null },
     { entries: [{ path: 4 }], move: null },
     { entries: [], move: { from: 'other.md', to: null } },
+    { entries: [{ path: 'inbox/../note.md' }], move: null },
+    { entries: [{ path: '../other.md' }], move: null },
+    { entries: [{ path: '/outside.md' }], move: null },
+    { entries: [{ path: 'inbox//note.md' }], move: null },
+    { entries: [], move: { from: '../other.md', to: 'note.md' } },
   ]) {
     await writeFile(path.join(f.state, 'transactions', 'unrelated.json'), JSON.stringify({ ...extra, id: 'unrelated' }));
     assert.equal((await f.invoke()).value.reason, 'evidence_unavailable');
@@ -270,6 +281,38 @@ test('native reader remains attached to its root descriptor during ancestor repl
     assert.equal(child.stdout.toString(), 'saved');
     await rm(f.vault, { recursive: true });
     await rename(`${f.vault}-original`, f.vault);
+  } finally {
+    await dir.close();
+  }
+});
+
+test('native reader rejects parent traversal and intermediate symlinks', async (t) => {
+  const f = await fixture(t);
+  const dir = await open(f.vault, constants.O_RDONLY | constants.O_DIRECTORY);
+  try {
+    await symlink(f.root, path.join(f.vault, 'escape'));
+    for (const relative of ['../state/secret', 'escape/state/secret']) {
+      const child = spawnSync(helper, ['read', relative, '1024'], { stdio: ['ignore', 'pipe', 'pipe', dir.fd] });
+      assert.notEqual(child.status, 0, relative);
+      assert.equal(child.stdout.length, 0);
+    }
+  } finally {
+    await dir.close();
+  }
+});
+
+test('native reader rejects a moved intermediate directory replaced with an outside symlink', async (t) => {
+  const f = await fixture(t);
+  const dir = await open(f.vault, constants.O_RDONLY | constants.O_DIRECTORY);
+  const moved = path.join(f.root, 'moved-inbox');
+  try {
+    await rename(path.join(f.vault, 'inbox'), moved);
+    await symlink(moved, path.join(f.vault, 'inbox'));
+    const child = spawnSync(helper, ['read', note, '1024'], { stdio: ['ignore', 'pipe', 'pipe', dir.fd] });
+    assert.notEqual(child.status, 0);
+    assert.equal(child.stdout.length, 0);
+    await rm(path.join(f.vault, 'inbox'));
+    await rename(moved, path.join(f.vault, 'inbox'));
   } finally {
     await dir.close();
   }

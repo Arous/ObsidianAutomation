@@ -50,12 +50,20 @@ async function nativeRead(root, operation, relative, limit) {
 function failure(code) {
   return Object.assign(new Error(code), { code });
 }
+function validRoutingPath(value) {
+  if (typeof value !== 'string') return false;
+  try {
+    return validateFolderPath(value, { maxDepth: 32 }) === value;
+  } catch {
+    return false;
+  }
+}
+
 export function validateJournalRouting(journal) {
   if (!journal || typeof journal !== 'object' || !Array.isArray(journal.entries)
-    || journal.entries.some((entry) => !entry || typeof entry !== 'object' || typeof entry.path !== 'string' || !entry.path)
+    || journal.entries.some((entry) => !entry || typeof entry !== 'object' || !validRoutingPath(entry.path))
     || (journal.move !== null && (!journal.move || typeof journal.move !== 'object'
-      || typeof journal.move.from !== 'string' || !journal.move.from
-      || typeof journal.move.to !== 'string' || !journal.move.to))) throw failure('evidence_unavailable');
+      || !validRoutingPath(journal.move.from) || !validRoutingPath(journal.move.to)))) throw failure('evidence_unavailable');
 }
 
 
