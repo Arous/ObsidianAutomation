@@ -1,14 +1,51 @@
+import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, opendir, realpath } from 'node:fs/promises';
-import path from 'node:path';
+import { lstat, open, realpath } from 'node:fs/promises';
+import { fileURLToPath } from 'node:url';
 
-import { resolveSafeVaultPath } from './paths.js';
+import { validateFolderPath } from './paths.js';
 
 const hashPattern = /^[a-f0-9]{64}$/u;
 const idPattern = /^[a-z0-9-]{1,160}$/iu;
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const validHash = (value) => typeof value === 'string' && hashPattern.test(value);
+const helperPath = fileURLToPath(new URL('../native/evidence-reader', import.meta.url));
+
+async function verifyHelper(expected) {
+  const handle = await open(helperPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size > 4 * 1024 * 1024) throw failure('evidence_unavailable');
+    const buffer = Buffer.allocUnsafe(info.size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    if (length !== info.size || digest(buffer.subarray(0, length)) !== expected) throw failure('evidence_unavailable');
+    const current = await lstat(helperPath);
+    if (current.isSymbolicLink() || info.dev !== current.dev || info.ino !== current.ino || info.size !== current.size || info.mtimeMs !== current.mtimeMs || info.ctimeMs !== current.ctimeMs) throw failure('evidence_unavailable');
+  } finally {
+    await handle.close();
+  }
+}
+
+async function nativeRead(root, operation, relative, limit) {
+  if (Date.now() > root.deadline) throw failure('evidence_unavailable');
+  await verifyHelper(root.helperHash);
+  const child = spawnSync(helperPath, [operation, relative, String(limit)], {
+    stdio: ['ignore', 'pipe', 'pipe', root.handle.fd],
+    maxBuffer: operation === 'read' ? limit + 1 : 2 * 1024 * 1024,
+    timeout: Math.max(1, Math.min(5000, root.deadline - Date.now())),
+    env: {},
+  });
+  await verifyHelper(root.helperHash);
+  if (child.error || child.status === null) throw failure('evidence_unavailable');
+  if (child.status !== 0) throw failure(({ 3: 'ENOENT', 4: 'unsafe_path', 5: 'stale_snapshot' })[child.status] ?? 'evidence_unavailable');
+  return child.stdout;
+}
 
 function failure(code) {
   return Object.assign(new Error(code), { code });
@@ -49,56 +86,17 @@ async function verifyRoot(root) {
 
 async function snapshot(root, relative, limit) {
   await verifyRoot(root);
-  const parts = relative.split('/');
-  const paths = [];
-  let current = root.canonical;
-  for (const part of parts) {
-    current = path.join(current, part);
-    const info = await lstat(current);
-    if (info.isSymbolicLink()) throw failure('unsafe_path');
-    paths.push({ path: current, dev: info.dev, ino: info.ino });
-  }
-  const handle = await open(current, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-  try {
-    const before = await handle.stat();
-    if (!before.isFile() || before.size > limit) throw failure('evidence_unavailable');
-    const buffer = Buffer.allocUnsafe(Math.min(before.size + 1, limit + 1));
-    let size = 0;
-    while (size < buffer.length) {
-      const { bytesRead } = await handle.read(buffer, size, buffer.length - size, size);
-      if (!bytesRead) break;
-      size += bytesRead;
-    }
-    const after = await handle.stat();
-    if (size > limit) throw failure('evidence_unavailable');
-    if (before.dev !== after.dev || before.ino !== after.ino || before.size !== after.size || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || size !== after.size) throw failure('stale_snapshot');
-    for (const entry of paths) {
-      const info = await lstat(entry.path);
-      if (info.isSymbolicLink() || info.dev !== entry.dev || info.ino !== entry.ino) throw failure('stale_snapshot');
-    }
-    if (after.dev !== paths.at(-1).dev || after.ino !== paths.at(-1).ino) throw failure('stale_snapshot');
-    await verifyRoot(root);
-    return buffer.subarray(0, size);
-  } finally {
-    await handle.close();
-  }
+  const bytes = await nativeRead(root, 'read', relative, limit);
+  await verifyRoot(root);
+  return bytes;
 }
 
 async function scanJournals(stateRoot, relativePath, publishTransaction) {
   await verifyRoot(stateRoot);
-  const directoryPath = path.join(stateRoot.canonical, 'transactions');
-  const before = await lstat(directoryPath);
-  if (!before.isDirectory() || before.isSymbolicLink()) throw failure('unsafe_path');
-  const directory = await opendir(directoryPath);
-  const names = [];
-  let count = 0;
-  for await (const item of directory) {
-    count += 1;
-    if (count > 4096) throw failure('evidence_unavailable');
-    if (!item.name.endsWith('.json')) continue;
-    if (names.length >= 4096 || !idPattern.test(item.name.slice(0, -5))) throw failure('evidence_unavailable');
-    names.push(item.name);
-  }
+  const listing = await nativeRead(stateRoot, 'list', 'transactions', 2 * 1024 * 1024);
+  if (listing.length && listing.at(-1) !== 0) throw failure('evidence_unavailable');
+  const names = listing.toString('utf8').split('\0').filter((name) => name.endsWith('.json'));
+  if (names.some((name) => !idPattern.test(name.slice(0, -5)))) throw failure('evidence_unavailable');
   names.sort();
   const edges = [];
   const fingerprint = createHash('sha256');
@@ -121,8 +119,8 @@ async function scanJournals(stateRoot, relativePath, publishTransaction) {
     if (entry.before_exists !== true || entry.after_exists !== true || !validHash(entry.before_hash) || !validHash(entry.after_hash)) throw failure('broken_chain');
     edges.push({ id: journal.id, before: entry.before_hash, after: entry.after_hash });
   }
-  const after = await lstat(directoryPath);
-  if (before.dev !== after.dev || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || after.isSymbolicLink()) throw failure('stale_snapshot');
+  const after = await nativeRead(stateRoot, 'list', 'transactions', 2 * 1024 * 1024);
+  if (!listing.equals(after)) throw failure('stale_snapshot');
   await verifyRoot(stateRoot);
   return { edges, fingerprint: fingerprint.digest('hex') };
 }
@@ -164,7 +162,7 @@ async function observeTransition({ stateRoot, relativePath, publishTransaction, 
   return { ids, backupSha256 };
 }
 
-export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot, expectedStateRoot, publishTransaction, relativePath, expectedCurrentSha256 }, { afterFirstJournal } = {}) {
+export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot, expectedStateRoot, expectedHelperSha256, publishTransaction, relativePath, expectedCurrentSha256 }, { afterFirstJournal } = {}) {
   const result = {
     version: 1, relation: 'unlinked', savedRevision: null, currentRevision: null,
     transactionIds: [], backupSha256: null, observedAt: new Date().toISOString(), reason: 'evidence_unavailable',
@@ -172,18 +170,22 @@ export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot
   let boundVault;
   let boundState;
   try {
-    if (typeof publishTransaction !== 'string' || !idPattern.test(publishTransaction) || (expectedCurrentSha256 !== undefined && !validHash(expectedCurrentSha256)) || !expectedVaultRoot || !expectedStateRoot) throw failure('invalid_input');
-    // Node's fs API does not expose descriptor-relative openat traversal.
-    throw failure('evidence_unavailable');
+    if (typeof publishTransaction !== 'string' || !idPattern.test(publishTransaction) || !validHash(expectedHelperSha256) || (expectedCurrentSha256 !== undefined && !validHash(expectedCurrentSha256)) || !expectedVaultRoot || !expectedStateRoot) throw failure('invalid_input');
+    if (!['darwin', 'linux'].includes(process.platform)) throw failure('evidence_unavailable');
+    await verifyHelper(expectedHelperSha256);
     boundVault = await bindRoot(vaultRoot, expectedVaultRoot);
     boundState = await bindRoot(stateRoot, expectedStateRoot);
+    const deadline = Date.now() + 15000;
+    Object.assign(boundVault, { helperHash: expectedHelperSha256, deadline });
+    Object.assign(boundState, { helperHash: expectedHelperSha256, deadline });
     if (typeof relativePath !== 'string' || relativePath.split('/').some((part) => part !== part.trim())) throw failure('unsafe_path');
-    await resolveSafeVaultPath(boundVault.canonical, relativePath);
+    if (validateFolderPath(relativePath, { maxDepth: 32 }) !== relativePath) throw failure('unsafe_path');
     const journalPath = `transactions/${publishTransaction}.json`;
     const firstJournal = await snapshot(boundState, journalPath, 1024 * 1024);
     if (afterFirstJournal) await afterFirstJournal();
     let journal;
     try { journal = JSON.parse(firstJournal.toString('utf8')); } catch { throw failure('broken_chain'); }
+    validateJournalRouting(journal);
     if (journal.move !== null) throw failure('unsupported_move');
     if (journal.id !== publishTransaction || journal.status !== 'committed' || !Array.isArray(journal.entries)) throw failure('broken_chain');
     const entries = journal.entries.filter((entry) => entry?.path === relativePath);

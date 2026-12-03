@@ -69,7 +69,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation note classify --path <vault-relative.md> --primary-topic <topic> [--secondary-topic <topic>]... [--resource-form <form|null>]
   obsidian-automation note requeue --path <vault-relative.md>
   obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
-  obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> [--expected-current-sha256 <hash>] --json
+  obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> --expected-helper-sha256 <hash> [--expected-current-sha256 <hash>] --json
   obsidian-automation note search [--field key=value]... [--topic <topic>]... [--tag <tag>]... [--text <query>] [--scope inbox|notes|review|all] [--fields a,b] [--limit <n>] [--json]
   obsidian-automation lock status [--vault <path>]
   obsidian-automation lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
@@ -550,7 +550,7 @@ export async function runCli(argv, {
       return 0;
     }
     if (command === 'note' && subcommand === 'evidence') {
-      const allowed = new Set(['--publish-transaction', '--path', '--expected-vault-root', '--expected-state-root', '--expected-current-sha256', '--json']);
+      const allowed = new Set(['--publish-transaction', '--path', '--expected-vault-root', '--expected-state-root', '--expected-helper-sha256', '--expected-current-sha256', '--json']);
       const options = {};
       for (let index = 0; index < rest.length; index += 1) {
         const flag = rest[index];
@@ -560,7 +560,7 @@ export async function runCli(argv, {
         if (!value || value.startsWith('--')) return 2;
         options[flag] = value;
       }
-      if (!options['--json'] || !options['--path'] || !options['--publish-transaction'] || !options['--expected-vault-root'] || !options['--expected-state-root']) return 2;
+      if (!options['--json'] || !options['--path'] || !options['--publish-transaction'] || !options['--expected-vault-root'] || !options['--expected-state-root'] || !options['--expected-helper-sha256']) return 2;
       let config;
       try {
         config = await d.load();
@@ -573,6 +573,7 @@ export async function runCli(argv, {
         stateRoot: d.stateRoot(),
         expectedVaultRoot: options['--expected-vault-root'],
         expectedStateRoot: options['--expected-state-root'],
+        expectedHelperSha256: options['--expected-helper-sha256'],
         publishTransaction: options['--publish-transaction'],
         relativePath: options['--path'],
         expectedCurrentSha256: options['--expected-current-sha256'],
