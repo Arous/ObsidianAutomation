@@ -2,6 +2,7 @@ import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import { lstat, open, realpath } from 'node:fs/promises';
+import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { validateFolderPath } from './paths.js';
@@ -51,9 +52,12 @@ function failure(code) {
   return Object.assign(new Error(code), { code });
 }
 function validRoutingPath(value) {
-  if (typeof value !== 'string') return false;
+  if (typeof value !== 'string' || path.isAbsolute(value) || Buffer.byteLength(value) > 1024) return false;
+  const segments = value.split('/');
+  if (segments.some((segment) => Buffer.byteLength(segment) > 255)) return false;
   try {
-    return validateFolderPath(value, { maxDepth: 32 }) === value;
+    validateFolderPath(segments, { maxDepth: segments.length });
+    return true;
   } catch {
     return false;
   }
@@ -186,8 +190,7 @@ export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot
     const deadline = Date.now() + 15000;
     Object.assign(boundVault, { helperHash: expectedHelperSha256, deadline });
     Object.assign(boundState, { helperHash: expectedHelperSha256, deadline });
-    if (typeof relativePath !== 'string' || relativePath.split('/').some((part) => part !== part.trim())) throw failure('unsafe_path');
-    if (validateFolderPath(relativePath, { maxDepth: 32 }) !== relativePath) throw failure('unsafe_path');
+    if (!validRoutingPath(relativePath) || Buffer.byteLength(path.resolve(boundVault.canonical, ...relativePath.split('/'))) > 1024) throw failure('unsafe_path');
     const journalPath = `transactions/${publishTransaction}.json`;
     const firstJournal = await snapshot(boundState, journalPath, 1024 * 1024);
     if (afterFirstJournal) await afterFirstJournal();

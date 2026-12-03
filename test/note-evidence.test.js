@@ -241,6 +241,47 @@ test('CLI rejects missing root bindings, invalid flags, and duplicate flags', as
   assert.equal(await runCli(['note', 'evidence', '--publish-transaction', f.publish, '--path', note, '--json'], { write: () => {}, writeError: () => {} }), 2);
 });
 
+test('writer-accepted unrelated spaced and deep paths do not block observed lineage', async (t) => {
+  const f = await fixture(t);
+  const deep = `inbox/${Array(35).fill('d').join('/')}/deep.md`;
+  const spaced = 'inbox/ other.md';
+  await mkdir(path.dirname(path.join(f.vault, deep)), { recursive: true });
+  await applyTransaction({
+    vaultRoot: f.vault,
+    stateRoot: f.state,
+    lockRoot: path.join(f.root, 'locks'),
+    writes: new Map([[spaced, 'unrelated'], [deep, 'deep unrelated']]),
+    expected: new Map([[spaced, null], [deep, null]]),
+  });
+  const id = await f.apply('next', 'saved');
+  const result = await f.invoke();
+  assert.equal(result.code, 0);
+  assert.equal(result.value.relation, 'observed_transition');
+  assert.deepEqual(result.value.transactionIds, [id]);
+  assert.equal(result.value.currentRevision, sha('next'));
+});
+
+test('requested writer-accepted spaced and deep paths retain exact identity', async (t) => {
+  const f = await fixture(t);
+  const paths = ['inbox/ spaced.md', `inbox/${Array(35).fill('d').join('/')}/deep.md`];
+  for (const relativePath of paths) {
+    await mkdir(path.dirname(path.join(f.vault, relativePath)), { recursive: true });
+    const publish = await applyTransaction({
+      vaultRoot: f.vault,
+      stateRoot: f.state,
+      lockRoot: path.join(f.root, 'locks'),
+      writes: new Map([[relativePath, 'saved']]),
+      expected: new Map([[relativePath, null]]),
+    });
+    const result = await readNoteEvidence({
+      vaultRoot: f.vault, stateRoot: f.state, expectedVaultRoot: f.vault, expectedStateRoot: f.state,
+      expectedHelperSha256: await helperHash(), publishTransaction: publish, relativePath,
+    });
+    assert.equal(result.relation, 'same_revision', relativePath);
+    assert.equal(result.currentRevision, sha('saved'));
+  }
+});
+
 test('malformed unrelated journal routing fails closed', async (t) => {
   const f = await fixture(t);
   await f.apply('next', 'saved');
