@@ -13,6 +13,14 @@ const validHash = (value) => typeof value === 'string' && hashPattern.test(value
 function failure(code) {
   return Object.assign(new Error(code), { code });
 }
+export function validateJournalRouting(journal) {
+  if (!journal || typeof journal !== 'object' || !Array.isArray(journal.entries)
+    || journal.entries.some((entry) => !entry || typeof entry !== 'object' || typeof entry.path !== 'string' || !entry.path)
+    || (journal.move !== null && (!journal.move || typeof journal.move !== 'object'
+      || typeof journal.move.from !== 'string' || !journal.move.from
+      || typeof journal.move.to !== 'string' || !journal.move.to))) throw failure('evidence_unavailable');
+}
+
 
 async function bindRoot(input, expected) {
   const canonical = await realpath(input);
@@ -102,7 +110,7 @@ async function scanJournals(stateRoot, relativePath, publishTransaction) {
     fingerprint.update(name).update('\\0').update(digest(bytes));
     let journal;
     try { journal = JSON.parse(bytes.toString('utf8')); } catch { throw failure('evidence_unavailable'); }
-    if (!journal || typeof journal !== 'object' || !Array.isArray(journal.entries)) throw failure('evidence_unavailable');
+    validateJournalRouting(journal);
     const matching = journal.entries.filter((entry) => entry?.path === relativePath);
     const touchesMove = journal.move && (journal.move.from === relativePath || journal.move.to === relativePath);
     if (touchesMove) throw failure('unsupported_move');
@@ -165,6 +173,8 @@ export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot
   let boundState;
   try {
     if (typeof publishTransaction !== 'string' || !idPattern.test(publishTransaction) || (expectedCurrentSha256 !== undefined && !validHash(expectedCurrentSha256)) || !expectedVaultRoot || !expectedStateRoot) throw failure('invalid_input');
+    // Node's fs API does not expose descriptor-relative openat traversal.
+    throw failure('evidence_unavailable');
     boundVault = await bindRoot(vaultRoot, expectedVaultRoot);
     boundState = await bindRoot(stateRoot, expectedStateRoot);
     if (typeof relativePath !== 'string' || relativePath.split('/').some((part) => part !== part.trim())) throw failure('unsafe_path');

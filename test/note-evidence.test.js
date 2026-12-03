@@ -1,229 +1,77 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, symlink, truncate, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { runCli } from '../src/cli.js';
-import { readNoteEvidence } from '../src/note-evidence.js';
-import { applyTransaction } from '../src/vault.js';
-
-const note = 'inbox/note.md';
-const sha = (value) => createHash('sha256').update(value).digest('hex');
+import { readNoteEvidence, validateJournalRouting } from '../src/note-evidence.js';
 
 async function fixture(t) {
   const root = await mkdtemp(path.join(tmpdir(), 'note-evidence-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const vault = path.join(root, 'vault');
   const state = path.join(root, 'state');
-  const locks = path.join(root, 'locks');
-  await mkdir(path.join(vault, 'inbox'), { recursive: true });
-  const apply = (text, expected) => applyTransaction({ vaultRoot: vault, stateRoot: state, lockRoot: locks, writes: new Map([[note, text]]), expected: new Map([[note, expected]]) });
-  const publish = await apply('saved', null);
-  const journal = path.join(state, 'transactions', `${publish}.json`);
-  const args = ['note', 'evidence', '--publish-transaction', publish, '--path', note, '--expected-vault-root', vault, '--expected-state-root', state, '--json'];
-  async function invoke(extra = [], overrides = {}) {
-    const output = [];
-    const errors = [];
-    const code = await runCli([...args, ...extra], { write: (value) => output.push(value), writeError: (value) => errors.push(value), deps: { load: async () => ({ vault_path: vault }), stateRoot: () => state, ...overrides } });
-    return { code, value: output.length ? JSON.parse(output[0]) : null, errors };
-  }
-  return { root, vault, state, publish, journal, apply, invoke };
+  await mkdir(vault);
+  await mkdir(state);
+  return { root, vault, state };
 }
 
-test('same revision returns bounded metadata with no post-publish IDs', async (t) => {
-  const f = await fixture(t);
-  const { code, value } = await f.invoke(['--expected-current-sha256', sha('saved')]);
-  assert.equal(code, 0);
-  assert.deepEqual(Object.keys(value).sort(), ['backupSha256', 'currentRevision', 'observedAt', 'reason', 'relation', 'savedRevision', 'transactionIds', 'version'].sort());
-  assert.deepEqual({ ...value, observedAt: null }, { version: 1, relation: 'same_revision', savedRevision: sha('saved'), currentRevision: sha('saved'), transactionIds: [], backupSha256: null, observedAt: null, reason: null });
-  assert.equal(new Date(value.observedAt).toISOString(), value.observedAt);
+test('malformed journal routing cannot be treated as unrelated', () => {
+  for (const journal of [
+    { entries: [null], move: null },
+    { entries: [{}], move: null },
+    { entries: [{ path: 123 }], move: null },
+    { entries: [{ path: '' }], move: null },
+    { entries: [], move: {} },
+    { entries: [], move: { from: 'note.md', to: null } },
+    { entries: [], move: { from: ['note.md'], to: 'other.md' } },
+    { entries: [], move: false },
+  ]) assert.throws(() => validateJournalRouting(journal), { code: 'evidence_unavailable' });
+  assert.doesNotThrow(() => validateJournalRouting({ entries: [{ path: 'other.md' }], move: null }));
+  assert.doesNotThrow(() => validateJournalRouting({ entries: [], move: { from: 'other.md', to: 'next.md' } }));
 });
 
-test('legacy one- and two-edge transitions expose byte lineage but not complete history', async (t) => {
-  const f = await fixture(t);
-  const first = await f.apply('next', 'saved');
-  let result = await f.invoke();
-  assert.equal(result.code, 0);
-  assert.equal(result.value.relation, 'observed_transition');
-  assert.equal(result.value.reason, 'incomplete_history');
-  assert.equal(result.value.backupSha256, sha('saved'));
-  assert.deepEqual(result.value.transactionIds, [first]);
-  const second = await f.apply('last', 'next');
-  result = await f.invoke();
-  assert.equal(result.value.relation, 'observed_transition');
-  assert.deepEqual(result.value.transactionIds, [first, second]);
-  assert.equal(result.value.currentRevision, sha('last'));
+test('without descriptor-relative traversal evidence fails closed before any root or journal reads', async (t) => {
+  const { root, vault, state } = await fixture(t);
+  let readStarted = false;
+  const result = await readNoteEvidence({
+    vaultRoot: vault, stateRoot: state, expectedVaultRoot: vault, expectedStateRoot: state,
+    publishTransaction: 'publish-id', relativePath: 'inbox/note.md',
+  }, { afterFirstJournal: async () => { readStarted = true; } });
+  assert.equal(readStarted, false);
+  assert.deepEqual({ ...result, observedAt: null }, {
+    version: 1, relation: 'unlinked', savedRevision: null, currentRevision: null,
+    transactionIds: [], backupSha256: null, observedAt: null, reason: 'evidence_unavailable',
+  });
+  assert.equal(JSON.stringify(result).includes(root), false);
 });
 
-test('missing, corrupted and pruned chain evidence fails closed', async (t) => {
-  const f = await fixture(t);
-  const first = await f.apply('next', 'saved');
-  const backup = path.join(f.state, 'backups', first, note);
-  await rm(backup);
-  assert.equal((await f.invoke()).value.reason, 'missing_backup');
-  await symlink(path.join(f.vault, note), backup);
-  assert.equal((await f.invoke()).value.reason, 'unsafe_path');
-  await rm(backup);
-  await writeFile(backup, 'not saved');
-  assert.equal((await f.invoke()).value.reason, 'broken_chain');
-  await rm(path.join(f.state, 'transactions', `${first}.json`));
-  assert.equal((await f.invoke()).value.reason, 'missing_chain');
-});
-
-test('surviving branches and moves do not produce transition evidence', async (t) => {
-  const f = await fixture(t);
-  const first = await f.apply('next', 'saved');
-  const journalPath = path.join(f.state, 'transactions', `${first}.json`);
-  const journal = JSON.parse(await readFile(journalPath, 'utf8'));
-  const branchPath = path.join(f.state, 'transactions', 'branch.json');
-  await writeFile(branchPath, JSON.stringify({ ...journal, id: 'branch', entries: [{ ...journal.entries[0], after_hash: sha('branch') }] }));
-  assert.equal((await f.invoke()).value.reason, 'broken_chain');
-  await rm(branchPath);
-  await writeFile(branchPath, JSON.stringify({ ...journal, id: 'branch', entries: [], move: { from: note, to: 'inbox/other.md' } }));
-  assert.equal((await f.invoke()).value.reason, 'unsupported_move');
-});
-
-test('removing a historical competing branch cannot make the observed history complete', async (t) => {
-  const f = await fixture(t);
-  const id = await f.apply('next', 'saved');
-  const journal = JSON.parse(await readFile(path.join(f.state, 'transactions', `${id}.json`), 'utf8'));
-  const branch = path.join(f.state, 'transactions', 'pruned.json');
-  await writeFile(branch, JSON.stringify({ ...journal, id: 'pruned', entries: [{ ...journal.entries[0], after_hash: sha('different') }] }));
-  assert.equal((await f.invoke()).value.relation, 'unlinked');
-  await rm(branch);
-  const result = (await f.invoke()).value;
-  assert.equal(result.relation, 'observed_transition');
-  assert.equal(result.reason, 'incomplete_history');
-});
-
-test('malformed unrelated journals and chains over eight links fail closed', async (t) => {
-  const f = await fixture(t);
-  await f.apply('1', 'saved');
-  const unrelated = path.join(f.state, 'transactions', 'unrelated.json');
-  await writeFile(unrelated, '{');
-  assert.equal((await f.invoke()).value.reason, 'evidence_unavailable');
-  await rm(unrelated);
-  for (let n = 2; n <= 9; n += 1) await f.apply(String(n), String(n - 1));
-  assert.equal((await f.invoke()).value.reason, 'broken_chain');
-});
-
-test('stale expected revision and mismatched canonical roots fail closed', async (t) => {
-  const f = await fixture(t);
-  const stale = await f.invoke(['--expected-current-sha256', sha('other')]);
-  assert.equal(stale.value.reason, 'stale_snapshot');
-  assert.equal(stale.code, 1);
-  const wrongRoot = await f.invoke([], { stateRoot: () => f.root });
-  assert.equal(wrongRoot.value.reason, 'evidence_unavailable');
-});
-
-test('root alias retarget and canonical directory replacement during evidence read fail closed', async (t) => {
-  for (const kind of ['vault-alias', 'state-alias', 'vault-replaced', 'state-replaced']) {
-    const f = await fixture(t);
-    const isVault = kind.startsWith('vault');
-    const target = isVault ? f.vault : f.state;
-    const alias = path.join(f.root, 'alias');
-    const alternate = path.join(f.root, 'alternate');
-    await mkdir(alternate);
-    await symlink(target, alias);
-    const result = await readNoteEvidence({
-      vaultRoot: isVault ? alias : f.vault,
-      stateRoot: isVault ? f.state : alias,
-      expectedVaultRoot: f.vault,
-      expectedStateRoot: f.state,
-      publishTransaction: f.publish,
-      relativePath: note,
-    }, {
-      afterFirstJournal: async () => {
-        if (kind.endsWith('alias')) {
-          await rm(alias);
-          await symlink(alternate, alias);
-        } else {
-          await rename(target, `${target}-old`);
-          await mkdir(target);
-        }
-      },
-    });
-    assert.equal(result.relation, 'unlinked', kind);
-    assert.equal(result.reason, 'stale_snapshot', kind);
-  }
-});
-
-test('array-valued hashes cannot be emitted or accepted in chain entries', async (t) => {
-  const f = await fixture(t);
-  const original = JSON.parse(await readFile(f.journal, 'utf8'));
-  await writeFile(f.journal, JSON.stringify({ ...original, entries: [{ ...original.entries[0], after_hash: [sha('saved')] }] }));
-  let result = (await f.invoke()).value;
-  assert.equal(result.reason, 'broken_chain');
-  assert.equal(result.savedRevision, null);
-  await writeFile(f.journal, JSON.stringify(original));
-  const id = await f.apply('next', 'saved');
-  const edgePath = path.join(f.state, 'transactions', `${id}.json`);
-  const edge = JSON.parse(await readFile(edgePath, 'utf8'));
-  for (const field of ['before_hash', 'after_hash']) {
-    await writeFile(edgePath, JSON.stringify({ ...edge, entries: [{ ...edge.entries[0], [field]: [edge.entries[0][field]] }] }));
-    result = (await f.invoke()).value;
-    assert.equal(result.reason, 'broken_chain', field);
-    assert.equal(result.relation, 'unlinked');
-  }
+test('CLI returns closed metadata and refuses malformed arguments', async (t) => {
+  const { vault, state } = await fixture(t);
+  const args = ['note', 'evidence', '--publish-transaction', 'publish-id', '--path', 'inbox/note.md', '--expected-vault-root', vault, '--expected-state-root', state, '--json'];
+  const output = [];
+  const errors = [];
+  const deps = { load: async () => ({ vault_path: vault }), stateRoot: () => state };
+  assert.equal(await runCli(args, { deps, write: (value) => output.push(value), writeError: (value) => errors.push(value) }), 1);
+  assert.equal(JSON.parse(output[0]).relation, 'unlinked');
+  assert.equal(JSON.parse(output[0]).reason, 'evidence_unavailable');
+  assert.deepEqual(errors, []);
+  assert.equal(await runCli([...args, '--json'], { deps, write: () => {}, writeError: () => {} }), 2);
+  assert.equal(await runCli(['note', 'evidence', '--publish-transaction', 'publish-id', '--path', 'inbox/note.md', '--json'], { deps, write: () => {}, writeError: () => {} }), 2);
 });
 
 test('malformed config produces a closed diagnostic without private excerpts', async (t) => {
-  const f = await fixture(t);
+  const { root, vault, state } = await fixture(t);
   const privateText = 'SECRET_CONFIG_SENTINEL';
-  await writeFile(path.join(f.state, 'config.json'), `{\"vault_path\": \"${privateText}\" invalid}`);
+  await writeFile(path.join(state, 'config.json'), `{"vault_path": "${privateText}" invalid}`);
   const output = [];
   const errors = [];
-  const code = await runCli(['--config-root', f.state, 'note', 'evidence', '--publish-transaction', f.publish, '--path', note, '--expected-vault-root', f.vault, '--expected-state-root', f.state, '--json'], {
-    home: f.root,
-    write: (value) => output.push(value),
-    writeError: (value) => errors.push(value),
+  const code = await runCli(['--config-root', state, 'note', 'evidence', '--publish-transaction', 'publish-id', '--path', 'inbox/note.md', '--expected-vault-root', vault, '--expected-state-root', state, '--json'], {
+    home: root, write: (value) => output.push(value), writeError: (value) => errors.push(value),
   });
   assert.equal(code, 1);
   assert.equal(JSON.parse(output[0]).reason, 'evidence_unavailable');
   assert.equal(JSON.stringify({ output, errors }).includes(privateText), false);
   assert.deepEqual(errors, []);
-});
-
-test('invalid journals and unsupported moves do not disclose content', async (t) => {
-  const f = await fixture(t);
-  const original = JSON.parse(await readFile(f.journal, 'utf8'));
-  for (const mutated of [
-    { ...original, status: 'pending' },
-    { ...original, entries: [...original.entries, ...original.entries] },
-    { ...original, entries: [{ ...original.entries[0], path: 'unrelated.md' }] },
-  ]) {
-    await writeFile(f.journal, JSON.stringify(mutated));
-    const { value } = await f.invoke();
-    assert.equal(value.reason, 'broken_chain');
-    assert.equal(JSON.stringify(value).includes('unrelated.md'), false);
-  }
-  await writeFile(f.journal, JSON.stringify({ ...original, move: { from: note, to: 'elsewhere.md' } }));
-  assert.equal((await f.invoke()).value.reason, 'unsupported_move');
-  await writeFile(f.journal, '{invalid');
-  assert.equal((await f.invoke()).value.reason, 'broken_chain');
-});
-
-test('rejects symlinked note and journal and oversized journal', async (t) => {
-  const f = await fixture(t);
-  await rm(path.join(f.vault, note));
-  await symlink(f.journal, path.join(f.vault, note));
-  assert.equal((await f.invoke()).value.reason, 'unsafe_path');
-  await rm(path.join(f.vault, note));
-  await writeFile(path.join(f.vault, note), 'saved');
-  await rm(f.journal);
-  await symlink(path.join(f.vault, note), f.journal);
-  assert.equal((await f.invoke()).value.reason, 'unsafe_path');
-  await rm(f.journal);
-  await writeFile(f.journal, '');
-  await truncate(f.journal, 1024 * 1024 + 1);
-  assert.equal((await f.invoke()).value.reason, 'evidence_unavailable');
-});
-
-test('CLI rejects missing root bindings, invalid flags, and duplicate flags', async (t) => {
-  const f = await fixture(t);
-  assert.equal((await f.invoke(['--json'])).code, 2);
-  assert.equal((await f.invoke(['--unexpected'])).code, 2);
-  assert.equal(await runCli(['note', 'evidence', '--publish-transaction', f.publish, '--path', note, '--json'], { write: () => {}, writeError: () => {} }), 2);
 });
