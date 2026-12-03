@@ -44,6 +44,7 @@ import {
 } from './note-update.js';
 import { releaseAbandonedLock, vaultLockPath } from './vault-lock.js';
 import { parseFieldFilter, parseFields, parseLimit, searchNotes } from './note-search.js';
+import { readNoteEvidence } from './note-evidence.js';
 
 
 const HELP = `Obsidian AI 자동 분류 v1
@@ -68,6 +69,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation note classify --path <vault-relative.md> --primary-topic <topic> [--secondary-topic <topic>]... [--resource-form <form|null>]
   obsidian-automation note requeue --path <vault-relative.md>
   obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
+  obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> [--expected-current-sha256 <hash>] --json
   obsidian-automation note search [--field key=value]... [--topic <topic>]... [--tag <tag>]... [--text <query>] [--scope inbox|notes|review|all] [--fields a,b] [--limit <n>] [--json]
   obsidian-automation lock status [--vault <path>]
   obsidian-automation lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
@@ -405,6 +407,7 @@ export async function runCli(argv, {
     notePublish: runNotePublish,
     noteRequeue: runNoteRequeue,
     noteReviewRetry: runNoteReviewRetry,
+    noteEvidence: readNoteEvidence,
     searchNotes,
     writeWorkerParticipant,
     clearWorkerParticipant,
@@ -545,6 +548,31 @@ export async function runCli(argv, {
       }
       for (const error of result.errors) write(`! ${error.path}\t${error.code}`);
       return 0;
+    }
+    if (command === 'note' && subcommand === 'evidence') {
+      const allowed = new Set(['--publish-transaction', '--path', '--expected-vault-root', '--expected-state-root', '--expected-current-sha256', '--json']);
+      const options = {};
+      for (let index = 0; index < rest.length; index += 1) {
+        const flag = rest[index];
+        if (!allowed.has(flag) || Object.hasOwn(options, flag)) return 2;
+        if (flag === '--json') { options[flag] = true; continue; }
+        const value = rest[++index];
+        if (!value || value.startsWith('--')) return 2;
+        options[flag] = value;
+      }
+      if (!options['--json'] || !options['--path'] || !options['--publish-transaction'] || !options['--expected-vault-root'] || !options['--expected-state-root']) return 2;
+      const config = await d.load();
+      const result = await d.noteEvidence({
+        vaultRoot: config.vault_path,
+        stateRoot: d.stateRoot(),
+        expectedVaultRoot: options['--expected-vault-root'],
+        expectedStateRoot: options['--expected-state-root'],
+        publishTransaction: options['--publish-transaction'],
+        relativePath: options['--path'],
+        expectedCurrentSha256: options['--expected-current-sha256'],
+      });
+      write(JSON.stringify(result));
+      return result.relation === 'unlinked' ? 1 : 0;
     }
     if (command === 'note') {
       const allowed = {
