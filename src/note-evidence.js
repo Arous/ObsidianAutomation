@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
-import { lstat, open, realpath } from 'node:fs/promises';
+import { lstat, open, opendir, realpath } from 'node:fs/promises';
 import path from 'node:path';
 
 import { resolveSafeVaultPath } from './paths.js';
@@ -49,6 +49,85 @@ async function snapshot(root, relative, limit) {
   }
 }
 
+async function scanJournals(stateRoot, relativePath, publishTransaction) {
+  const root = await realpath(stateRoot);
+  const directoryPath = path.join(root, 'transactions');
+  const before = await lstat(directoryPath);
+  if (!before.isDirectory() || before.isSymbolicLink()) throw failure('unsafe_path');
+  const directory = await opendir(directoryPath);
+  const names = [];
+  let count = 0;
+  for await (const item of directory) {
+    count += 1;
+    if (count > 4096) throw failure('evidence_unavailable');
+    if (!item.name.endsWith('.json')) continue;
+    if (names.length >= 4096 || !idPattern.test(item.name.slice(0, -5))) throw failure('evidence_unavailable');
+    names.push(item.name);
+  }
+  names.sort();
+  const edges = [];
+  const fingerprint = createHash('sha256');
+  let total = 0;
+  for (const name of names) {
+    const bytes = await snapshot(root, `transactions/${name}`, 1024 * 1024);
+    total += bytes.length;
+    if (total > 32 * 1024 * 1024) throw failure('evidence_unavailable');
+    fingerprint.update(name).update('\\0').update(digest(bytes));
+    let journal;
+    try { journal = JSON.parse(bytes.toString('utf8')); } catch { throw failure('evidence_unavailable'); }
+    if (!journal || typeof journal !== 'object' || !Array.isArray(journal.entries)) throw failure('evidence_unavailable');
+    const matching = journal.entries.filter((entry) => entry?.path === relativePath);
+    const touchesMove = journal.move && (journal.move.from === relativePath || journal.move.to === relativePath);
+    if (touchesMove) throw failure('unsupported_move');
+    if (journal.id !== name.slice(0, -5)) throw failure('evidence_unavailable');
+    if (!matching.length || journal.id === publishTransaction) continue;
+    if (journal.status !== 'committed' || journal.move !== null || matching.length !== 1) throw failure('broken_chain');
+    const entry = matching[0];
+    if (entry.before_exists !== true || entry.after_exists !== true || !hashPattern.test(entry.before_hash ?? '') || !hashPattern.test(entry.after_hash ?? '')) throw failure('broken_chain');
+    edges.push({ id: journal.id, before: entry.before_hash, after: entry.after_hash });
+  }
+  const after = await lstat(directoryPath);
+  if (before.dev !== after.dev || before.ino !== after.ino || before.mtimeMs !== after.mtimeMs || before.ctimeMs !== after.ctimeMs || after.isSymbolicLink()) throw failure('stale_snapshot');
+  return { edges, fingerprint: fingerprint.digest('hex') };
+}
+
+async function observeTransition({ stateRoot, relativePath, publishTransaction, savedHash, currentHash }) {
+  const first = await scanJournals(stateRoot, relativePath, publishTransaction);
+  const visited = new Set([savedHash]);
+  const ids = [];
+  const usedEdges = [];
+  let revision = savedHash;
+  let backupSha256 = null;
+  while (revision !== currentHash) {
+    const next = first.edges.filter((edge) => edge.before === revision);
+    if (!next.length) throw failure('missing_chain');
+    if (next.length !== 1 || ids.length >= 8 || visited.has(next[0].after)) throw failure('broken_chain');
+    const edge = next[0];
+    let backup;
+    try { backup = await snapshot(stateRoot, `backups/${edge.id}/${relativePath}`, 16 * 1024 * 1024); }
+    catch (error) {
+      if (error.code === 'ENOENT') throw failure('missing_backup');
+      throw error;
+    }
+    if (digest(backup) !== revision) throw failure('broken_chain');
+    const rechecked = await snapshot(stateRoot, `backups/${edge.id}/${relativePath}`, 16 * 1024 * 1024);
+    if (!backup.equals(rechecked)) throw failure('stale_snapshot');
+    if (!ids.length) backupSha256 = revision;
+    ids.push(edge.id);
+    usedEdges.push(edge);
+    revision = edge.after;
+    visited.add(revision);
+  }
+  if (first.edges.some((edge) => edge.before === revision)) throw failure('broken_chain');
+  const second = await scanJournals(stateRoot, relativePath, publishTransaction);
+  if (first.fingerprint !== second.fingerprint) throw failure('stale_snapshot');
+  for (const edge of usedEdges) {
+    const backup = await snapshot(stateRoot, `backups/${edge.id}/${relativePath}`, 16 * 1024 * 1024);
+    if (digest(backup) !== edge.before) throw failure('stale_snapshot');
+  }
+  return { ids, backupSha256 };
+}
+
 export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot, expectedStateRoot, publishTransaction, relativePath, expectedCurrentSha256 }) {
   const result = {
     version: 1, relation: 'unlinked', savedRevision: null, currentRevision: null,
@@ -76,9 +155,19 @@ export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot
     result.savedRevision = entry.after_hash;
     result.currentRevision = currentHash;
     if (expectedCurrentSha256 !== undefined && expectedCurrentSha256 !== currentHash) throw failure('stale_snapshot');
-    if (entry.after_hash !== currentHash) throw failure('incomplete_history');
-    result.relation = 'same_revision';
-    result.reason = null;
+    if (entry.after_hash !== currentHash) {
+      const chain = await observeTransition({ stateRoot, relativePath, publishTransaction, savedHash: entry.after_hash, currentHash });
+      const finalJournal = await snapshot(stateRoot, journalPath, 1024 * 1024);
+      const finalNote = await snapshot(vaultRoot, relativePath, 16 * 1024 * 1024);
+      if (!firstJournal.equals(finalJournal) || !firstNote.equals(finalNote)) throw failure('stale_snapshot');
+      result.transactionIds = chain.ids;
+      result.backupSha256 = chain.backupSha256;
+      result.relation = 'observed_transition';
+      result.reason = 'incomplete_history';
+    } else {
+      result.relation = 'same_revision';
+      result.reason = null;
+    }
     result.observedAt = new Date().toISOString();
   } catch (error) {
     result.reason = ['invalid_input', 'unsafe_path', 'missing_chain', 'broken_chain', 'missing_backup', 'stale_snapshot', 'incomplete_history', 'unsupported_move', 'evidence_unavailable'].includes(error?.code) ? error.code : 'evidence_unavailable';

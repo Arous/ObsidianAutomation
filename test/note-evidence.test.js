@@ -40,17 +40,72 @@ test('same revision returns bounded metadata with no post-publish IDs', async (t
   assert.equal(new Date(value.observedAt).toISOString(), value.observedAt);
 });
 
-test('legacy one- and two-edge chains stay incomplete even when backups exist', async (t) => {
+test('legacy one- and two-edge transitions expose byte lineage but not complete history', async (t) => {
   const f = await fixture(t);
-  await f.apply('next', 'saved');
+  const first = await f.apply('next', 'saved');
   let result = await f.invoke();
-  assert.equal(result.code, 1);
+  assert.equal(result.code, 0);
+  assert.equal(result.value.relation, 'observed_transition');
   assert.equal(result.value.reason, 'incomplete_history');
-  assert.deepEqual(result.value.transactionIds, []);
-  await f.apply('last', 'next');
+  assert.equal(result.value.backupSha256, sha('saved'));
+  assert.deepEqual(result.value.transactionIds, [first]);
+  const second = await f.apply('last', 'next');
   result = await f.invoke();
-  assert.equal(result.value.relation, 'unlinked');
-  assert.equal(result.value.reason, 'incomplete_history');
+  assert.equal(result.value.relation, 'observed_transition');
+  assert.deepEqual(result.value.transactionIds, [first, second]);
+  assert.equal(result.value.currentRevision, sha('last'));
+});
+
+test('missing, corrupted and pruned chain evidence fails closed', async (t) => {
+  const f = await fixture(t);
+  const first = await f.apply('next', 'saved');
+  const backup = path.join(f.state, 'backups', first, note);
+  await rm(backup);
+  assert.equal((await f.invoke()).value.reason, 'missing_backup');
+  await symlink(path.join(f.vault, note), backup);
+  assert.equal((await f.invoke()).value.reason, 'unsafe_path');
+  await rm(backup);
+  await writeFile(backup, 'not saved');
+  assert.equal((await f.invoke()).value.reason, 'broken_chain');
+  await rm(path.join(f.state, 'transactions', `${first}.json`));
+  assert.equal((await f.invoke()).value.reason, 'missing_chain');
+});
+
+test('surviving branches and moves do not produce transition evidence', async (t) => {
+  const f = await fixture(t);
+  const first = await f.apply('next', 'saved');
+  const journalPath = path.join(f.state, 'transactions', `${first}.json`);
+  const journal = JSON.parse(await readFile(journalPath, 'utf8'));
+  const branchPath = path.join(f.state, 'transactions', 'branch.json');
+  await writeFile(branchPath, JSON.stringify({ ...journal, id: 'branch', entries: [{ ...journal.entries[0], after_hash: sha('branch') }] }));
+  assert.equal((await f.invoke()).value.reason, 'broken_chain');
+  await rm(branchPath);
+  await writeFile(branchPath, JSON.stringify({ ...journal, id: 'branch', entries: [], move: { from: note, to: 'inbox/other.md' } }));
+  assert.equal((await f.invoke()).value.reason, 'unsupported_move');
+});
+
+test('removing a historical competing branch cannot make the observed history complete', async (t) => {
+  const f = await fixture(t);
+  const id = await f.apply('next', 'saved');
+  const journal = JSON.parse(await readFile(path.join(f.state, 'transactions', `${id}.json`), 'utf8'));
+  const branch = path.join(f.state, 'transactions', 'pruned.json');
+  await writeFile(branch, JSON.stringify({ ...journal, id: 'pruned', entries: [{ ...journal.entries[0], after_hash: sha('different') }] }));
+  assert.equal((await f.invoke()).value.relation, 'unlinked');
+  await rm(branch);
+  const result = (await f.invoke()).value;
+  assert.equal(result.relation, 'observed_transition');
+  assert.equal(result.reason, 'incomplete_history');
+});
+
+test('malformed unrelated journals and chains over eight links fail closed', async (t) => {
+  const f = await fixture(t);
+  await f.apply('1', 'saved');
+  const unrelated = path.join(f.state, 'transactions', 'unrelated.json');
+  await writeFile(unrelated, '{');
+  assert.equal((await f.invoke()).value.reason, 'evidence_unavailable');
+  await rm(unrelated);
+  for (let n = 2; n <= 9; n += 1) await f.apply(String(n), String(n - 1));
+  assert.equal((await f.invoke()).value.reason, 'broken_chain');
 });
 
 test('stale expected revision and mismatched canonical roots fail closed', async (t) => {
