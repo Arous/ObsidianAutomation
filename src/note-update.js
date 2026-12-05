@@ -30,7 +30,9 @@ import { canonicalSourceIdentity } from './url-normalize.js';
 // proves nothing about the process that owns the pid now, so it fails closed.
 export const PARTICIPANT_PROTOCOL = 2;
 
-const PROOF_TIMEOUT_MS = 2_000;
+const PROOF_TIMEOUT_MS = 5_000;
+const PROOF_TIMEOUT_RETRIES = 2;
+const PROOF_RETRY_DELAY_MS = 250;
 const PROOF_TOKEN = /^[0-9a-f]{64}$/u;
 const CHALLENGE = /^[0-9a-f]{32,128}$/u;
 
@@ -322,6 +324,9 @@ export async function checkWorkerActivation({
   participant = readWorkerParticipant,
   now = Date.now(),
   socketRoot,
+  probeTimeoutMs = PROOF_TIMEOUT_MS,
+  retryDelayMs = PROOF_RETRY_DELAY_MS,
+  maxTimeoutRetries = PROOF_TIMEOUT_RETRIES,
 }) {
   const canonical = await canonicalVaultRoot(vaultRoot);
   const state = await service();
@@ -337,13 +342,27 @@ export async function checkWorkerActivation({
   const started = Date.parse(stamp.started_at);
   if (!Number.isFinite(started)) fail('unprotected_writer', 'participation stamp has no valid start time');
   if (started > now + 300_000) fail('unprotected_writer', 'participation stamp is in the future');
-  const proof = await verifyParticipationProof(canonical, stamp, state.pid, socketRoot);
+  const proof = await verifyParticipationProof(canonical, stamp, state.pid, socketRoot, {
+    probeTimeoutMs,
+    retryDelayMs,
+    maxTimeoutRetries,
+  });
   return { active: true, canonical, pid: state.pid, proof };
 }
 
 // A stamp alone cannot prove the pid still runs the worker, because pids are reused.
 // Only an endpoint answering a fresh challenge with the stamp's token does.
-async function verifyParticipationProof(canonical, stamp, pid, socketRoot) {
+async function verifyParticipationProof(
+  canonical,
+  stamp,
+  pid,
+  socketRoot,
+  {
+    probeTimeoutMs = PROOF_TIMEOUT_MS,
+    retryDelayMs = PROOF_RETRY_DELAY_MS,
+    maxTimeoutRetries = PROOF_TIMEOUT_RETRIES,
+  } = {},
+) {
   const socketPath = participantSocketPath(canonical, { pid, socketRoot });
   if (stamp.socket !== socketPath) {
     fail('unprotected_writer', `participation stamp names endpoint ${stamp.socket}, not ${socketPath}`);
@@ -351,8 +370,14 @@ async function verifyParticipationProof(canonical, stamp, pid, socketRoot) {
   if (typeof stamp.proof_token !== 'string' || !PROOF_TOKEN.test(stamp.proof_token)) {
     fail('unprotected_writer', `worker pid ${pid} has no participation proof token`);
   }
-  const challenge = randomBytes(32).toString('hex');
-  const probe = await probeParticipantSocket(socketPath, { challenge });
+  let probe = null;
+  let challenge = '';
+  for (let attempt = 0; attempt <= maxTimeoutRetries; attempt += 1) {
+    challenge = randomBytes(32).toString('hex');
+    probe = await probeParticipantSocket(socketPath, { challenge, timeoutMs: probeTimeoutMs });
+    if (probe.ok || probe.reason !== 'timeout' || attempt === maxTimeoutRetries) break;
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs * (attempt + 1)));
+  }
   if (!probe.ok) {
     fail('unprotected_writer', `worker pid ${pid} has no live participation endpoint (${probe.reason})`);
   }
