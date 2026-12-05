@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { lstat, readFile, readdir } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -1652,7 +1653,18 @@ export async function searchNotes({
           outcomes[idx] = { kind: 'skip' };
           continue;
         }
-        const note = fastParseNote(await readFileImpl(absolutePath, 'utf8'));
+        const rawContent = readFileImpl === readFile
+          ? await readFileImpl(absolutePath)
+          : await readFileImpl(absolutePath, 'utf8');
+        const rawBytes = Buffer.isBuffer(rawContent)
+          ? rawContent
+          : (rawContent instanceof Uint8Array
+            ? Buffer.from(rawContent.buffer, rawContent.byteOffset, rawContent.byteLength)
+            : Buffer.from(String(rawContent), 'utf8'));
+        const rawText = Buffer.isBuffer(rawContent) || rawContent instanceof Uint8Array
+          ? rawBytes.toString('utf8')
+          : String(rawContent);
+        const note = fastParseNote(rawText);
         const data = note.data;
         const queryIndex = conceptMatcher
           ? indexDocumentForQuery(relativePath, data, note.body, conceptMatcher, normalizedQueryPhrase)
@@ -1676,6 +1688,7 @@ export async function searchNotes({
           candidate: matched
             ? {
               path: relativePath,
+              rawBytes,
               scope,
               data,
               body: queryConcepts && snippetsLimit > 0 ? note.body : '',
@@ -1780,6 +1793,7 @@ export async function searchNotes({
   const results = sliced.map((match) => {
     const entry = {
       path: match.path,
+      sha256: createHash('sha256').update(match.rawBytes).digest('hex'),
       scope: match.scope,
       classification_state: match.classificationState,
       score: match.score,

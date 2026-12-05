@@ -1,6 +1,7 @@
+import { createHash } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -924,6 +925,87 @@ test('Round-2 P1-1 fast YAML falls back to parseNote on list indentation mismatc
       tags: ['beta'],
     });
     assert.equal(noSplitTag.matched, 0);
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+test('R2-02 results[].sha256 matches exact disk bytes (CRLF, Unicode, frontmatter) and keeps notes[] unchanged', async () => {
+  const vaultRoot = await mkdtemp(path.join(tmpdir(), 'note-search-r2-02-sha256-'));
+  try {
+    await mkdir(path.join(vaultRoot, NOTES), { recursive: true });
+    const notePath = path.join(vaultRoot, NOTES, 'crlf-unicode.md');
+    const crlfContent = [
+      '---',
+      'title: 에이전트 하네스 — UTF-8 🚀',
+      'primary_topic: 개발 워크플로',
+      'tags: [provenance, sha256]',
+      'updated: 2026-12-06',
+      'summary: CRLF와 유니코드 바이트 해시 검증 노트.',
+      '---',
+      '# 본문',
+      '한글, 日本語, emoji 🧪, 그리고 CRLF 줄바꿈 보존 확인.',
+      '',
+    ].join('\r\n');
+    await writeFile(notePath, crlfContent, 'utf8');
+
+    const diskBytes = await readFile(notePath);
+    const expectedSha256 = createHash('sha256').update(diskBytes).digest('hex');
+
+    const result = await searchNotes({
+      vaultRoot,
+      roots: [NOTES],
+      query: '에이전트 하네스',
+      limit: 10,
+    });
+
+    assert.equal(result.schema, 'obsidian-automation.note-search.v2');
+    assert.equal(result.results.length, 1);
+    assert.match(result.results[0].sha256, /^[0-9a-f]{64}$/);
+    assert.equal(result.results[0].sha256, expectedSha256);
+
+    // Ensure notes[] projection remains strictly unchanged (no sha256 field added)
+    assert.equal(result.notes.length, 1);
+    assert.equal('sha256' in result.notes[0], false);
+    assert.equal(Object.hasOwn(result.notes[0], 'sha256'), false);
+  } finally {
+    await rm(vaultRoot, { recursive: true, force: true });
+  }
+});
+
+test('R2-02 readFileImpl returning string produces valid results[].sha256 without errors', async () => {
+  const vaultRoot = await mkdtemp(path.join(tmpdir(), 'note-search-r2-02-mock-'));
+  try {
+    await mkdir(path.join(vaultRoot, NOTES), { recursive: true });
+    const relativePath = `${NOTES}/mock-string.md`;
+    const absolutePath = path.join(vaultRoot, NOTES, 'mock-string.md');
+    // Create placeholder file on disk so listMarkdown and lstat see it
+    await writeFile(absolutePath, '---\ntitle: placeholder\n---\n');
+
+    const mockedText = '---\ntitle: 문자열 목 노트\nupdated: 2026-12-06\n---\n에이전트 하네스 문자열 테스트 본문.\n';
+    const expectedSha256 = createHash('sha256').update(Buffer.from(mockedText, 'utf8')).digest('hex');
+    const seenCalls = [];
+
+    const result = await searchNotes({
+      vaultRoot,
+      roots: [NOTES],
+      query: '에이전트 하네스',
+      readFileImpl: async (filePath, encoding) => {
+        seenCalls.push({ filePath, encoding });
+        return mockedText;
+      },
+    });
+
+    assert.equal(result.status, 'ok');
+    assert.equal(result.complete, true);
+    assert.equal(result.errors.length, 0);
+    assert.equal(seenCalls.length, 1);
+    assert.equal(seenCalls[0].encoding, 'utf8');
+    assert.equal(result.results.length, 1);
+    assert.equal(result.results[0].path, relativePath);
+    assert.match(result.results[0].sha256, /^[0-9a-f]{64}$/);
+    assert.equal(result.results[0].sha256, expectedSha256);
+    assert.equal('sha256' in result.notes[0], false);
   } finally {
     await rm(vaultRoot, { recursive: true, force: true });
   }
