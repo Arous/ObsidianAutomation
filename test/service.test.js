@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, readdir, rm, utimes, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -48,6 +48,7 @@ test('LaunchAgent runs at login, stays alive, and uses an explicit Node executab
   const plist = await readFile(plistPath, 'utf8');
   assert.match(plist, /<key>RunAtLoad<\/key>\s*<true\/>/u);
   assert.match(plist, /<key>KeepAlive<\/key>\s*<true\/>/u);
+  assert.match(plist, /<key>ProcessType<\/key>\s*<string>Standard<\/string>/u);
   assert.match(plist, /<string>\/opt\/node-24\/bin\/node<\/string>/u);
   assert.match(plist, /<string>worker<\/string>/u);
   assert.equal((plist.match(/<string>\/dev\/null<\/string>/gu) ?? []).length, 2);
@@ -188,6 +189,25 @@ test('a runtime snapshot copies the executable tree once and reuses it by conten
   assert.equal(second.cliPath, first.cliPath);
   const runtimes = await readdir(path.join(home, 'Library/Application Support/ObsidianAutomation/runtimes'));
   assert.equal(runtimes.length, 1);
+});
+
+test('a runtime snapshot preserves relative symlinks verbatim inside node_modules', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'svc-runtime-symlink-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  for (const [relativePath, body] of [
+    ['bin/obsidian-automation.js', '#!/usr/bin/env node\n'],
+    ['src/note.js', 'export {};\n'],
+    ['node_modules/yaml/bin.mjs', '#!/usr/bin/env node\n'],
+  ]) {
+    await mkdir(path.dirname(path.join(project, relativePath)), { recursive: true });
+    await writeFile(path.join(project, relativePath), body);
+  }
+  await mkdir(path.join(project, 'node_modules/.bin'), { recursive: true });
+  await symlink('../yaml/bin.mjs', path.join(project, 'node_modules/.bin/yaml'));
+  const home = path.join(root, 'home');
+  const snap = await service.snapshotRuntime({ projectRoot: project, home });
+  assert.equal(await readlink(path.join(snap.projectRoot, 'node_modules/.bin/yaml')), '../yaml/bin.mjs');
 });
 
 test('install accepts the job launchd already started when bootstrap reports an I/O error', async (t) => {

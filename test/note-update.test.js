@@ -1,3 +1,4 @@
+import { createHmac } from 'node:crypto';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, lstat, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
@@ -1127,4 +1128,74 @@ test('requeue refreshes the public candidate for a managed note and holds a loca
   const heldConfig = { ...space.config, local_only_folders: ['10 노트/기술.md'] };
   const held = await runNoteRequeue({ config: heldConfig, stateRoot: space.stateRoot, relativePath: '10 노트/기술.md' });
   assert.equal(held.status, 'held');
+});
+
+test('participation proof retries transient timeouts and still fails closed on persistent timeout or non-timeout errors', async (t) => {
+  const space = await workspace(t);
+  const vaultRoot = await realpath(space.vault);
+  const pid = 5252;
+  const sockRoot = await mkdtemp(path.join(tmpdir(), 'oa-proof-retry-'));
+  const socketPath = participantSocketPathRaw(vaultRoot, { pid, socketRoot: sockRoot });
+  const token = 'b'.repeat(64);
+  const startedAt = new Date().toISOString();
+  let mode = 'delay_first';
+  let attempts = 0;
+
+  const server = net.createServer((socket) => {
+    attempts += 1;
+    if (mode === 'impostor') {
+      socket.destroy();
+      return;
+    }
+    let buffered = '';
+    socket.on('data', (chunk) => {
+      buffered += chunk.toString('utf8');
+      const newline = buffered.indexOf('\n');
+      if (newline === -1) return;
+      const challenge = buffered.slice(0, newline).trim();
+      if (mode === 'always_timeout' || (mode === 'delay_first' && attempts === 1)) return;
+      socket.end(`${JSON.stringify({
+        pid,
+        started_at: startedAt,
+        proof: createHmac('sha256', token).update(challenge).digest('hex'),
+      })}\n`);
+    });
+  });
+  await new Promise((resolve) => server.listen(socketPath, resolve));
+  space.onCleanup(async () => {
+    await new Promise((resolve) => server.close(resolve));
+    await rm(sockRoot, { recursive: true, force: true });
+  });
+
+  const activate = () => checkWorkerActivationRaw({
+    vaultRoot,
+    socketRoot: sockRoot,
+    probeTimeoutMs: 80,
+    retryDelayMs: 10,
+    maxTimeoutRetries: 2,
+    service: async () => ({ loaded: true, pid }),
+    participant: async () => ({
+      protocol: PARTICIPANT_PROTOCOL,
+      pid,
+      vault: vaultRoot,
+      started_at: startedAt,
+      socket: socketPath,
+      proof_token: token,
+    }),
+  });
+
+  const recovered = await activate();
+  assert.equal(recovered.active, true);
+  assert.equal(recovered.proof, 'live');
+  assert.equal(attempts, 2);
+
+  mode = 'always_timeout';
+  attempts = 0;
+  assert.equal(await errorCode(activate()), 'unprotected_writer');
+  assert.equal(attempts, 3);
+
+  mode = 'impostor';
+  attempts = 0;
+  assert.equal(await errorCode(activate()), 'unprotected_writer');
+  assert.equal(attempts, 1);
 });

@@ -59,7 +59,7 @@ export function launchAgentPlist({ nodePath, cliPath, projectRoot, home = homedi
   <key>KeepAlive</key>
   <true/>
   <key>ProcessType</key>
-  <string>Background</string>
+  <string>Standard</string>
   <key>StandardOutPath</key>
   <string>/dev/null</string>
   <key>StandardErrorPath</key>
@@ -111,7 +111,7 @@ export async function snapshotRuntime({ projectRoot, home = homedir() }) {
   await mkdir(staging, { recursive: true, mode: 0o700 });
   try {
     for (const entry of RUNTIME_ENTRIES) {
-      await cp(path.join(projectRoot, entry), path.join(staging, entry), { recursive: true }).catch(() => {});
+      await cp(path.join(projectRoot, entry), path.join(staging, entry), { recursive: true, verbatimSymlinks: true }).catch(() => {});
     }
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
