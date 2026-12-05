@@ -43,7 +43,15 @@ import {
   writeWorkerParticipant,
 } from './note-update.js';
 import { releaseAbandonedLock, vaultLockPath } from './vault-lock.js';
-import { parseFieldFilter, parseFields, parseLimit, searchNotes } from './note-search.js';
+import {
+  parseFieldFilter,
+  parseFields,
+  parseLimit,
+  parseScopes,
+  parseSnippets,
+  parseSort,
+  searchNotes,
+} from './note-search.js';
 import { readNoteEvidence } from './note-evidence.js';
 
 
@@ -70,7 +78,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation note requeue --path <vault-relative.md>
   obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
   obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> --expected-helper-sha256 <hash> [--expected-current-sha256 <hash>] --json
-  obsidian-automation note search [--field key=value]... [--topic <topic>]... [--tag <tag>]... [--text <query>] [--scope inbox|notes|review|all] [--fields a,b] [--limit <n>] [--json]
+  obsidian-automation note search [--query <text>] [--all-terms] [--field key=value]... [--topic <topic>]... [--topic-any <topics>]... [--tag <tag>]... [--tag-any <tags>]... [--text <literal>] [--scope all|inbox|notes|review|lore|second-brain] [--sort relevance|updated] [--snippets <0..3>] [--fields a,b] [--limit <n>] [--json]
   obsidian-automation lock status [--vault <path>]
   obsidian-automation lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
   각 명령에서 --config-root <dir>을 지정할 수 있습니다.
@@ -499,10 +507,11 @@ export async function runCli(argv, {
       return 0;
     }
     if (command === 'note' && subcommand === 'search') {
-      const singles = new Set(['--text', '--scope', '--limit', '--fields']);
-      const repeats = new Set(['--field', '--topic', '--tag']);
-      const options = { fields: [], topics: [], tags: [] };
+      const singles = new Set(['--query', '--text', '--scope', '--limit', '--fields', '--sort', '--snippets']);
+      const repeats = new Set(['--field', '--topic', '--topic-any', '--tag', '--tag-any']);
+      const options = { fields: [], topics: [], topicsAny: [], tags: [], tagsAny: [] };
       let json = false;
+      let allTerms = false;
       for (let index = 0; index < rest.length; index += 1) {
         const flag = rest[index];
         if (flag === '--json') {
@@ -510,31 +519,70 @@ export async function runCli(argv, {
           json = true;
           continue;
         }
+        if (flag === '--all-terms') {
+          if (allTerms) return 2;
+          allTerms = true;
+          continue;
+        }
         const value = rest[++index];
+        if (flag === '--query') {
+          if (value === undefined || value.startsWith('--') || Object.hasOwn(options, flag)) return 2;
+          options[flag] = value;
+          continue;
+        }
         if (!value || value.startsWith('--')) return 2;
         if (repeats.has(flag)) {
-          if (flag === '--field') options.fields.push(parseFieldFilter(value));
-          else if (flag === '--topic') options.topics.push(value);
-          else options.tags.push(value);
+          if (flag === '--field') {
+            options.fields.push(parseFieldFilter(value));
+          } else if (flag === '--topic') {
+            options.topics.push(value);
+          } else if (flag === '--topic-any') {
+            const parts = value.split(',').map((item) => item.trim()).filter(Boolean);
+            if (!parts.length) return 2;
+            options.topicsAny.push(...parts);
+          } else if (flag === '--tag') {
+            options.tags.push(value);
+          } else {
+            const parts = value.split(',').map((item) => item.trim()).filter(Boolean);
+            if (!parts.length) return 2;
+            options.tagsAny.push(...parts);
+          }
           continue;
         }
         if (!singles.has(flag) || Object.hasOwn(options, flag)) return 2;
         options[flag] = value;
       }
-      const scope = options['--scope'] ?? 'all';
-      if (!['all', 'inbox', 'notes', 'review'].includes(scope)) return 2;
+      const hasQuery = Object.hasOwn(options, '--query');
+      const scopeRaw = options['--scope'] ?? 'all';
+      let sort;
+      let snippets;
+      try {
+        parseScopes(scopeRaw);
+        sort = parseSort(options['--sort'], { hasQuery });
+        snippets = parseSnippets(options['--snippets']);
+      } catch (error) {
+        if (error?.code === 'invalid_scope' || error?.code === 'invalid_sort' || error?.code === 'invalid_snippets') {
+          return 2;
+        }
+        throw error;
+      }
       const limit = parseLimit(options['--limit']);
       const config = await d.load();
-      const roots = scope === 'all'
-        ? [config.paths.inbox, config.paths.notes, config.paths.review]
-        : [config.paths[scope]];
+      const { roots, scopeByRoot } = parseScopes(scopeRaw, config);
       const result = await d.searchNotes({
         vaultRoot: config.vault_path,
         roots,
+        scopeByRoot,
         fields: options.fields,
         topics: options.topics,
+        topicsAny: options.topicsAny,
         tags: options.tags,
+        tagsAny: options.tagsAny,
         text: options['--text'] ?? null,
+        query: hasQuery ? options['--query'] : null,
+        allTerms,
+        sort,
+        snippets,
         limit,
         projection: parseFields(options['--fields']),
       });
@@ -542,11 +590,17 @@ export async function runCli(argv, {
         write(JSON.stringify(result, null, 2));
         return 0;
       }
+      if (result.complete === false) {
+        write(`# partial: unreadable=${result.unreadableCount}`);
+      }
       write(`# ${result.matched}/${result.scanned}${result.truncated ? ` (limit ${limit})` : ''}`);
       for (const note of result.notes) {
         write([note.path, note.primary_topic ?? '', note.note_type ?? '', note.verdict ?? ''].join('\t'));
       }
       for (const error of result.errors) write(`! ${error.path}\t${error.code}`);
+      if (result.omittedErrorCount > 0) {
+        write(`# omitted_errors=${result.omittedErrorCount}`);
+      }
       return 0;
     }
     if (command === 'note' && subcommand === 'evidence') {
