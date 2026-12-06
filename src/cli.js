@@ -1072,6 +1072,14 @@ export async function runCli(argv, {
         waited_ms: error.waited_ms,
         hint: 'Stop every participating writer before manually removing the guard directory.',
       }));
+    } else if (error?.run_id) {
+      writeError(JSON.stringify({
+        error: error.code ?? error.message ?? 'failed',
+        run_id: error.run_id,
+        ...(error.archive_dir ? { archive_dir: error.archive_dir } : {}),
+        ...(error.detail ? { detail: error.detail } : {}),
+        hint: `recover archived inputs with: obsidian-automation worker gc-inputs --restore ${error.run_id}`,
+      }));
     } else if (error?.detail) {
       writeError(`detail: ${error.detail}`);
     }

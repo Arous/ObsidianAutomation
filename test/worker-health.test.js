@@ -4,9 +4,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   rename,
@@ -2536,4 +2538,184 @@ test('R2 P2-5: owner-approved requeue records attempting + result audit logs for
   assert.equal(pairOk.attempt?.status, 'attempting');
   assert.equal(pairOk.result?.status, 'queued');
   assert.equal(pairOk.result?.approval_note, 'Retry after EIO');
+});
+
+// ---------------------------------------------------------------------------
+// Final P1-1: link succeeds before manifest write fails -> same-run retry recovers
+// ---------------------------------------------------------------------------
+test('Final P1-1: restore interrupted between link and manifest write resumes on same runId retry while preserving foreign EEXIST', async (t) => {
+  const ws = await makeWorkspace(t);
+  const now = new Date('2026-12-06T12:15:00.000Z');
+  const rel1 = '00 수집함/final-p1-1-a.md';
+  const rel2 = '00 수집함/final-p1-1-b.md';
+  const src1 = 'https://public.example.com/final-p1-1-a';
+  const src2 = 'https://public.example.com/final-p1-1-b';
+  const text1 = `---\nsource: ${src1}\nprimary_topic: 개발 워크플로\nsecondary_topics: []\nresource_form: 도구\ntaxonomy_version: subject-v2\n---\nA\n`;
+  const text2 = `---\nsource: ${src2}\nprimary_topic: 개발 워크플로\nsecondary_topics: []\nresource_form: 도구\ntaxonomy_version: subject-v2\n---\nB\n`;
+  await ws.writeNote(rel1, text1);
+  await ws.writeNote(rel2, text2);
+  const rec1 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel1, source: src1, text: text1, now: () => now });
+  const rec2 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel2, source: src2, text: text2, now: () => now });
+
+  const dry = await gcPublicInputs({ config: ws.config, stateRoot: ws.stateRoot, lockRoot: ws.lockRoot, now: () => now });
+  const manifestPath = path.join(ws.root, 'gc-final-p1-1.json');
+  const manifestBody = JSON.stringify(dry, null, 2);
+  await writeFile(manifestPath, manifestBody, { mode: 0o600 });
+
+  const applied = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    apply: true,
+    manifestPath,
+    manifestSha256: sha256(manifestBody),
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  const key1File = `${await entryKeyFor(ws.vault, rel1)}.json`;
+  const key2File = `${await entryKeyFor(ws.vault, rel2)}.json`;
+
+  // rel2 gets a genuinely new queue record (foreign conflict must remain protected).
+  const foreign2 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel2, source: src2, text: text2, now: () => now });
+
+  // Inject failure right when writing gc-manifest.json during restore AFTER link(src1, dst1) succeeds.
+  await assert.rejects(
+    gcPublicInputs({
+      config: ws.config,
+      stateRoot: ws.stateRoot,
+      restoreRunId: applied.run_id,
+      lockRoot: ws.lockRoot,
+      now: () => now,
+      writeArchiveManifestImpl: async () => {
+        throw Object.assign(new Error('ENOSPC'), { code: 'ENOSPC' });
+      },
+    }),
+    err => err?.code === 'ENOSPC',
+  );
+
+  // src1 and dst1 now both exist with the same inode while manifest.restored is still empty.
+  const src1Path = path.join(applied.archive_dir, key1File);
+  const dst1Path = await publicInputRecordPath(ws.vault, ws.stateRoot, rel1);
+  const [src1Stat, dst1Stat] = await Promise.all([lstat(src1Path), lstat(dst1Path)]);
+  assert.equal(src1Stat.dev, dst1Stat.dev);
+  assert.equal(src1Stat.ino, dst1Stat.ino);
+
+  // Retry restore with normal manifest writer: rel1 finishes restoring & unlinks src1, while foreign rel2 is preserved.
+  const retried = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    restoreRunId: applied.run_id,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.deepEqual(retried.restored, [{ file_name: key1File }]);
+  assert.deepEqual(retried.skipped, [{ file_name: key2File, reason: 'existing_publish_id_present' }]);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel1 }))?.publish_id, rec1.publish_id);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel2 }))?.publish_id, foreign2.publish_id);
+  await assert.rejects(lstat(src1Path), err => err?.code === 'ENOENT');
+});
+
+// ---------------------------------------------------------------------------
+// Final P1-2: EXDEV uses atomic temp file + sync + no-clobber link
+// ---------------------------------------------------------------------------
+test('Final P1-2: EXDEV restore stages through temp file so partial write failure never exposes corrupt dst and retries cleanly', async (t) => {
+  const ws = await makeWorkspace(t);
+  const now = new Date('2026-12-06T12:20:00.000Z');
+  const rel = '00 수집함/final-p1-2.md';
+  const srcUrl = 'https://public.example.com/final-p1-2';
+  const text = `---\nsource: ${srcUrl}\nprimary_topic: 개발 워크플로\nsecondary_topics: []\nresource_form: 도구\ntaxonomy_version: subject-v2\n---\nEXDEV\n`;
+  await ws.writeNote(rel, text);
+  const rec = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, source: srcUrl, text, now: () => now });
+
+  const dry = await gcPublicInputs({ config: ws.config, stateRoot: ws.stateRoot, lockRoot: ws.lockRoot, now: () => now });
+  const manifestPath = path.join(ws.root, 'gc-final-p1-2.json');
+  const manifestBody = JSON.stringify(dry, null, 2);
+  await writeFile(manifestPath, manifestBody, { mode: 0o600 });
+
+  const applied = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    apply: true,
+    manifestPath,
+    manifestSha256: sha256(manifestBody),
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  const keyFile = `${await entryKeyFor(ws.vault, rel)}.json`;
+  const archiveSrc = path.join(applied.archive_dir, keyFile);
+  const dstPath = await publicInputRecordPath(ws.vault, ws.stateRoot, rel);
+
+  const exdevLinkImpl = async (from, to) => {
+    if (from === archiveSrc) throw Object.assign(new Error('EXDEV'), { code: 'EXDEV' });
+    return link(from, to);
+  };
+
+  // Fail writeFile midway inside EXDEV temp copy.
+  await assert.rejects(
+    gcPublicInputs({
+      config: ws.config,
+      stateRoot: ws.stateRoot,
+      restoreRunId: applied.run_id,
+      lockRoot: ws.lockRoot,
+      now: () => now,
+      linkImpl: exdevLinkImpl,
+      openImpl: async (p, flags, mode) => {
+        const realHandle = await open(p, flags, mode);
+        return {
+          writeFile: async (buf) => {
+            await realHandle.writeFile(buf.subarray(0, 12));
+            throw Object.assign(new Error('EIO'), { code: 'EIO' });
+          },
+          sync: () => realHandle.sync(),
+          close: () => realHandle.close(),
+        };
+      },
+    }),
+    err => err?.code === 'EIO',
+  );
+
+  // Neither dst nor any temp file remains in public-inputs/.
+  await assert.rejects(lstat(dstPath), err => err?.code === 'ENOENT');
+  const remainingFiles = await readdir(path.join(ws.stateRoot, 'public-inputs'));
+  assert.deepEqual(remainingFiles.filter((n) => n.includes('.restore.tmp')), []);
+
+  // Retry EXDEV restore cleanly and verify complete restoration.
+  const restored = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    restoreRunId: applied.run_id,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+    linkImpl: exdevLinkImpl,
+  });
+  assert.deepEqual(restored.restored, [{ file_name: keyFile }]);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel }))?.publish_id, rec.publish_id);
+});
+
+// ---------------------------------------------------------------------------
+// Final P2-3: CLI error output includes run_id and --restore recovery hint
+// ---------------------------------------------------------------------------
+test('Final P2-3: runCli surfaces run_id and restore recovery hint when gc-inputs fails mid-run', async () => {
+  const errors = [];
+  const errWithRun = Object.assign(new Error('disk_full'), {
+    code: 'ENOSPC',
+    run_id: '2026-12-06T00-00-00-000Z-abc12345',
+    archive_dir: '/tmp/archive/2026-12-06T00-00-00-000Z-abc12345',
+  });
+  const code = await runCli(
+    ['worker', 'gc-inputs', '--apply', '--manifest', '/tmp/m.json', '--sha256', 'a'.repeat(64)],
+    {
+      write: () => {},
+      writeError: (msg) => errors.push(msg),
+      deps: {
+        load: async () => ({ vault_path: '/tmp/v' }),
+        stateRoot: () => '/tmp/state',
+        gcPublicInputs: async () => { throw errWithRun; },
+      },
+    },
+  );
+  assert.equal(code, 1);
+  assert.equal(errors[0], 'ENOSPC');
+  const detail = JSON.parse(errors[1]);
+  assert.equal(detail.run_id, '2026-12-06T00-00-00-000Z-abc12345');
+  assert.match(detail.hint, /worker gc-inputs --restore 2026-12-06T00-00-00-000Z-abc12345/);
 });

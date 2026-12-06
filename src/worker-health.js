@@ -745,29 +745,61 @@ async function classifyGcStaleReason({ config, record, taxonomy }) {
   return null;
 }
 
-async function linkOrCopyFileNoOverwrite(src, dst) {
+async function linkOrCopyFileNoOverwrite(src, dst, { linkImpl = link, openImpl = open, unlinkImpl = unlink } = {}) {
   try {
-    await link(src, dst);
-    return true;
+    await linkImpl(src, dst);
+    return 'linked';
   } catch (error) {
-    if (error.code === 'EEXIST') return false;
+    if (error.code === 'EEXIST') return 'exists';
     if (error.code === 'EXDEV') {
       const bytes = await readFile(src);
+      const tempDst = path.join(path.dirname(dst), `.${path.basename(dst)}.${randomUUID()}.restore.tmp`);
       let handle = null;
       try {
-        handle = await open(dst, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+        handle = await openImpl(tempDst, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
         await handle.writeFile(bytes);
         await handle.sync();
         await handle.close();
         handle = null;
-        return true;
-      } catch (openError) {
+        try {
+          await linkImpl(tempDst, dst);
+          return 'copied';
+        } catch (linkError) {
+          if (linkError.code === 'EEXIST') return 'exists';
+          throw linkError;
+        }
+      } finally {
         if (handle) await handle.close().catch(() => {});
-        if (openError.code === 'EEXIST') return false;
-        throw openError;
+        await unlinkImpl(tempDst).catch(() => {});
       }
     }
     throw error;
+  }
+}
+
+async function isInterruptedSameRestore({ src, dst, vaultId, canonicalRoot, fileName, knownEntry }) {
+  if (!knownEntry) return false;
+  try {
+    const [srcInfo, dstInfo] = await Promise.all([lstat(src), lstat(dst)]);
+    if (dstInfo.isSymbolicLink() || !dstInfo.isFile()) return false;
+    if (!srcInfo.isSymbolicLink() && srcInfo.isFile() && srcInfo.dev === dstInfo.dev && srcInfo.ino === dstInfo.ino) {
+      return true;
+    }
+    const raw = JSON.parse(await readFile(dst, 'utf8'));
+    const parsed = parsePublicInputRecord(raw, {
+      canonicalRoot,
+      vaultId,
+      fileName,
+      relativePath: knownEntry.path,
+    });
+    return Boolean(
+      parsed
+      && parsed.vault_id === vaultId
+      && parsed.publish_id === knownEntry.publish_id
+      && (knownEntry.sha256 == null || parsed.sha256 === knownEntry.sha256),
+    );
+  } catch {
+    return false;
   }
 }
 
@@ -943,7 +975,7 @@ async function readAndValidateRestoreArchive({ config, archiveDir, canonicalRoot
     throw fail('archive_manifest_invalid');
   }
 
-  return { actualJsonFiles, archiveManifest, manifestFile, restoredSet };
+  return { actualJsonFiles, archiveManifest, manifestFile, restoredSet, knownByFileName };
 }
 
 export async function gcPublicInputs({
@@ -958,6 +990,8 @@ export async function gcPublicInputs({
   taxonomy: suppliedTaxonomy,
   renameImpl = rename,
   writeArchiveManifestImpl = atomicWritePrivateJson,
+  linkImpl = link,
+  openImpl = open,
 }) {
   const canonicalRoot = await canonicalVaultRoot(config.vault_path);
   const vaultId = sha256(canonicalRoot);
@@ -1002,6 +1036,7 @@ export async function gcPublicInputs({
           archiveManifest,
           manifestFile,
           restoredSet,
+          knownByFileName,
         } = await readAndValidateRestoreArchive({
           config,
           archiveDir,
@@ -1021,10 +1056,20 @@ export async function gcPublicInputs({
             continue;
           }
           const dst = path.join(inputsDir, name);
-          const placed = await linkOrCopyFileNoOverwrite(src, dst);
-          if (!placed) {
-            skipped.push({ file_name: name, reason: 'existing_publish_id_present' });
-            continue;
+          const placement = await linkOrCopyFileNoOverwrite(src, dst, { linkImpl, openImpl });
+          if (placement === 'exists') {
+            const sameRestore = await isInterruptedSameRestore({
+              src,
+              dst,
+              vaultId,
+              canonicalRoot,
+              fileName: name,
+              knownEntry: knownByFileName.get(name),
+            });
+            if (!sameRestore) {
+              skipped.push({ file_name: name, reason: 'existing_publish_id_present' });
+              continue;
+            }
           }
           restoredSet.add(name);
           archiveManifest.restored = Array.from(restoredSet);
