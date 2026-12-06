@@ -210,12 +210,13 @@ export async function applyTransaction({
   subjectMove = false,
   retainEvidence = false,
   deferMoveVerification = false,
+  metadata = null,
   lockRoot,
   lockTimeout,
 }) {
   return withVaultLock(vaultRoot, { lockRoot, timeout: lockTimeout, purpose: 'applyTransaction' }, async () => {
     if (validate) await validate({ vaultRoot, stateRoot, writes, expected, move });
-    return commitTransaction({ vaultRoot, stateRoot, writes, expected, move, moveFile, rollbackOnFailure, postApply, subjectMove, retainEvidence, deferMoveVerification });
+    return commitTransaction({ vaultRoot, stateRoot, writes, expected, move, moveFile, rollbackOnFailure, postApply, subjectMove, retainEvidence, deferMoveVerification, metadata });
   });
 }
 
@@ -231,6 +232,7 @@ async function commitTransaction({
   subjectMove,
   retainEvidence,
   deferMoveVerification,
+  metadata = null,
 }) {
   await requireExpected(vaultRoot, expected);
   if (move) {
@@ -293,6 +295,7 @@ async function commitTransaction({
     move: move ? { ...move, after_hash: moveEntry.write_hash } : null,
     subject_move: subjectMove && Boolean(move),
     retain_evidence: retainEvidence,
+    ...(metadata !== null ? { metadata } : {}),
   };
   await writeJournal(journalPath, journal);
 

@@ -52,11 +52,11 @@ test('a changed producer input is held before reading and before contacting the 
   const source = 'https://github.com/obsidianmd/obsidian-api';
   const text = original.replace('https://example.com', source);
   await writeFile(path.join(s.root, s.relativePath), text);
-  assert.equal(await queuePublicInput({ ...s, source, text }), true);
+  assert.equal((await queuePublicInput({ ...s, source, text }))?.version, 3);
   await writeFile(path.join(s.root, s.relativePath), `${text}edit`);
   let reads = 0, calls = 0;
   const result = await processNote({ ...s, readText: async () => { reads++; return text; }, complete: async () => { calls++; } });
-  assert.equal(result.error, 'stale_source'); assert.equal(reads, 0); assert.equal(calls, 0);
+  assert.equal(result.error, 'content_drift'); assert.equal(reads, 0); assert.equal(calls, 0);
 });
 
 test('individual existing subject fields are never overwritten or sent for automatic classification', async (t) => {
@@ -65,7 +65,7 @@ test('individual existing subject fields are never overwritten or sent for autom
   for (const field of ['secondary_topics: []', 'resource_form: null']) {
     const text = original.replace('https://example.com', source).replace('title:', `${field}\ntitle:`);
     await writeFile(path.join(s.root, s.relativePath), text);
-    assert.equal(await queuePublicInput({ ...s, source, text }), true);
+    assert.equal((await queuePublicInput({ ...s, source, text }))?.version, 3);
     let calls = 0;
     const result = await processNote({ ...s, complete: async () => { calls++; } });
     assert.equal(result.error, 'manual_or_existing_classification');

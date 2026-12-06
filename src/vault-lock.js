@@ -5,6 +5,7 @@ import path from 'node:path';
 
 const OWNER_FILE = 'owner.json';
 const DEFAULT_TIMEOUT_MS = 60_000;
+const QUEUE_LEDGER_TIMEOUT_MS = 15_000;
 const RELEASE_TIMEOUT_MS = 30_000;
 const POLL_INTERVAL_MS = 100;
 
@@ -24,6 +25,12 @@ export async function vaultLockPath(vaultRoot, { lockRoot } = {}) {
   const canonical = await realpath(path.resolve(vaultRoot));
   const key = createHash('sha256').update(canonical).digest('hex');
   return path.join(lockRoot ?? defaultLockRoot(), `vault-${key}.lock`);
+}
+
+export async function queueLedgerLockPath(stateRoot, vaultRoot) {
+  const canonical = await realpath(path.resolve(vaultRoot));
+  const key = createHash('sha256').update(canonical).digest('hex');
+  return path.join(stateRoot, 'locks', `queue-ledger-${key}.lock`);
 }
 
 const guardPathFor = (lockPath) => `${lockPath}.guard`;
@@ -198,12 +205,11 @@ function busyError(lockPath, owner, timeout) {
   return error;
 }
 
-export async function withVaultLock(
-  vaultRoot,
-  { lockRoot, timeout = DEFAULT_TIMEOUT_MS, purpose = null } = {},
+async function withGuardedLock(
+  lockPath,
+  { timeout = DEFAULT_TIMEOUT_MS, purpose = null } = {},
   work,
 ) {
-  const lockPath = await vaultLockPath(vaultRoot, { lockRoot });
   const budget = { deadline: Date.now() + timeout };
   let owner = null;
   while (!owner) {
@@ -230,6 +236,27 @@ export async function withVaultLock(
   return result;
 }
 
+async function releaseAbandonedGuardedLock(
+  lockPath,
+  { ownerToken = null, timeout = DEFAULT_TIMEOUT_MS } = {},
+) {
+  return withGuard(lockPath, { deadline: Date.now() + timeout }, timeout, async () => {
+    const owner = await lockOwner(lockPath);
+    if ((owner?.token ?? null) !== ownerToken) throw codedError('lock_owner_mismatch');
+    await removeLock(lockPath);
+    return true;
+  });
+}
+
+export async function withVaultLock(
+  vaultRoot,
+  { lockRoot, timeout = DEFAULT_TIMEOUT_MS, purpose = null } = {},
+  work,
+) {
+  const lockPath = await vaultLockPath(vaultRoot, { lockRoot });
+  return withGuardedLock(lockPath, { timeout, purpose }, work);
+}
+
 export async function releaseAbandonedLock({
   vaultRoot,
   lockRoot,
@@ -237,10 +264,25 @@ export async function releaseAbandonedLock({
   timeout = DEFAULT_TIMEOUT_MS,
 } = {}) {
   const lockPath = await vaultLockPath(vaultRoot, { lockRoot });
-  return withGuard(lockPath, { deadline: Date.now() + timeout }, timeout, async () => {
-    const owner = await lockOwner(lockPath);
-    if ((owner?.token ?? null) !== ownerToken) throw codedError('lock_owner_mismatch');
-    await removeLock(lockPath);
-    return true;
-  });
+  return releaseAbandonedGuardedLock(lockPath, { ownerToken, timeout });
+}
+
+export async function withQueueLedgerLock(
+  stateRoot,
+  vaultRoot,
+  { timeout = QUEUE_LEDGER_TIMEOUT_MS, purpose = null } = {},
+  work,
+) {
+  const lockPath = await queueLedgerLockPath(stateRoot, vaultRoot);
+  return withGuardedLock(lockPath, { timeout, purpose }, work);
+}
+
+export async function releaseAbandonedQueueLedgerLock({
+  stateRoot,
+  vaultRoot,
+  ownerToken = null,
+  timeout = QUEUE_LEDGER_TIMEOUT_MS,
+} = {}) {
+  const lockPath = await queueLedgerLockPath(stateRoot, vaultRoot);
+  return releaseAbandonedGuardedLock(lockPath, { ownerToken, timeout });
 }

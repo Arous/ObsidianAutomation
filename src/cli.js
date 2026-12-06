@@ -53,6 +53,14 @@ import {
   searchNotes,
 } from './note-search.js';
 import { readNoteEvidence } from './note-evidence.js';
+import { downgradePublicInputsToV2 } from './public-input.js';
+import {
+  approveInboxPromotionDraft,
+  auditInbox,
+  gcPublicInputs,
+  inspectWorkerHealth,
+  planInboxPromotion,
+} from './worker-health.js';
 
 
 const HELP = `Obsidian AI 자동 분류 v1
@@ -60,7 +68,13 @@ const HELP = `Obsidian AI 자동 분류 v1
 사용법:
   obsidian-automation setup
   obsidian-automation doctor
-  obsidian-automation worker --once
+  obsidian-automation worker [--once]
+  obsidian-automation worker health [--json]
+  obsidian-automation worker gc-inputs [--dry-run | --apply --manifest <file> --sha256 <hex> | --restore <runId>] [--json]
+  obsidian-automation worker downgrade-inputs-v2 [--dry-run | --apply] [--json]
+  obsidian-automation inbox audit [--json]
+  obsidian-automation inbox promote-plan [--path <vault-relative.md>]... [--output <draft.json>] [--json]
+  obsidian-automation inbox promote-plan --approve-draft <draft.json> --output <approved.json> [--json]
   obsidian-automation github-token <token>
   obsidian-automation run-once --dry-run [vault-relative-note.md]
   obsidian-automation service install|uninstall|status
@@ -75,7 +89,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation note publish --path <vault-relative.md> --local-only --replacement-file <file>
   obsidian-automation note update --path <vault-relative.md> --local-only --expected-file <file> --replacement-file <file>
   obsidian-automation note classify --path <vault-relative.md> --primary-topic <topic> [--secondary-topic <topic>]... [--resource-form <form|null>]
-  obsidian-automation note requeue --path <vault-relative.md>
+  obsidian-automation note requeue (--path <vault-relative.md> | --all-missing-input) [--recover-verified-journal | --owner-approved [--approval-note <text>] [--clear-quarantine]] [--expected-sha256 <hex>] [--dry-run] [--json]
   obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
   obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> --expected-helper-sha256 <hash> [--expected-current-sha256 <hash>] --json
   obsidian-automation note search [--query <text>] [--all-terms] [--field key=value]... [--topic <topic>]... [--topic-any <topics>]... [--tag <tag>]... [--tag-any <tags>]... [--text <literal>] [--scope all|inbox|notes|review|lore|second-brain] [--sort relevance|updated] [--snippets <0..3>] [--fields a,b] [--limit <n>] [--json]
@@ -345,6 +359,12 @@ async function workerCommand(config, stateRoot, deps) {
               path: result.path ?? relativePath,
               status: result.status,
               error: result.error,
+              error_class: result.error_class,
+              attempts: result.attempts,
+              quarantined: result.quarantined,
+              next_eligible_at: result.next_eligible_at,
+              transaction_id: result.transaction_id,
+              publish_id: result.publish_id,
               duration_ms: Date.now() - started,
             }).catch(() => {});
             return result;
@@ -422,6 +442,12 @@ export async function runCli(argv, {
     vaultLockPath,
     releaseAbandonedLock,
     readLockState,
+    inspectWorkerHealth,
+    auditInbox,
+    gcPublicInputs,
+    downgradePublicInputsToV2,
+    planInboxPromotion,
+    approveInboxPromotionDraft,
     ...deps,
   };
   const [command = 'help', subcommand, ...rest] = stripped;
@@ -635,12 +661,68 @@ export async function runCli(argv, {
       write(JSON.stringify(result));
       return result.relation === 'unlinked' ? 1 : 0;
     }
+    if (command === 'note' && subcommand === 'requeue') {
+      const valueFlags = new Set(['--path', '--approval-note', '--expected-sha256']);
+      const boolFlags = new Set([
+        '--all-missing-input',
+        '--recover-verified-journal',
+        '--owner-approved',
+        '--clear-quarantine',
+        '--dry-run',
+        '--json',
+      ]);
+      const options = {};
+      for (let index = 0; index < rest.length; index += 1) {
+        const flag = rest[index];
+        if (boolFlags.has(flag)) {
+          if (Object.hasOwn(options, flag)) return 2;
+          options[flag] = true;
+          continue;
+        }
+        if (valueFlags.has(flag)) {
+          if (Object.hasOwn(options, flag)) return 2;
+          const value = rest[++index];
+          if (!value || value.startsWith('--')) return 2;
+          options[flag] = value;
+          continue;
+        }
+        return 2;
+      }
+      const hasPath = Object.hasOwn(options, '--path');
+      const allMissingInput = options['--all-missing-input'] === true;
+      if (hasPath === allMissingInput) return 2;
+      if (options['--recover-verified-journal'] && options['--owner-approved']) return 2;
+      if (options['--clear-quarantine'] && !options['--owner-approved']) return 2;
+      if (Object.hasOwn(options, '--approval-note') && !options['--owner-approved']) return 2;
+      if (Object.hasOwn(options, '--expected-sha256') && (allMissingInput || !/^[a-f0-9]{64}$/u.test(options['--expected-sha256']))) {
+        return 2;
+      }
+
+      const config = await d.load();
+      const stateRoot = d.stateRoot();
+      const result = await d.noteRequeue({
+        config,
+        stateRoot,
+        relativePath: options['--path'] ?? null,
+        allMissingInput,
+        recoverVerifiedJournal: options['--recover-verified-journal'] === true,
+        ownerApproved: options['--owner-approved'] === true,
+        approvalNote: options['--approval-note'] ?? null,
+        clearQuarantine: options['--clear-quarantine'] === true,
+        expectedSha256: options['--expected-sha256'] ?? null,
+        dryRun: options['--dry-run'] === true,
+      });
+      write(JSON.stringify(result, null, 2));
+      if (allMissingInput) {
+        return result.items.some((item) => item.status === 'held' || item.status === 'failed') ? 1 : 0;
+      }
+      return (result.status === 'queued' || result.status === 'would_queue') ? 0 : 1;
+    }
     if (command === 'note') {
       const allowed = {
         update: new Set(['--path', '--source', '--local-only', '--expected-file', '--replacement-file']),
         publish: new Set(['--path', '--source', '--local-only', '--replacement-file']),
         'review-retry': new Set(['--path', '--source', '--expected-file']),
-        requeue: new Set(['--path']),
         classify: new Set(['--path', '--primary-topic', '--secondary-topic', '--resource-form']),
       }[subcommand];
       if (!allowed) return 2;
@@ -657,9 +739,9 @@ export async function runCli(argv, {
       }
       if (!options['--path']) return 2;
       if (options['--local-only'] && options['--source']) return 2;
-      if (!['requeue', 'classify'].includes(subcommand) && !options['--local-only'] && !options['--source']) return 2;
+      if (subcommand !== 'classify' && !options['--local-only'] && !options['--source']) return 2;
       if (subcommand === 'classify' && !options['--primary-topic']) return 2;
-      if (!['requeue', 'classify'].includes(subcommand) && (subcommand === 'publish' ? !options['--replacement-file'] : !options['--expected-file'])) return 2;
+      if (subcommand !== 'classify' && (subcommand === 'publish' ? !options['--replacement-file'] : !options['--expected-file'])) return 2;
       if (subcommand === 'update' && !options['--replacement-file']) return 2;
 
       const config = await d.load();
@@ -668,11 +750,6 @@ export async function runCli(argv, {
         const result = await d.noteClassify({ config, stateRoot, relativePath: options['--path'], primaryTopic: options['--primary-topic'], secondaryTopics: options['--secondary-topic'], resourceForm: !options['--resource-form'] || options['--resource-form'] === 'null' ? null : options['--resource-form'] });
         write(JSON.stringify(result, null, 2));
         return 0;
-      }
-      if (subcommand === 'requeue') {
-        const result = await d.noteRequeue({ config, stateRoot, relativePath: options['--path'] });
-        write(JSON.stringify(result, null, 2));
-        return result.status === 'queued' ? 0 : 1;
       }
       const expectedText = options['--expected-file']
         ? await d.readNoteFile(options['--expected-file'])
@@ -807,7 +884,143 @@ export async function runCli(argv, {
       write(`복원 완료: ${subcommand}`);
       return 0;
     }
+    if (command === 'inbox') {
+      if (subcommand === 'audit') {
+        let json = false;
+        for (const flag of rest) {
+          if (flag === '--json' && !json) { json = true; continue; }
+          return 2;
+        }
+        const config = await d.load();
+        const result = await d.auditInbox({ config, stateRoot: d.stateRoot() });
+        if (json) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          const summary = Object.entries(result.by_state)
+            .map(([key, count]) => `${key}=${count}`)
+            .join(' ');
+          write(`inbox_audit scanned=${result.scanned} errors=${result.audit_error_count} ${summary}`);
+        }
+        return 0;
+      }
+      if (subcommand === 'promote-plan') {
+        const paths = [];
+        const options = {};
+        let json = false;
+        for (let index = 0; index < rest.length; index += 1) {
+          const flag = rest[index];
+          if (flag === '--json') {
+            if (json) return 2;
+            json = true;
+            continue;
+          }
+          if (flag === '--path') {
+            const value = rest[++index];
+            if (!value || value.startsWith('--')) return 2;
+            paths.push(value);
+            continue;
+          }
+          if (flag === '--output' || flag === '--approve-draft') {
+            if (Object.hasOwn(options, flag)) return 2;
+            const value = rest[++index];
+            if (!value || value.startsWith('--')) return 2;
+            options[flag] = value;
+            continue;
+          }
+          return 2;
+        }
+        if (options['--approve-draft']) {
+          if (paths.length > 0 || !options['--output']) return 2;
+          const config = await d.load();
+          const result = await d.approveInboxPromotionDraft({
+            config,
+            draftPath: options['--approve-draft'],
+            outputPath: options['--output'],
+          });
+          write(JSON.stringify(result, null, 2));
+          return 0;
+        }
+        const config = await d.load();
+        const result = await d.planInboxPromotion({
+          config,
+          stateRoot: d.stateRoot(),
+          paths: paths.length ? paths : null,
+          outputPath: options['--output'] ?? null,
+        });
+        write(JSON.stringify(result, null, 2));
+        return 0;
+      }
+      return 2;
+    }
     if (command === 'worker') {
+      if (subcommand === 'health') {
+        let json = false;
+        for (const flag of rest) {
+          if (flag === '--json' && !json) { json = true; continue; }
+          return 2;
+        }
+        const config = await d.load();
+        const result = await d.inspectWorkerHealth({ config, stateRoot: d.stateRoot() });
+        if (json) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(`worker_health severity=${result.severity} reasons=${result.reasons.map((r) => `${r.severity}:${r.code}(${r.count})`).join(',') || 'none'}`);
+        }
+        return 0;
+      }
+      if (subcommand === 'gc-inputs') {
+        const options = {};
+        for (let index = 0; index < rest.length; index += 1) {
+          const flag = rest[index];
+          if (['--dry-run', '--apply', '--json'].includes(flag)) {
+            if (Object.hasOwn(options, flag)) return 2;
+            options[flag] = true;
+            continue;
+          }
+          if (['--manifest', '--sha256', '--restore'].includes(flag)) {
+            if (Object.hasOwn(options, flag)) return 2;
+            const value = rest[++index];
+            if (!value || value.startsWith('--')) return 2;
+            options[flag] = value;
+            continue;
+          }
+          return 2;
+        }
+        const modeCount = Number(Boolean(options['--dry-run'])) + Number(Boolean(options['--apply'])) + Number(Boolean(options['--restore']));
+        if (modeCount > 1) return 2;
+        if (options['--apply'] && (!options['--manifest'] || !options['--sha256'])) return 2;
+        if (!options['--apply'] && (options['--manifest'] || options['--sha256'])) return 2;
+        const config = await d.load();
+        const result = await d.gcPublicInputs({
+          config,
+          stateRoot: d.stateRoot(),
+          apply: options['--apply'] === true,
+          manifestPath: options['--manifest'] ?? null,
+          manifestSha256: options['--sha256'] ?? null,
+          restoreRunId: options['--restore'] ?? null,
+        });
+        write(JSON.stringify(result, null, 2));
+        return 0;
+      }
+      if (subcommand === 'downgrade-inputs-v2') {
+        const options = {};
+        for (const flag of rest) {
+          if (['--dry-run', '--apply', '--json'].includes(flag) && !Object.hasOwn(options, flag)) {
+            options[flag] = true;
+            continue;
+          }
+          return 2;
+        }
+        if (options['--dry-run'] && options['--apply']) return 2;
+        const config = await d.load();
+        const result = await d.downgradePublicInputsToV2({
+          config,
+          stateRoot: d.stateRoot(),
+          apply: options['--apply'] === true,
+        });
+        write(JSON.stringify(result, null, 2));
+        return 0;
+      }
       if (subcommand && (subcommand !== '--once' || rest.length)) return 2;
       const config = await d.loadRuntime();
       if (subcommand === '--once') {
@@ -817,7 +1030,18 @@ export async function runCli(argv, {
         for (const relativePath of await d.scan(config, { stateRoot })) {
           const started = Date.now();
           const result = await d.process({ config, stateRoot, relativePath });
-          await d.log(stateRoot, 'processed', { path: result.path ?? relativePath, status: result.status, error: result.error, duration_ms: Date.now() - started }).catch(() => {});
+          await d.log(stateRoot, 'processed', {
+            path: result.path ?? relativePath,
+            status: result.status,
+            error: result.error,
+            error_class: result.error_class,
+            attempts: result.attempts,
+            quarantined: result.quarantined,
+            next_eligible_at: result.next_eligible_at,
+            transaction_id: result.transaction_id,
+            publish_id: result.publish_id,
+            duration_ms: Date.now() - started,
+          }).catch(() => {});
           processed.push(result);
         }
         write(JSON.stringify({ processed }));

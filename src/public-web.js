@@ -42,13 +42,15 @@ function publicAddress(address) {
     || (a === 203 && b === 0 && c === 113));
 }
 
-async function request(url) {
+async function request(url, { requestImpl, lookupImpl } = {}) {
+  const lookupFn = lookupImpl ?? dns.lookup;
+  const requestFn = requestImpl ?? https.request;
   let addresses;
-  try { addresses = await dns.lookup(url.hostname, { all: true, family: 4 }); } catch { throw fail('public_source_unavailable'); }
+  try { addresses = await lookupFn(url.hostname, { all: true, family: 4 }); } catch { throw fail('public_source_unavailable'); }
   if (!addresses.length || addresses.some(({ address }) => !publicAddress(address))) throw fail('public_source_unverifiable');
   const address = addresses[0].address;
   return new Promise((resolve, reject) => {
-    const req = https.request(url, {
+    const req = requestFn(url, {
       method: 'GET', family: 4, autoSelectFamily: false,
       lookup: (_hostname, _options, callback) => callback(null, address, 4),
       headers: { accept: 'text/html, text/plain;q=0.8', 'accept-encoding': 'identity', 'user-agent': 'ObsidianAutomation/1.0' },
@@ -83,13 +85,13 @@ async function request(url) {
   });
 }
 
-async function get(value, { sameOrigin = false, samePath = false, relatedOrigin = false } = {}) {
+async function get(value, { sameOrigin = false, samePath = false, relatedOrigin = false, requestImpl, lookupImpl } = {}) {
   let url = publicWebsiteUrl(value);
   if (!url) throw fail('public_source_unverifiable');
   const origin = url.origin, pathname = url.pathname.replace(/\/$/u, '');
   const domain = registrableDomain(url.hostname);
   for (let redirects = 0; redirects <= 3; redirects++) {
-    const response = await request(url);
+    const response = await request(url, { requestImpl, lookupImpl });
     if ([301, 302, 303, 307, 308].includes(response.status)) {
       if (redirects === 3 || typeof response.headers.location !== 'string') throw fail('public_source_unverifiable');
       try { url = publicWebsiteUrl(new URL(response.headers.location, url)); } catch { url = null; }
@@ -391,7 +393,7 @@ function checkPage(page) {
   return parsed;
 }
 
-async function sitemapIncludes(robots, target) {
+async function sitemapIncludes(robots, target, { requestImpl, lookupImpl } = {}) {
   const pending = [...robots.body.matchAll(/^\s*sitemap\s*:\s*(\S+)\s*$/gimu)]
     .map((match) => ({ value: match[1], depth: 0 }));
   const seen = new Set();
@@ -401,7 +403,7 @@ async function sitemapIncludes(robots, target) {
     if (!url || url.origin !== target.origin || seen.has(url.href)) continue;
     seen.add(url.href);
     let sitemap;
-    try { sitemap = await get(url, { sameOrigin: true, samePath: true }); } catch { continue; }
+    try { sitemap = await get(url, { sameOrigin: true, samePath: true, requestImpl, lookupImpl }); } catch { continue; }
     if (sitemap.url.origin !== target.origin || sitemap.status !== 200
       || !/^(?:application|text)\/(?:xml|[^;]+\+xml)(?:\s*;|$)/iu.test(sitemap.headers['content-type'] ?? '')) continue;
     const xml = sitemap.body.replace(/<!--[\s\S]*?-->/gu, '').replace(/<!\[CDATA\[[\s\S]*?\]\]>/gu, '');
@@ -436,25 +438,26 @@ function descriptionOnly(html) {
   return text.slice(0, 40000);
 }
 
-export async function fetchPublicWebsite(source, { relaxed = false } = {}) {
+export async function fetchPublicWebsite(source, { relaxed = false, requestImpl, lookupImpl } = {}) {
+  const transport = { requestImpl, lookupImpl };
   const target = publicWebsiteUrl(source);
   if (!target) throw fail('public_source_unverifiable');
   const isRoot = target.pathname === '/';
   let home = null;
   try {
-    home = await get(new URL('/', target), { sameOrigin: !isRoot, samePath: true, relatedOrigin: relaxed });
+    home = await get(new URL('/', target), { sameOrigin: !isRoot, samePath: true, relatedOrigin: relaxed, ...transport });
   } catch (error) {
     if (!relaxed) throw error;
   }
   if (!home) {
     // The site root moved to another host, so an opted-in note authorises the requested path
     // from that origin's own robots file instead of a root that no longer advertises it.
-    const robots = await get(new URL('/robots.txt', target), { sameOrigin: true, samePath: true });
+    const robots = await get(new URL('/robots.txt', target), { sameOrigin: true, samePath: true, ...transport });
     if (![200, 404, 410].includes(robots.status)
       || (robots.status === 200 && (!/^text\/plain(?:\s*;|$)/iu.test(robots.headers['content-type'] ?? '') || !robotsAllows(robots.body, target.pathname)))) {
       throw fail('public_source_unverifiable');
     }
-    const page = await get(target, { sameOrigin: true, samePath: true, relatedOrigin: relaxed });
+    const page = await get(target, { sameOrigin: true, samePath: true, relatedOrigin: relaxed, ...transport });
     const parsed = checkPage(page);
     return { text: visibleText(page.body, parsed, { relaxed }), provenance: { kind: 'anonymous-public-website', origin: page.url.origin, discovery: 'robots-allow', relaxed: true } };
   }
@@ -463,7 +466,7 @@ export async function fetchPublicWebsite(source, { relaxed = false } = {}) {
     return { text: descriptionOnly(home.body), provenance: { kind: 'anonymous-public-website', origin: home.url.origin, discovery: 'site-root', truncated: true } };
   }
   const homeTags = checkPage(home);
-  const robots = await get(new URL('/robots.txt', home.url), { sameOrigin: true, samePath: true });
+  const robots = await get(new URL('/robots.txt', home.url), { sameOrigin: true, samePath: true, ...transport });
   if (![200, 404, 410].includes(robots.status)
     || (robots.status === 200 && (!/^text\/plain(?:\s*;|$)/iu.test(robots.headers['content-type'] ?? '') || !robotsAllows(robots.body, target.pathname)))) throw fail('public_source_unverifiable');
   let discovery = 'site-root';
@@ -474,11 +477,11 @@ export async function fetchPublicWebsite(source, { relaxed = false } = {}) {
       return candidate?.href.replace(/\/$/u, '') === target.href.replace(/\/$/u, '');
     });
     if (linked) discovery = 'site-root-link';
-    else if (robots.status === 200 && await sitemapIncludes(robots, target)) discovery = 'site-sitemap';
+    else if (robots.status === 200 && await sitemapIncludes(robots, target, transport)) discovery = 'site-sitemap';
     else if (relaxed && robotsAllows(robots.body ?? '', target.pathname)) discovery = 'robots-allow';
     else throw fail('public_source_unverifiable');
   }
-  const page = isRoot ? home : await get(target, { sameOrigin: true, samePath: true, relatedOrigin: relaxed });
+  const page = isRoot ? home : await get(target, { sameOrigin: true, samePath: true, relatedOrigin: relaxed, ...transport });
   const parsed = isRoot ? homeTags : checkPage(page);
   return { text: visibleText(page.body, parsed, { relaxed }), provenance: { kind: 'anonymous-public-website', origin: page.url.origin, discovery, ...(relaxed ? { relaxed: true } : {}) } };
 }

@@ -708,7 +708,7 @@ test('YouTube URLs queue cleanly and verify through oEmbed while non-YouTube que
     const relativePath = `00 수집함/yt-${i}.md`;
     const text = `---\nsource: ${source}\ncreated: 2025-01-01\n---\nLOCAL_NOTE\n`;
     await writeFile(path.join(vault, relativePath), text);
-    assert.equal(await queuePublicInput({ config, stateRoot, relativePath, source, text }), true);
+    assert.equal((await queuePublicInput({ config, stateRoot, relativePath, source, text }))?.version, 3);
     const queued = await readPublicInput({ config, stateRoot, relativePath });
     assert.equal(queued?.source, source);
   }
@@ -724,7 +724,7 @@ test('YouTube URLs queue cleanly and verify through oEmbed while non-YouTube que
     relativePath: badPath,
     source: 'https://public.example.com/?token=secret',
     text: badText,
-  }), false);
+  }), null);
 
   const seen = [];
   const fetchImpl = async (url, options) => {

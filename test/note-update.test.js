@@ -1117,17 +1117,41 @@ test('update may refresh GitHub star and release metadata but still freezes othe
   })), 'field_changed');
 });
 
-test('requeue refreshes the public candidate for a managed note and holds a local-only one', async (t) => {
+test('requeue enforces provenance gate, owner approval, and local-only exclusions', async (t) => {
   const space = await workspace(t);
-  await space.write('10 노트/기술.md', noteText({ extra: 'paper_id: arXiv:2606.14885v1\n' }));
+  const unclassified = `---\nsource: ${SOURCE}\ncreated: ${CREATED}\ngenerated_by: arous-obsidian\npaper_id: arXiv:2606.14885v1\n---\n미분류 본문\n`;
+  await space.write('10 노트/기술.md', unclassified);
 
-  const queued = await runNoteRequeue({ config: space.config, stateRoot: space.stateRoot, relativePath: '10 노트/기술.md' });
+  const unverified = await runNoteRequeue({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    lockRoot: space.lockRoot,
+  });
+  assert.equal(unverified.status, 'held');
+  assert.equal(unverified.reason, 'publish_provenance_unverified_requires_owner_approval');
+
+  const queued = await runNoteRequeue({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    ownerApproved: true,
+    lockRoot: space.lockRoot,
+  });
   assert.equal(queued.status, 'queued');
   assert.equal(queued.source, SOURCE);
+  assert.ok(queued.publish_id);
 
   const heldConfig = { ...space.config, local_only_folders: ['10 노트/기술.md'] };
-  const held = await runNoteRequeue({ config: heldConfig, stateRoot: space.stateRoot, relativePath: '10 노트/기술.md' });
+  const held = await runNoteRequeue({
+    config: heldConfig,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    ownerApproved: true,
+    lockRoot: space.lockRoot,
+  });
   assert.equal(held.status, 'held');
+  assert.equal(held.reason, 'excluded_by_local_only_config');
 });
 
 test('participation proof retries transient timeouts and still fails closed on persistent timeout or non-timeout errors', async (t) => {

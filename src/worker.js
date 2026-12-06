@@ -4,7 +4,12 @@ import path from 'node:path';
 
 import { resolveSafeVaultPath } from './paths.js';
 import { stateRoot as defaultStateRoot } from './config.js';
-import { readPublicInput } from './public-input.js';
+import { readPublicInput, verifyPublicInputFile } from './public-input.js';
+import {
+  assertCorruptQuarantineStoreHealthy,
+  isEligibleNow,
+  recordDriftOrphan,
+} from './worker-ledger.js';
 
 function abortError() {
   const error = new Error('stability check aborted');
@@ -73,7 +78,7 @@ async function walkMarkdown(root, relativeDirectory) {
 }
 
 
-async function processable(config, relativePath, stateRoot) {
+export async function processable(config, relativePath, stateRoot, { now } = {}) {
   const within = (value, root) => typeof root === 'string' && (value === root || value.startsWith(`${root}/`));
   const folded = relativePath.normalize('NFC').toLowerCase();
   if (![config.paths.inbox, config.paths.notes].some((root) => within(relativePath, root))
@@ -81,17 +86,38 @@ async function processable(config, relativePath, stateRoot) {
     || (config.local_only_folders ?? []).some((root) => within(folded, root.normalize('NFC').toLowerCase()))) return false;
   const record = await readPublicInput({ config, stateRoot, relativePath });
   if (!record) return false;
-  try {
-    const info = await stat(await resolveSafeVaultPath(config.vault_path, relativePath));
-    return info.isFile() && info.size === record.size && info.mtimeMs === record.mtime_ms;
-  } catch { return false; }
+  const verification = await verifyPublicInputFile({ config, stateRoot, relativePath, record });
+  if (!verification.ok) {
+    if (verification.reason === 'content_drift') {
+      await recordDriftOrphan({
+        config,
+        stateRoot,
+        relativePath,
+        record: verification.record ?? record,
+        diskSize: verification.diskSize,
+        diskSha256: verification.diskSha256,
+        reason: verification.driftReason ?? 'content_drift',
+        ...(now ? { now } : {}),
+      });
+    }
+    return false;
+  }
+  const eligibility = await isEligibleNow({
+    config,
+    stateRoot,
+    relativePath,
+    sha256: verification.record.sha256,
+    ...(now ? { now } : {}),
+  });
+  return eligibility.eligible === true;
 }
 
-export async function scanPaths(config, { stateRoot = defaultStateRoot() } = {}) {
+export async function scanPaths(config, { stateRoot = defaultStateRoot(), now } = {}) {
+  await assertCorruptQuarantineStoreHealthy({ config, stateRoot });
   const groups = await Promise.all([config.paths.inbox, config.paths.notes].map((root) => walkMarkdown(config.vault_path, root)));
   const paths = [...new Set(groups.flat())];
   const selected = await Promise.all(paths.map(async (relativePath) => (
-    (await processable(config, relativePath, stateRoot)) ? relativePath : null
+    (await processable(config, relativePath, stateRoot, { now })) ? relativePath : null
   )));
   return selected.filter(Boolean);
 }
@@ -104,21 +130,25 @@ export function createWorker({
   stability = waitForStable,
   stabilityMs = config.stability_seconds * 1_000,
   onError = () => {},
+  now,
 }) {
   const queue = [];
   const queued = new Set();
   const timers = new Map();
   const settling = new Set();
+  const inFlight = new Set();
+  const dirty = new Set();
   const watchers = [];
   const idleWaiters = [];
   const activeWaiters = [];
   const controller = new AbortController();
   let active = false;
+  let rechecking = 0;
   let interval;
   let closed = false;
 
   function idleNow() {
-    return !active && queue.length === 0 && timers.size === 0 && settling.size === 0;
+    return !active && queue.length === 0 && timers.size === 0 && settling.size === 0 && rechecking === 0;
   }
 
   function notifyIdle() {
@@ -134,26 +164,57 @@ export function createWorker({
     if (!relativePath) return notifyIdle();
     queued.delete(relativePath);
     active = true;
+    inFlight.add(relativePath);
+    let result = null;
     try {
-      const result = await process(relativePath);
-      if (result?.status === 'rescheduled') api.enqueue(relativePath);
+      result = await process(relativePath);
     } catch (error) {
       onError(error, relativePath);
     } finally {
+      const wasDirty = dirty.has(relativePath);
+      inFlight.delete(relativePath);
+      dirty.delete(relativePath);
       active = false;
-      if (queue.length) void drain();
+      if (!closed) {
+        if (result?.status === 'rescheduled') {
+          api.enqueue(relativePath);
+        } else if (wasDirty) {
+          rechecking += 1;
+          void processable(config, relativePath, stateRoot, { now })
+            .then((yes) => {
+              if (!closed && yes) api.enqueue(relativePath);
+            })
+            .catch((error) => onError(error, relativePath))
+            .finally(() => {
+              rechecking -= 1;
+              if (!closed && queue.length) void drain();
+              else notifyIdle();
+            });
+        }
+      }
+      if (!closed && queue.length) void drain();
       else notifyIdle();
     }
   }
 
   function settle(relativePath) {
     timers.delete(relativePath);
-    if (closed || settling.has(relativePath) || queued.has(relativePath)) return notifyIdle();
+    if (closed) return notifyIdle();
+    if (inFlight.has(relativePath)) {
+      dirty.add(relativePath);
+      return notifyIdle();
+    }
+    if (settling.has(relativePath) || queued.has(relativePath)) return notifyIdle();
     settling.add(relativePath);
     const absolute = path.join(config.vault_path, relativePath);
     Promise.resolve(stability(absolute, { intervalMs: stabilityMs, signal: controller.signal }))
       .then(() => {
-        if (!closed && !queued.has(relativePath)) {
+        if (closed) return;
+        if (inFlight.has(relativePath)) {
+          dirty.add(relativePath);
+          return;
+        }
+        if (!queued.has(relativePath)) {
           queued.add(relativePath);
           queue.push(relativePath);
         }
@@ -163,7 +224,7 @@ export function createWorker({
       })
       .finally(() => {
         settling.delete(relativePath);
-        if (queue.length) void drain();
+        if (!closed && queue.length) void drain();
         else notifyIdle();
       });
   }
@@ -171,12 +232,16 @@ export function createWorker({
   const api = {
     enqueue(relativePath) {
       if (closed || typeof relativePath !== 'string' || !relativePath.toLocaleLowerCase().endsWith('.md')) return;
+      if (inFlight.has(relativePath)) {
+        dirty.add(relativePath);
+        return;
+      }
       if (timers.has(relativePath) || settling.has(relativePath) || queued.has(relativePath)) return;
       timers.set(relativePath, setTimeout(() => settle(relativePath), 0));
     },
 
     async scan() {
-      for (const relativePath of await scanPaths(config, { stateRoot })) api.enqueue(relativePath);
+      for (const relativePath of await scanPaths(config, { stateRoot, now })) api.enqueue(relativePath);
     },
 
     async start() {
@@ -186,10 +251,25 @@ export function createWorker({
         if (closed) return api;
         try {
           const watcher = watchFactory(absoluteDirectory, { recursive: true }, (_event, filename) => {
+            if (closed) return;
             if (!filename) return void api.scan().catch(onError);
-            const relativePath = `${relativeDirectory}/${toPosix(String(filename))}`;
-            void processable(config, relativePath, stateRoot)
-              .then((yes) => { if (yes) api.enqueue(relativePath); })
+            const posix = toPosix(String(filename));
+            const base = path.posix.basename(posix);
+            if (!base || base.startsWith('.') || !base.toLocaleLowerCase().endsWith('.md')) return;
+            const relativePath = `${relativeDirectory}/${posix}`;
+            if (inFlight.has(relativePath)) {
+              dirty.add(relativePath);
+              return;
+            }
+            void processable(config, relativePath, stateRoot, { now })
+              .then((yes) => {
+                if (closed) return;
+                if (inFlight.has(relativePath)) {
+                  dirty.add(relativePath);
+                  return;
+                }
+                if (yes) api.enqueue(relativePath);
+              })
               .catch((error) => onError(error, relativePath));
           });
           watcher.on?.('error', (error) => onError(error, relativeDirectory));
@@ -215,6 +295,7 @@ export function createWorker({
       clearInterval(interval);
       for (const timer of timers.values()) clearTimeout(timer);
       timers.clear();
+      dirty.clear();
       controller.abort();
       for (const watcher of watchers) watcher.close();
       notifyIdle();

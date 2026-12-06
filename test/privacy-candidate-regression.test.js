@@ -92,7 +92,7 @@ test('producer-queued candidates with private frontmatter changes never enter an
   await worker.idle();
   await worker.closeAndWait();
   assert.equal(results.find((result) => result.relativePath === main.relativePath)?.status, 'classified');
-  for (const item of candidates.slice(0, 2)) assert.equal(results.find((result) => result.relativePath === item.relativePath)?.error, 'stale_source');
+  for (const item of candidates.slice(0, 2)) assert.equal(results.find((result) => result.relativePath === item.relativePath)?.error, 'content_drift');
   assert.equal(results.some((result) => result.relativePath === candidates[2].relativePath), false);
   assert.equal(prompts.length, 1);
   assert.equal(sourceRequests.length, 2);

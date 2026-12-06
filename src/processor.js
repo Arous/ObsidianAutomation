@@ -12,6 +12,11 @@ import { captureLinkSnapshot, createLinkInspector, linkSnapshotHash } from './li
 import { applyTransaction, moveWithObsidian } from './vault.js';
 import { verifyVaultBinding } from './doctor.js';
 import { withVaultLock } from './vault-lock.js';
+import {
+  finalizeClassifiedInput,
+  recordDriftOrphan,
+  recordFailureAttempt,
+} from './worker-ledger.js';
 
 const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 const inside = (value, root) => typeof root === 'string' && (value === root || value.startsWith(`${root}/`));
@@ -199,20 +204,50 @@ async function applyClassification({ config, stateRoot, relativePath, text, reco
   return { status: 'classified', path: destination, transaction_id: transactionId, ...(auditTransition ? { audit_transition: auditTransition } : {}) };
 }
 
-export async function processNote({ config, stateRoot, relativePath, complete = completeJson, moveFile, readText = (filePath) => readFile(filePath, 'utf8'), dryRun = false, taxonomy: suppliedTaxonomy, manifestEntry, inspectLinks, snapshotLinks = captureLinkSnapshot }) {
+export async function processNote({
+  config,
+  stateRoot,
+  relativePath,
+  complete = completeJson,
+  fetchPublicInput = fetchVerifiedPublicInput,
+  fetchImpl,
+  webRequestImpl,
+  dnsLookupImpl,
+  moveFile,
+  readText = (filePath) => readFile(filePath, 'utf8'),
+  dryRun = false,
+  taxonomy: suppliedTaxonomy,
+  manifestEntry,
+  inspectLinks,
+  snapshotLinks = captureLinkSnapshot,
+  now = () => new Date(),
+}) {
   const candidate = manifestEntry ? null : await readPublicInput({ config, stateRoot, relativePath });
   const record = manifestEntry?.authorization ?? (candidate && { ...candidate, policy: 'public_auto', scope: 'managed', locked: false, local_only: false });
   const allowedPolicies = manifestEntry ? ['approved_guarded_note', 'public_source_only'] : ['public_auto'];
   if (!allowedSource(config, relativePath, record, allowedPolicies)) return { status: 'blocked', path: relativePath, error: 'input_not_authorized' };
   let text;
+  let sourcePath = null;
+  let diskSize = null;
+  let diskSha256 = null;
+  let driftReason = 'content_drift';
   try {
-    const source = await resolveSafeVaultPath(config.vault_path, relativePath);
+    sourcePath = await resolveSafeVaultPath(config.vault_path, relativePath);
     if (!manifestEntry) {
-      const current = await stat(source);
-      if (!current.isFile() || current.size !== candidate.size || current.mtimeMs !== candidate.mtime_ms) throw failure('stale_source');
+      const current = await stat(sourcePath);
+      diskSize = current.isFile() ? current.size : null;
+      if (!current.isFile() || current.size !== candidate.size) {
+        if (current.isFile() && current.size > (config.max_note_bytes ?? 102_400)) {
+          driftReason = 'size_exceeds_max';
+        }
+        throw failure('content_drift');
+      }
     }
-    text = await readText(source);
-    if (sha256(text) !== record.sha256) throw failure('stale_source');
+    text = await readText(sourcePath);
+    diskSha256 = sha256(text);
+    if (diskSha256 !== record.sha256) {
+      throw failure(manifestEntry ? 'stale_source' : 'content_drift');
+    }
     const note = validateNote(text, { maxBytes: config.max_note_bytes });
     checkNote(note, record);
     const taxonomy = suppliedTaxonomy ?? await loadTaxonomy();
@@ -223,9 +258,12 @@ export async function processNote({ config, stateRoot, relativePath, complete = 
     } else {
       if (Object.hasOwn(note.data, 'classification_input_policy') && !['public', 'public_source_only'].includes(note.data.classification_input_policy)) throw failure('input_not_authorized');
       if (note.data.classification_status === 'classified' || ['primary_topic', 'secondary_topics', 'resource_form', 'taxonomy_version'].some((key) => Object.hasOwn(note.data, key))) throw failure('manual_or_existing_classification');
-      const publicEvidence = await fetchVerifiedPublicInput(candidate.source, {
+      const publicEvidence = await fetchPublicInput(candidate.source, {
         token: config.github?.token,
         relaxed: note.data.source_access === 'relaxed',
+        ...(fetchImpl ? { fetchImpl } : {}),
+        ...(webRequestImpl ? { webRequestImpl } : {}),
+        ...(dnsLookupImpl ? { dnsLookupImpl } : {}),
       });
       const completion = await complete({ providers: config.providers, inputPolicy: 'verified_public_source', messages: publicClassificationMessages(publicEvidence, taxonomyPrompt(taxonomy)), timeoutMs: 600_000, validate: (value) => normalizeClassification(value, { taxonomy }) });
       classification = normalizeClassification(completion.value, { taxonomy });
@@ -236,8 +274,74 @@ export async function processNote({ config, stateRoot, relativePath, complete = 
     if (dryRun) return { status: 'dry-run', action: manifestEntry ? 'apply' : 'classify', path: relativePath, proposed_path: destination, classification };
     if (manifestEntry) return await applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry: manifestEntry, moveFile, inspectLinks });
     const entry = { decision: 'apply', taxonomy_revision: taxonomy.taxonomy_revision, source_sha256: record.sha256, destination, classification };
-    return await applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry, automatic: true });
+    const applied = await applyClassification({ config, stateRoot, relativePath, text, record, classification, taxonomy, entry, automatic: true });
+    const finalized = await finalizeClassifiedInput({
+      config,
+      stateRoot,
+      relativePath,
+      expectedSha256: record.sha256,
+      expectedPublishId: candidate.publish_id,
+      now,
+    });
+    return {
+      ...applied,
+      publish_id: candidate.publish_id,
+      input_consumed: finalized.consumed,
+      ...(finalized.reason ? { finalize_reason: finalized.reason } : {}),
+    };
   } catch (error) {
-    return { status: 'blocked', path: relativePath, error: typeof error?.code === 'string' ? error.code : 'classification_failed', ...(error?.transaction_id ? { transaction_id: error.transaction_id } : {}) };
+    const code = typeof error?.code === 'string' ? error.code : 'classification_failed';
+    if (!manifestEntry && !dryRun) {
+      if (code === 'content_drift') {
+        if (diskSha256 === null && sourcePath && diskSize !== null && diskSize <= (config.max_note_bytes ?? 102_400)) {
+          try {
+            diskSha256 = sha256(await readFile(sourcePath));
+          } catch {
+            diskSha256 = null;
+          }
+        }
+        await recordDriftOrphan({
+          config,
+          stateRoot,
+          relativePath,
+          record: candidate,
+          diskSize,
+          diskSha256,
+          reason: driftReason,
+          now,
+        }).catch(() => {});
+        return {
+          status: 'blocked',
+          path: relativePath,
+          error: 'content_drift',
+          error_class: 'content_drift',
+          quarantined: false,
+          publish_id: candidate.publish_id,
+        };
+      }
+      if (!['input_not_authorized', 'stale_transaction', 'ledger_quarantine_store_corrupt'].includes(code)) {
+        const ledger = await recordFailureAttempt({
+          config,
+          stateRoot,
+          relativePath,
+          sha256: candidate.sha256,
+          publishId: candidate.publish_id,
+          errorCode: code,
+          now,
+        });
+        return {
+          status: 'blocked',
+          path: relativePath,
+          error: code,
+          ...(error?.transaction_id ? { transaction_id: error.transaction_id } : {}),
+          attempts: ledger.attempts,
+          error_class: ledger.error_class,
+          quarantined: ledger.status === 'quarantined',
+          next_eligible_at: ledger.next_eligible_at,
+          publish_id: candidate.publish_id,
+        };
+      }
+    }
+    return { status: 'blocked', path: relativePath, error: code, ...(error?.transaction_id ? { transaction_id: error.transaction_id } : {}) };
   }
 }

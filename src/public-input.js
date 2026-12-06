@@ -1,12 +1,16 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { mkdir, readFile, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { parseNote } from './note.js';
+import { resolveSafeVaultPath } from './paths.js';
 import { fetchPublicWebsite, publicWebsiteUrl } from './public-web.js';
 import { extractArxivId, extractYoutubeVideoId, parseGithubUrl } from './url-normalize.js';
+import { withQueueLedgerLock } from './vault-lock.js';
 
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 const fail = (code) => Object.assign(new Error(code), { code });
+const UUID_V4 = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/iu;
+const SHA256_HEX = /^[a-f0-9]{64}$/u;
 const issuedEvidence = new WeakSet();
 const issuedMessages = new WeakSet();
 
@@ -26,34 +30,372 @@ export function isQueueablePublicSource(source) {
   return publicWebsiteUrl(source) !== null || extractYoutubeVideoId(source) !== null;
 }
 
-async function recordPath(vaultRoot, stateRoot, relativePath) {
-  const canonical = await realpath(vaultRoot);
-  return path.join(stateRoot, 'public-inputs', sha(`${canonical}\0${relativePath}`) + '.json');
+export async function canonicalVaultRoot(vaultRoot) {
+  return realpath(path.resolve(vaultRoot));
 }
 
-export async function queuePublicInput({ config, stateRoot, relativePath, source, text }) {
+export async function vaultIdFor(vaultRoot) {
+  return sha(await canonicalVaultRoot(vaultRoot));
+}
+
+export async function entryKeyFor(vaultRoot, relativePath) {
+  const canonical = await canonicalVaultRoot(vaultRoot);
+  return sha(`${canonical}\0${relativePath}`);
+}
+
+export async function publicInputRecordPath(vaultRoot, stateRoot, relativePath) {
+  return path.join(stateRoot, 'public-inputs', `${await entryKeyFor(vaultRoot, relativePath)}.json`);
+}
+
+export const isUuidV4 = (value) => typeof value === 'string' && UUID_V4.test(value);
+
+export function legacyV2PublishId(record) {
+  return `legacy-v2:${sha(JSON.stringify([record.path, record.sha256, record.size, record.mtime_ms]))}`;
+}
+
+export function parsePublicInputRecord(raw, { canonicalRoot, vaultId, fileName = null, relativePath = null } = {}) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.origin !== 'published' || typeof raw.path !== 'string' || !raw.path) return null;
+  if (relativePath !== null && raw.path !== relativePath) return null;
+  if (!SHA256_HEX.test(raw.sha256 ?? '') || !Number.isFinite(raw.mtime_ms) || !Number.isSafeInteger(raw.size) || raw.size < 0) return null;
+  if (!isQueueablePublicSource(raw.source)) return null;
+
+  const expectedName = `${sha(`${canonicalRoot}\0${raw.path}`)}.json`;
+  if (fileName !== null && fileName !== expectedName) return null;
+
+  if (raw.version === 3) {
+    if (raw.vault_id !== vaultId) return null;
+    if (!isUuidV4(raw.publish_id)) return null;
+    if (raw.publish_transaction_id != null && typeof raw.publish_transaction_id !== 'string') return null;
+    if (typeof raw.queued_at !== 'string' || !Number.isFinite(Date.parse(raw.queued_at))) return null;
+    return {
+      version: 3,
+      origin: 'published',
+      vault_id: vaultId,
+      publish_id: raw.publish_id,
+      publish_transaction_id: raw.publish_transaction_id ?? null,
+      path: raw.path,
+      source: raw.source,
+      sha256: raw.sha256,
+      size: raw.size,
+      mtime_ms: raw.mtime_ms,
+      queued_at: raw.queued_at,
+    };
+  }
+
+  if (raw.version === 2) {
+    return {
+      version: 2,
+      origin: 'published',
+      vault_id: vaultId,
+      publish_id: legacyV2PublishId(raw),
+      publish_transaction_id: null,
+      path: raw.path,
+      source: raw.source,
+      sha256: raw.sha256,
+      size: raw.size,
+      mtime_ms: raw.mtime_ms,
+      queued_at: typeof raw.queued_at === 'string' && Number.isFinite(Date.parse(raw.queued_at)) ? raw.queued_at : null,
+    };
+  }
+
+  return null;
+}
+
+async function atomicWriteJson(file, payload, { writeFileImpl = writeFile } = {}) {
+  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
+  const temporary = `${file}.${randomUUID()}.tmp`;
+  try {
+    await writeFileImpl(temporary, JSON.stringify(payload), { mode: 0o600, flag: 'wx' });
+    await rename(temporary, file);
+  } finally {
+    await rm(temporary, { force: true }).catch(() => {});
+  }
+}
+
+export async function writePublicInputUnlocked({
+  config,
+  stateRoot,
+  relativePath,
+  source,
+  text,
+  publishTransactionId = null,
+  now = () => new Date(),
+  writeFileImpl = writeFile,
+}) {
   const queueable = isQueueablePublicSource(source);
   const note = parseNote(text);
   const protectedFlag = (key) => Object.hasOwn(note.data, key) && note.data[key] !== false;
   const policy = note.data.classification_input_policy;
   const fold = (value) => value.normalize('NFC').toLowerCase();
-  if (!queueable || protectedFlag('classification_locked') || protectedFlag('local_only') || (policy != null && !['public', 'public_source_only'].includes(policy)) || ![config.paths.inbox, config.paths.notes].some((root) => relativePath.startsWith(`${root}/`)) || (config.local_only_folders ?? []).some((root) => fold(relativePath) === fold(root) || fold(relativePath).startsWith(`${fold(root)}/`))) return false;
+  const reviewRoot = typeof config.paths.review === 'string' ? fold(config.paths.review) : null;
+  const foldedPath = fold(relativePath);
+  if (
+    !queueable
+    || protectedFlag('classification_locked')
+    || protectedFlag('local_only')
+    || (policy != null && !['public', 'public_source_only'].includes(policy))
+    || ![config.paths.inbox, config.paths.notes].some((root) => relativePath.startsWith(`${root}/`))
+    || (reviewRoot && (foldedPath === reviewRoot || foldedPath.startsWith(`${reviewRoot}/`)))
+    || (config.local_only_folders ?? []).some((root) => foldedPath === fold(root) || foldedPath.startsWith(`${fold(root)}/`))
+  ) {
+    return null;
+  }
   const current = await stat(path.join(config.vault_path, relativePath));
-  const file = await recordPath(config.vault_path, stateRoot, relativePath);
-  await mkdir(path.dirname(file), { recursive: true, mode: 0o700 });
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  try {
-    await writeFile(temporary, JSON.stringify({ version: 2, origin: 'published', path: relativePath, source, sha256: sha(text), size: current.size, mtime_ms: current.mtimeMs }), { mode: 0o600, flag: 'wx' });
-    await rename(temporary, file);
-  } finally { await rm(temporary, { force: true }); }
-  return true;
+  const canonical = await canonicalVaultRoot(config.vault_path);
+  const vaultId = sha(canonical);
+  const file = path.join(stateRoot, 'public-inputs', `${sha(`${canonical}\0${relativePath}`)}.json`);
+  const record = {
+    version: 3,
+    origin: 'published',
+    vault_id: vaultId,
+    publish_id: randomUUID(),
+    publish_transaction_id: publishTransactionId ?? null,
+    path: relativePath,
+    source,
+    sha256: sha(text),
+    size: current.size,
+    mtime_ms: current.mtimeMs,
+    queued_at: now().toISOString(),
+  };
+  await atomicWriteJson(file, record, { writeFileImpl });
+  return record;
+}
+
+export async function queuePublicInput({
+  config,
+  stateRoot,
+  relativePath,
+  source,
+  text,
+  publishTransactionId = null,
+  now = () => new Date(),
+  writeFileImpl = writeFile,
+}) {
+  return withQueueLedgerLock(
+    stateRoot,
+    config.vault_path,
+    { purpose: 'queuePublicInput' },
+    () => writePublicInputUnlocked({
+      config,
+      stateRoot,
+      relativePath,
+      source,
+      text,
+      publishTransactionId,
+      now,
+      writeFileImpl,
+    }),
+  );
 }
 
 export async function readPublicInput({ config, stateRoot, relativePath }) {
-  let value;
-  try { value = JSON.parse(await readFile(await recordPath(config.vault_path, stateRoot, relativePath), 'utf8')); } catch { return null; }
-  if (value?.version !== 2 || value.origin !== 'published' || value.path !== relativePath || !/^[a-f0-9]{64}$/u.test(value.sha256 ?? '') || !Number.isFinite(value.mtime_ms) || !Number.isSafeInteger(value.size) || !isQueueablePublicSource(value.source)) return null;
-  return value;
+  let canonical;
+  try {
+    canonical = await canonicalVaultRoot(config.vault_path);
+  } catch {
+    return null;
+  }
+  const vaultId = sha(canonical);
+  const fileName = `${sha(`${canonical}\0${relativePath}`)}.json`;
+  const file = path.join(stateRoot, 'public-inputs', fileName);
+  let raw;
+  try {
+    raw = JSON.parse(await readFile(file, 'utf8'));
+  } catch {
+    return null;
+  }
+  return parsePublicInputRecord(raw, { canonicalRoot: canonical, vaultId, fileName, relativePath });
+}
+
+export async function listVaultPublicInputs({ config, stateRoot }) {
+  const canonical = await canonicalVaultRoot(config.vault_path);
+  const vaultId = sha(canonical);
+  const directory = path.join(stateRoot, 'public-inputs');
+  let names;
+  try {
+    names = await readdir(directory);
+  } catch (error) {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  }
+  const items = [];
+  for (const fileName of names.sort()) {
+    if (!fileName.endsWith('.json')) continue;
+    const filePath = path.join(directory, fileName);
+    let raw;
+    let fileStat;
+    try {
+      [raw, fileStat] = await Promise.all([
+        readFile(filePath, 'utf8').then(JSON.parse),
+        stat(filePath),
+      ]);
+    } catch {
+      continue;
+    }
+    const record = parsePublicInputRecord(raw, { canonicalRoot: canonical, vaultId, fileName });
+    if (!record) continue;
+    items.push({ fileName, filePath, record, raw, mtimeMs: fileStat.mtimeMs });
+  }
+  return items;
+}
+
+export async function verifyPublicInputFile({
+  config,
+  stateRoot,
+  relativePath,
+  record: suppliedRecord = null,
+}) {
+  const record = suppliedRecord ?? await readPublicInput({ config, stateRoot, relativePath });
+  if (!record) return { ok: false, reason: 'missing_public_input', record: null };
+  let filePath;
+  let info;
+  try {
+    filePath = await resolveSafeVaultPath(config.vault_path, relativePath);
+    info = await stat(filePath);
+  } catch {
+    return { ok: false, reason: 'missing_file', record };
+  }
+  if (!info.isFile()) return { ok: false, reason: 'missing_file', record };
+
+  if (info.size === record.size && info.mtimeMs === record.mtime_ms) {
+    return { ok: true, mode: 'stat_candidate', record };
+  }
+
+  const maxBytes = config.max_note_bytes ?? 102_400;
+  if (info.size > maxBytes) {
+    return {
+      ok: false,
+      reason: 'content_drift',
+      driftReason: 'size_exceeds_max',
+      diskSize: info.size,
+      diskSha256: null,
+      record,
+    };
+  }
+
+  let bytes;
+  try {
+    bytes = await readFile(filePath);
+  } catch {
+    return { ok: false, reason: 'missing_file', record };
+  }
+  const diskSha256 = sha(bytes);
+
+  if (info.size === record.size && diskSha256 === record.sha256) {
+    return withQueueLedgerLock(
+      stateRoot,
+      config.vault_path,
+      { purpose: 'recoverPublicInputMtime' },
+      async () => {
+        const latest = await readPublicInput({ config, stateRoot, relativePath });
+        if (!latest || latest.publish_id !== record.publish_id) {
+          return { ok: false, reason: 'superseded_by_newer_publish', record: latest };
+        }
+        const file = await publicInputRecordPath(config.vault_path, stateRoot, relativePath);
+        if (latest.version === 2) {
+          const payload = {
+            version: 2,
+            origin: 'published',
+            path: latest.path,
+            source: latest.source,
+            sha256: latest.sha256,
+            size: latest.size,
+            mtime_ms: info.mtimeMs,
+          };
+          await atomicWriteJson(file, payload);
+          const updated = {
+            ...latest,
+            mtime_ms: info.mtimeMs,
+            publish_id: legacyV2PublishId(payload),
+          };
+          return { ok: true, mode: 'sha256_recovered', record: updated };
+        }
+        const updated = { ...latest, mtime_ms: info.mtimeMs };
+        await atomicWriteJson(file, updated);
+        return { ok: true, mode: 'sha256_recovered', record: updated };
+      },
+    );
+  }
+
+  return {
+    ok: false,
+    reason: 'content_drift',
+    driftReason: 'content_drift',
+    diskSize: info.size,
+    diskSha256,
+    record,
+  };
+}
+
+export async function downgradePublicInputsToV2({
+  config,
+  stateRoot,
+  apply = false,
+  now = () => new Date(),
+}) {
+  return withQueueLedgerLock(
+    stateRoot,
+    config.vault_path,
+    { purpose: 'downgradePublicInputsToV2' },
+    async () => {
+      const vaultId = await vaultIdFor(config.vault_path);
+      const entries = (await listVaultPublicInputs({ config, stateRoot }))
+        .filter((item) => item.record.version === 3);
+      const summaryItems = entries.map((item) => ({
+        file_name: item.fileName,
+        path: item.record.path,
+        publish_id: item.record.publish_id,
+        sha256: item.record.sha256,
+      }));
+      if (!apply) {
+        return {
+          applied: false,
+          dry_run: true,
+          vault_id: vaultId,
+          count: summaryItems.length,
+          items: summaryItems,
+        };
+      }
+      if (entries.length === 0) {
+        return {
+          applied: true,
+          dry_run: false,
+          vault_id: vaultId,
+          run_id: null,
+          archive_dir: null,
+          count: 0,
+          items: [],
+        };
+      }
+      const runId = `${now().toISOString().replace(/[:.]/gu, '-')}-${randomUUID().slice(0, 8)}`;
+      const archiveDir = path.join(stateRoot, 'public-inputs-archive', `downgrade-${runId}`);
+      await mkdir(archiveDir, { recursive: true, mode: 0o700 });
+      for (const item of entries) {
+        const archivePath = path.join(archiveDir, item.fileName);
+        await writeFile(archivePath, `${JSON.stringify(item.raw, null, 2)}\n`, { mode: 0o600, flag: 'wx' });
+        const v2Payload = {
+          version: 2,
+          origin: 'published',
+          path: item.record.path,
+          source: item.record.source,
+          sha256: item.record.sha256,
+          size: item.record.size,
+          mtime_ms: item.record.mtime_ms,
+        };
+        await atomicWriteJson(item.filePath, v2Payload);
+      }
+      return {
+        applied: true,
+        dry_run: false,
+        vault_id: vaultId,
+        run_id: runId,
+        archive_dir: archiveDir,
+        count: summaryItems.length,
+        items: summaryItems,
+      };
+    },
+  );
 }
 
 async function githubJson(url, token, fetchImpl = globalThis.fetch) {
@@ -245,14 +587,24 @@ async function youtubeEvidence(videoId, fetchImpl) {
   return evidence;
 }
 
-export async function fetchVerifiedPublicInput(source, { token, relaxed = false, fetchImpl = globalThis.fetch } = {}) {
+export async function fetchVerifiedPublicInput(source, {
+  token,
+  relaxed = false,
+  fetchImpl = globalThis.fetch,
+  webRequestImpl,
+  dnsLookupImpl,
+} = {}) {
   const repository = parseGithubUrl(source);
   if (!repository) {
     const arxiv = extractArxivId(source);
     if (arxiv) return await arxivEvidence(arxiv.id, fetchImpl);
     const youtube = extractYoutubeVideoId(source);
     if (youtube) return await youtubeEvidence(youtube.videoId, fetchImpl);
-    const result = await fetchPublicWebsite(source, { relaxed });
+    const result = await fetchPublicWebsite(source, {
+      relaxed,
+      requestImpl: webRequestImpl,
+      lookupImpl: dnsLookupImpl,
+    });
     const evidence = Object.freeze({ text: result.text, provenance: Object.freeze(result.provenance) });
     issuedEvidence.add(evidence);
     return evidence;

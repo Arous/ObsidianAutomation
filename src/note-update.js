@@ -20,11 +20,17 @@ import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.
 import { resolveSafeVaultPath } from './paths.js';
 import { SERVICE_LABEL } from './service.js';
 import { applyTransaction } from './vault.js';
-import { queuePublicInput, readPublicInput } from './public-input.js';
-import { defaultLockRoot } from './vault-lock.js';
+import { isQueueablePublicSource, readPublicInput } from './public-input.js';
+import { defaultLockRoot, withVaultLock } from './vault-lock.js';
 import { loadTaxonomy } from './taxonomy.js';
 import { normalizeClassification } from './classifier.js';
 import { canonicalSourceIdentity } from './url-normalize.js';
+import {
+  enqueueAndSyncLedger,
+  finalizeClassifiedInput,
+  readLedgerEntry,
+} from './worker-ledger.js';
+import { writeLog } from './log.js';
 
 // Protocol 2 requires a live per-pid endpoint next to the stamp. A protocol 1 stamp
 // proves nothing about the process that owns the pid now, so it fails closed.
@@ -1019,18 +1025,49 @@ export async function runNoteUpdate({
     }
     requireSingleMatch(await findSourceMatches({ config, source, walk }), relativePath);
   };
+  const canonical = await canonicalVaultRoot(config.vault_path);
+  const vaultId = vaultKey(canonical);
+  const metadata = continuesPublishedInput && isQueueablePublicSource(priorCandidate.source) ? {
+    classification_authorized: {
+      vault_id: vaultId,
+      path: relativePath,
+      source: priorCandidate.source,
+      sha256: createHash('sha256').update(planned).digest('hex'),
+      expires_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+    },
+  } : null;
+
   const transactionId = await apply({
     vaultRoot: config.vault_path,
     stateRoot,
     writes: new Map([[relativePath, planned]]),
     expected: new Map([[relativePath, expectedText]]),
     validate,
+    metadata,
   });
   let classificationInput = 'held';
+  let queuedRecord = null;
   try {
-    if (continuesPublishedInput && await queuePublicInput({ config, stateRoot, relativePath, source: priorCandidate.source, text: planned })) classificationInput = 'queued';
+    if (continuesPublishedInput) {
+      queuedRecord = await enqueueAndSyncLedger({
+        config,
+        stateRoot,
+        relativePath,
+        source: priorCandidate.source,
+        text: planned,
+        publishTransactionId: transactionId,
+      });
+      if (queuedRecord) classificationInput = 'queued';
+    }
   } catch { classificationInput = 'queue_failed'; }
-  return { status: 'updated', path: relativePath, source, transaction_id: transactionId, classification_input: classificationInput };
+  return {
+    status: 'updated',
+    path: relativePath,
+    source,
+    transaction_id: transactionId,
+    classification_input: classificationInput,
+    ...(queuedRecord?.publish_id ? { publish_id: queuedRecord.publish_id } : {}),
+  };
 }
 
 export async function runNotePublish({
@@ -1077,18 +1114,46 @@ export async function runNotePublish({
     const matches = await findSourceMatches({ config, source, walk });
     if (matches.length) fail('duplicate_source', matches.join(', '));
   };
+  const canonical = await canonicalVaultRoot(config.vault_path);
+  const vaultId = vaultKey(canonical);
+  const metadata = isQueueablePublicSource(source) ? {
+    classification_authorized: {
+      vault_id: vaultId,
+      path: relativePath,
+      source,
+      sha256: createHash('sha256').update(replacementText).digest('hex'),
+      expires_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
+    },
+  } : null;
   const transactionId = await apply({
     vaultRoot: config.vault_path,
     stateRoot,
     writes: new Map([[relativePath, replacementText]]),
     expected: new Map([[relativePath, null]]),
     validate,
+    metadata,
   });
   let classificationInput = 'held';
+  let queuedRecord = null;
   try {
-    if (await queuePublicInput({ config, stateRoot, relativePath, source, text: replacementText })) classificationInput = 'queued';
+    queuedRecord = await enqueueAndSyncLedger({
+      config,
+      stateRoot,
+      relativePath,
+      source,
+      text: replacementText,
+      publishTransactionId: transactionId,
+    });
+    if (queuedRecord) classificationInput = 'queued';
   } catch { classificationInput = 'queue_failed'; }
-  return { status: 'published', path: relativePath, source, transaction_id: transactionId, classification_input: classificationInput };
+  return {
+    status: 'published',
+    path: relativePath,
+    source,
+    transaction_id: transactionId,
+    classification_input: classificationInput,
+    ...(queuedRecord?.publish_id ? { publish_id: queuedRecord.publish_id } : {}),
+  };
 }
 
 export async function runNoteClassify({ config, stateRoot, relativePath, primaryTopic, secondaryTopics = [], resourceForm = null, apply = applyTransaction }) {
@@ -1100,6 +1165,8 @@ export async function runNoteClassify({ config, stateRoot, relativePath, primary
   }, { taxonomy });
   const { text } = await noteText(config.vault_path, relativePath);
   if (validateNote(text, { maxBytes: config.max_note_bytes }).data.classification_locked === true) fail('protected_note', relativePath);
+  const originalSha256 = createHash('sha256').update(text).digest('hex');
+  const priorCandidate = await readPublicInput({ config, stateRoot, relativePath });
   const patched = updateFrontmatter(text, classification);
   const validate = async () => {
     const current = (await noteText(config.vault_path, relativePath)).text;
@@ -1107,20 +1174,428 @@ export async function runNoteClassify({ config, stateRoot, relativePath, primary
     if (validateNote(current, { maxBytes: config.max_note_bytes }).data.classification_locked === true) fail('protected_note', relativePath);
   };
   const transactionId = await apply({ vaultRoot: config.vault_path, stateRoot, writes: new Map([[relativePath, patched]]), expected: new Map([[relativePath, text]]), validate });
+  if (priorCandidate && priorCandidate.sha256 === originalSha256) {
+    await finalizeClassifiedInput({
+      config,
+      stateRoot,
+      relativePath,
+      expectedSha256: originalSha256,
+      expectedPublishId: priorCandidate.publish_id,
+    }).catch(() => {});
+  }
   return { status: 'classified', path: relativePath, transaction_id: transactionId, classification };
 }
 
-// Older pipeline versions wrote candidates without the policy fields the classifier now requires,
-// so those notes silently drop out of the scan. Re-queue the note as it stands.
-export async function runNoteRequeue({ config, stateRoot, relativePath, readText = (filePath) => readFile(filePath, 'utf8') }) {
-  if (typeof relativePath !== 'string' || !relativePath.endsWith('.md')) fail('invalid_path', String(relativePath));
-  const absolute = await resolveSafeVaultPath(config.vault_path, relativePath);
-  const text = await readText(absolute);
-  const note = parseNote(text);
+const REQUEUE_JOURNAL_MAX_AGE_MS = 7 * 86_400_000;
+const SHA256_PATTERN = /^[a-f0-9]{64}$/u;
+const SUBJECT_FIELDS = ['primary_topic', 'secondary_topics', 'resource_form', 'taxonomy_version'];
+
+export async function verifyPublishJournalAuthorization({
+  stateRoot,
+  vaultId,
+  relativePath,
+  source,
+  diskSha256,
+  now = () => new Date(),
+}) {
+  const directory = path.join(stateRoot, 'transactions');
+  let names;
+  try {
+    names = await readdir(directory);
+  } catch (error) {
+    if (error.code === 'ENOENT') return { verified: false };
+    throw error;
+  }
+  const nowMs = now().getTime();
+  for (const name of names.sort().reverse()) {
+    if (!name.endsWith('.json')) continue;
+    let journal;
+    try {
+      journal = JSON.parse(await readFile(path.join(directory, name), 'utf8'));
+    } catch {
+      continue;
+    }
+    if (journal?.status !== 'committed') continue;
+    const auth = journal?.metadata?.classification_authorized;
+    if (!auth || typeof auth !== 'object') continue;
+    if (
+      auth.vault_id !== vaultId
+      || auth.path !== relativePath
+      || auth.source !== source
+      || auth.sha256 !== diskSha256
+    ) continue;
+    const expiresMs = Date.parse(auth.expires_at);
+    const stampedMs = Date.parse(journal.completed_at ?? journal.created_at);
+    if (!Number.isFinite(expiresMs) || nowMs > expiresMs) continue;
+    if (!Number.isFinite(stampedMs) || nowMs - stampedMs > REQUEUE_JOURNAL_MAX_AGE_MS) continue;
+    return {
+      verified: true,
+      transaction_id: typeof journal.id === 'string' ? journal.id : name.slice(0, -5),
+      expires_at: auth.expires_at,
+    };
+  }
+  return { verified: false };
+}
+
+async function listInboxMissingPublicInputs({ config, stateRoot }) {
+  const inboxRoot = config.paths.inbox;
+  const results = [];
+  async function visit(relativeDir, depth) {
+    if (depth > 8) return;
+    let absoluteDir;
+    try {
+      absoluteDir = await resolveSafeVaultPath(config.vault_path, relativeDir);
+    } catch {
+      return;
+    }
+    let entries;
+    try {
+      entries = await readdir(absoluteDir, { withFileTypes: true });
+    } catch (error) {
+      if (error.code === 'ENOENT') return;
+      throw error;
+    }
+    for (const entry of entries) {
+      if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
+      const child = `${relativeDir}/${entry.name}`;
+      if (entry.isDirectory()) {
+        await visit(child, depth + 1);
+      } else if (entry.isFile() && entry.name.toLocaleLowerCase().endsWith('.md')) {
+        const existing = await readPublicInput({ config, stateRoot, relativePath: child });
+        if (!existing) results.push(child);
+      }
+    }
+  }
+  await visit(inboxRoot, 0);
+  results.sort();
+  return results;
+}
+
+async function evaluateRequeueCandidate({
+  config,
+  stateRoot,
+  vaultId,
+  relativePath,
+  recoverVerifiedJournal,
+  ownerApproved,
+  clearQuarantine,
+  expectedSha256,
+  dryRun,
+  readText,
+  now,
+}) {
+  // 1. invalid_path
+  if (typeof relativePath !== 'string' || !relativePath.endsWith('.md')) {
+    return { eligible: false, item: { status: 'held', path: String(relativePath), reason: 'invalid_path' } };
+  }
+  let absolutePath;
+  try {
+    absolutePath = await managedNotePath(config.vault_path, relativePath);
+  } catch {
+    return { eligible: false, item: { status: 'held', path: relativePath, reason: 'invalid_path' } };
+  }
+
+  // 2. target_missing
+  let text;
+  try {
+    text = await readText(absolutePath);
+  } catch (error) {
+    if (error.code === 'ENOENT' || error.code === 'file_missing') {
+      return { eligible: false, item: { status: 'held', path: relativePath, reason: 'target_missing' } };
+    }
+    return { eligible: false, item: { status: 'held', path: relativePath, reason: 'invalid_note', detail: error.code ?? 'read_error' } };
+  }
+
+  // 3. invalid_note
+  let note;
+  try {
+    note = validateNote(text, { maxBytes: config.max_note_bytes });
+  } catch (error) {
+    return { eligible: false, item: { status: 'held', path: relativePath, reason: 'invalid_note', detail: error.code ?? 'invalid_note' } };
+  }
+
+  // 4. unmanaged_scope
+  const fold = (value) => value.normalize('NFC').toLowerCase();
+  const foldedPath = fold(relativePath);
+  const reviewRoot = typeof config.paths.review === 'string' ? fold(config.paths.review) : null;
+  if (
+    ![config.paths.inbox, config.paths.notes].some((root) => within(relativePath, root))
+    || (reviewRoot && within(foldedPath, reviewRoot))
+  ) {
+    return { eligible: false, item: { status: 'held', path: relativePath, reason: 'unmanaged_scope' } };
+  }
+
+  // 5. excluded_by_local_only_config
+  if ((config.local_only_folders ?? []).some((root) => within(foldedPath, fold(root)))) {
+    return { eligible: false, item: { status: 'held', path: relativePath, reason: 'excluded_by_local_only_config' } };
+  }
+
+  // 6. protected_note
+  const protectedFlag = (key) => Object.hasOwn(note.data, key) && note.data[key] !== false;
+  const policy = note.data.classification_input_policy;
+  if (
+    protectedFlag('classification_locked')
+    || protectedFlag('local_only')
+    || (policy != null && !['public', 'public_source_only'].includes(policy))
+  ) {
+    return { eligible: false, item: { status: 'held', path: relativePath, reason: 'protected_note' } };
+  }
+
+  // 7. already_classified
+  if (
+    note.data.classification_status === 'classified'
+    || SUBJECT_FIELDS.some((key) => Object.hasOwn(note.data, key))
+  ) {
+    return { eligible: false, item: { status: 'held', path: relativePath, reason: 'already_classified' } };
+  }
+
+  // 8. unqueueable_source
   const source = note.data.source;
-  if (typeof source !== 'string' || !source) fail('source_missing', relativePath);
-  const queued = await queuePublicInput({ config, stateRoot, relativePath, source, text });
-  return { status: queued ? 'queued' : 'held', path: relativePath, source };
+  if (typeof source !== 'string' || !source || !isQueueablePublicSource(source)) {
+    return { eligible: false, item: { status: 'held', path: relativePath, reason: 'unqueueable_source' } };
+  }
+
+  // 9. sha256_mismatch
+  const diskSha256 = createHash('sha256').update(text).digest('hex');
+  if (expectedSha256 && diskSha256 !== expectedSha256) {
+    return { eligible: false, item: { status: 'held', path: relativePath, source, sha256: diskSha256, reason: 'sha256_mismatch' } };
+  }
+
+  // 10. ledger_corrupt_quarantined & quarantined_same_sha256
+  let ledger = null;
+  try {
+    ledger = await readLedgerEntry({ config, stateRoot, relativePath, now, readOnly: dryRun });
+  } catch (error) {
+    if (error?.code === 'ledger_quarantine_store_corrupt') {
+      return { eligible: false, item: { status: 'failed', path: relativePath, source, reason: 'ledger_quarantine_store_corrupt' } };
+    }
+    throw error;
+  }
+  if (ledger?.error_class === 'ledger_corrupt' && !clearQuarantine) {
+    return { eligible: false, item: { status: 'held', path: relativePath, source, sha256: diskSha256, reason: 'ledger_corrupt_quarantined' } };
+  }
+  if (ledger?.status === 'quarantined' && ledger.sha256 === diskSha256 && !clearQuarantine) {
+    return { eligible: false, item: { status: 'held', path: relativePath, source, sha256: diskSha256, reason: 'quarantined_same_sha256' } };
+  }
+
+  // 11. Publish provenance journal vs R2 owner approval gate
+  if (ownerApproved) {
+    return {
+      eligible: true,
+      relativePath,
+      absolutePath,
+      source,
+      text,
+      diskSha256,
+      authorizationMode: 'owner_approved',
+      publishTransactionId: null,
+    };
+  }
+  if (recoverVerifiedJournal) {
+    if (ledger?.status === 'quarantined') {
+      return { eligible: false, item: { status: 'held', path: relativePath, source, sha256: diskSha256, reason: 'quarantined_same_sha256' } };
+    }
+    const verified = await verifyPublishJournalAuthorization({
+      stateRoot,
+      vaultId,
+      relativePath,
+      source,
+      diskSha256,
+      now,
+    });
+    if (verified.verified) {
+      return {
+        eligible: true,
+        relativePath,
+        absolutePath,
+        source,
+        text,
+        diskSha256,
+        authorizationMode: 'verified_journal',
+        publishTransactionId: verified.transaction_id,
+      };
+    }
+  }
+  return {
+    eligible: false,
+    item: {
+      status: 'held',
+      path: relativePath,
+      source,
+      sha256: diskSha256,
+      reason: 'publish_provenance_unverified_requires_owner_approval',
+    },
+  };
+}
+
+export async function runNoteRequeue({
+  config,
+  stateRoot,
+  relativePath = null,
+  allMissingInput = false,
+  recoverVerifiedJournal = false,
+  ownerApproved = false,
+  approvalNote = null,
+  clearQuarantine = false,
+  expectedSha256 = null,
+  dryRun = false,
+  readText = (filePath) => readFile(filePath, 'utf8'),
+  lockRoot,
+  now = () => new Date(),
+  writeFileImpl,
+  log = writeLog,
+}) {
+  if (Boolean(relativePath) === Boolean(allMissingInput)) {
+    fail('invalid_requeue_arguments', 'specify exactly one of --path or --all-missing-input');
+  }
+  if (recoverVerifiedJournal && ownerApproved) {
+    fail('conflicting_authorization_flags', '--recover-verified-journal and --owner-approved are mutually exclusive');
+  }
+  if (clearQuarantine && !ownerApproved) {
+    fail('clear_quarantine_requires_owner_approval', '--clear-quarantine requires --owner-approved');
+  }
+  if (approvalNote !== null && !ownerApproved) {
+    fail('approval_note_requires_owner_approval', '--approval-note requires --owner-approved');
+  }
+  if (expectedSha256 !== null && (allMissingInput || !SHA256_PATTERN.test(expectedSha256))) {
+    fail('invalid_sha256', 'expected sha256 must be 64 hex chars and single-path only');
+  }
+
+  const canonical = await canonicalVaultRoot(config.vault_path);
+  const vaultId = vaultKey(canonical);
+  const targets = allMissingInput
+    ? await listInboxMissingPublicInputs({ config, stateRoot })
+    : [relativePath];
+
+  const evaluated = [];
+  for (const targetPath of targets) {
+    evaluated.push(await evaluateRequeueCandidate({
+      config,
+      stateRoot,
+      vaultId,
+      relativePath: targetPath,
+      recoverVerifiedJournal,
+      ownerApproved,
+      clearQuarantine,
+      expectedSha256,
+      dryRun,
+      readText,
+      now,
+    }));
+  }
+
+  let items;
+  if (dryRun) {
+    items = evaluated.map((entry) => (
+      entry.eligible
+        ? {
+          status: 'would_queue',
+          path: entry.relativePath,
+          source: entry.source,
+          sha256: entry.diskSha256,
+          authorization_mode: entry.authorizationMode,
+          ...(clearQuarantine ? { would_clear_quarantine: true } : {}),
+        }
+        : entry.item
+    ));
+  } else {
+    const eligibleEntries = evaluated.filter((entry) => entry.eligible);
+    const executed = new Map();
+    if (eligibleEntries.length > 0) {
+      await withVaultLock(config.vault_path, { lockRoot, purpose: 'note-requeue' }, async () => {
+        for (const entry of eligibleEntries) {
+          let freshText;
+          try {
+            freshText = await readText(entry.absolutePath);
+          } catch {
+            executed.set(entry.relativePath, {
+              status: 'held',
+              path: entry.relativePath,
+              source: entry.source,
+              reason: 'concurrently_modified',
+            });
+            continue;
+          }
+          const freshSha256 = createHash('sha256').update(freshText).digest('hex');
+          if (freshSha256 !== entry.diskSha256) {
+            executed.set(entry.relativePath, {
+              status: 'held',
+              path: entry.relativePath,
+              source: entry.source,
+              reason: 'concurrently_modified',
+            });
+            continue;
+          }
+          try {
+            const record = await enqueueAndSyncLedger({
+              config,
+              stateRoot,
+              relativePath: entry.relativePath,
+              source: entry.source,
+              text: freshText,
+              publishTransactionId: entry.publishTransactionId,
+              clearQuarantine,
+              resetRetrying: true,
+              now,
+              ...(writeFileImpl ? { writeFileImpl } : {}),
+            });
+            if (!record) {
+              executed.set(entry.relativePath, {
+                status: 'held',
+                path: entry.relativePath,
+                source: entry.source,
+                reason: 'unqueueable_source',
+              });
+              continue;
+            }
+            if (ownerApproved) {
+              await log(stateRoot, 'requeue_owner_approved', {
+                path: entry.relativePath,
+                status: 'queued',
+                publish_id: record.publish_id,
+                authorization_mode: 'owner_approved',
+                action: clearQuarantine ? 'requeue_clear_quarantine' : 'requeue',
+              }, { now }).catch(() => {});
+            }
+            executed.set(entry.relativePath, {
+              status: 'queued',
+              path: entry.relativePath,
+              source: entry.source,
+              sha256: record.sha256,
+              publish_id: record.publish_id,
+              authorization_mode: entry.authorizationMode,
+              ...(clearQuarantine ? { quarantine_cleared: true } : {}),
+            });
+          } catch (error) {
+            executed.set(entry.relativePath, {
+              status: 'failed',
+              path: entry.relativePath,
+              source: entry.source,
+              reason: error?.code ?? 'queue_write_failed',
+            });
+          }
+        }
+      });
+    }
+    items = evaluated.map((entry) => (entry.eligible ? executed.get(entry.relativePath) : entry.item));
+  }
+
+  if (!allMissingInput) return items[0];
+
+  const queued = items.filter((item) => item.status === 'queued').length;
+  const wouldQueue = items.filter((item) => item.status === 'would_queue').length;
+  const held = items.filter((item) => item.status === 'held').length;
+  const failed = items.filter((item) => item.status === 'failed').length;
+  return {
+    status: (held > 0 || failed > 0) ? 'partial' : (dryRun ? 'dry-run' : 'queued'),
+    dry_run: dryRun,
+    scanned: items.length,
+    queued,
+    would_queue: wouldQueue,
+    held,
+    failed,
+    items,
+  };
 }
 
 export async function runNoteReviewRetry({

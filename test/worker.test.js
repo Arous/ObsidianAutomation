@@ -39,8 +39,9 @@ test('scan selects producer-queued inputs but not protected, legacy or review no
   await writeFile(path.join(root, '00 수집함/private.md'), markdown({ source, classification_locked: true }));
   await writeFile(path.join(root, '10 노트/managed.md'), markdown({ classification_version: 1 }));
   await writeFile(path.join(root, '90 검토/approved.md'), markdown({ classification_status: 'approved' }));
-  assert.equal(await queuePublicInput({ config, stateRoot, relativePath: '00 수집함/new.md', source, text }), true);
-  assert.equal(await queuePublicInput({ config, stateRoot, relativePath: '00 수집함/private.md', source, text: markdown({ source, classification_locked: true }) }), false);
+  const queued = await queuePublicInput({ config, stateRoot, relativePath: '00 수집함/new.md', source, text });
+  assert.equal(queued?.version, 3);
+  assert.equal(await queuePublicInput({ config, stateRoot, relativePath: '00 수집함/private.md', source, text: markdown({ source, classification_locked: true }) }), null);
   assert.deepEqual(await workerModule.scanPaths(config, { stateRoot }), ['00 수집함/new.md']);
 });
 
