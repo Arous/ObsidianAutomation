@@ -1014,6 +1014,7 @@ export async function runNoteUpdate({
 
   const text = await currentNoteText({ config, relativePath, source, walk });
   const priorCandidate = await readPublicInput({ config, stateRoot, relativePath });
+  const priorQueuePublishId = priorCandidate?.publish_id ?? null;
   const continuesPublishedInput = priorCandidate && sourceIdentity(priorCandidate.source) === sourceIdentity(source)
     && priorCandidate.sha256 === createHash('sha256').update(expectedText).digest('hex');
   if (text !== expectedText) fail('stale_transaction', 'expected file does not match the note on disk');
@@ -1041,7 +1042,7 @@ export async function runNoteUpdate({
   let classificationInput = 'held';
   let queuedRecord = null;
   let afterCommitCalled = false;
-  const enqueueAfterCommit = async (txId) => {
+  const enqueueAfterCommit = async (txId, { fallback = false } = {}) => {
     if (!continuesPublishedInput) return;
     try {
       queuedRecord = await enqueueAndSyncLedger({
@@ -1051,6 +1052,7 @@ export async function runNoteUpdate({
         source: priorCandidate.source,
         text: planned,
         publishTransactionId: txId,
+        ...(fallback ? { expectedPreviousPublishId: priorQueuePublishId } : {}),
         verifyDiskBytes: true,
       });
       if (queuedRecord) classificationInput = 'queued';
@@ -1069,7 +1071,7 @@ export async function runNoteUpdate({
     ...(lockRoot !== undefined ? { lockRoot } : {}),
     afterCommit: async ({ transactionId: txId }) => {
       afterCommitCalled = true;
-      await enqueueAfterCommit(txId);
+      await enqueueAfterCommit(txId, { fallback: false });
     },
   });
   if (continuesPublishedInput && !afterCommitCalled) {
@@ -1077,7 +1079,7 @@ export async function runNoteUpdate({
       await withVaultLock(
         config.vault_path,
         { lockRoot, purpose: 'enqueueFallback' },
-        () => enqueueAfterCommit(transactionId),
+        () => enqueueAfterCommit(transactionId, { fallback: true }),
       );
     } catch {
       classificationInput = 'queue_failed';
@@ -1140,6 +1142,7 @@ export async function runNotePublish({
   };
   const canonical = await canonicalVaultRoot(config.vault_path);
   const vaultId = vaultKey(canonical);
+  const priorQueuePublishId = (await readPublicInput({ config, stateRoot, relativePath }))?.publish_id ?? null;
   const metadata = isQueueablePublicSource(source) ? {
     classification_authorized: {
       vault_id: vaultId,
@@ -1152,7 +1155,7 @@ export async function runNotePublish({
   let classificationInput = 'held';
   let queuedRecord = null;
   let afterCommitCalled = false;
-  const enqueueAfterCommit = async (txId) => {
+  const enqueueAfterCommit = async (txId, { fallback = false } = {}) => {
     try {
       queuedRecord = await enqueueAndSyncLedger({
         config,
@@ -1161,6 +1164,7 @@ export async function runNotePublish({
         source,
         text: replacementText,
         publishTransactionId: txId,
+        ...(fallback ? { expectedPreviousPublishId: priorQueuePublishId } : {}),
         verifyDiskBytes: true,
       });
       if (queuedRecord) classificationInput = 'queued';
@@ -1178,7 +1182,7 @@ export async function runNotePublish({
     ...(lockRoot !== undefined ? { lockRoot } : {}),
     afterCommit: async ({ transactionId: txId }) => {
       afterCommitCalled = true;
-      await enqueueAfterCommit(txId);
+      await enqueueAfterCommit(txId, { fallback: false });
     },
   });
   if (!afterCommitCalled) {
@@ -1186,7 +1190,7 @@ export async function runNotePublish({
       await withVaultLock(
         config.vault_path,
         { lockRoot, purpose: 'enqueueFallback' },
-        () => enqueueAfterCommit(transactionId),
+        () => enqueueAfterCommit(transactionId, { fallback: true }),
       );
     } catch {
       classificationInput = 'queue_failed';
@@ -1408,9 +1412,11 @@ async function evaluateRequeueCandidate({
   }
 
   // 10. ledger_corrupt_quarantined & quarantined_same_sha256
+  // Pre-evaluation MUST ALWAYS be strictly read-only so corrupt ledgers are never
+  // mutated/quarantined before locks, authorization, and audit logging succeed.
   let ledger = null;
   try {
-    ledger = await readLedgerEntry({ config, stateRoot, relativePath, now, readOnly: dryRun });
+    ledger = await readLedgerEntry({ config, stateRoot, relativePath, now, readOnly: true });
   } catch (error) {
     if (error?.code === 'ledger_quarantine_store_corrupt') {
       return { eligible: false, item: { status: 'failed', path: relativePath, source, reason: 'ledger_quarantine_store_corrupt' } };
@@ -1489,6 +1495,7 @@ export async function runNoteRequeue({
   lockRoot,
   now = () => new Date(),
   writeFileImpl,
+  unlinkImpl,
   log = writeLog,
 }) {
   if (Boolean(relativePath) === Boolean(allMissingInput)) {
@@ -1668,15 +1675,18 @@ export async function runNoteRequeue({
             }
 
             const plannedPublishId = randomUUID();
+            const auditBase = {
+              path: entry.relativePath,
+              publish_id: plannedPublishId,
+              authorization_mode: 'owner_approved',
+              action: clearQuarantine ? 'requeue_clear_quarantine' : 'requeue',
+              ...(normalizedApprovalNote ? { approval_note: normalizedApprovalNote } : {}),
+            };
             if (ownerApproved) {
               try {
                 await log(stateRoot, 'requeue_owner_approved', {
-                  path: entry.relativePath,
-                  status: 'queued',
-                  publish_id: plannedPublishId,
-                  authorization_mode: 'owner_approved',
-                  action: clearQuarantine ? 'requeue_clear_quarantine' : 'requeue',
-                  ...(normalizedApprovalNote ? { approval_note: normalizedApprovalNote } : {}),
+                  ...auditBase,
+                  status: 'attempting',
                 }, { now });
               } catch {
                 executed.set(entry.relativePath, {
@@ -1703,15 +1713,42 @@ export async function runNoteRequeue({
                 lockHeld: true,
                 now,
                 ...(writeFileImpl ? { writeFileImpl } : {}),
+                ...(unlinkImpl ? { unlinkImpl } : {}),
               });
               if (!record) {
+                let resultAuditFailed = false;
+                if (ownerApproved) {
+                  try {
+                    await log(stateRoot, 'requeue_owner_approved_result', {
+                      ...auditBase,
+                      status: 'failed',
+                      error: 'unqueueable_source',
+                    }, { now });
+                  } catch {
+                    resultAuditFailed = true;
+                  }
+                }
                 executed.set(entry.relativePath, {
                   status: 'held',
                   path: entry.relativePath,
                   source: entry.source,
                   reason: 'unqueueable_source',
+                  ...(ownerApproved ? { publish_id: plannedPublishId, partial_queue_written: false } : {}),
+                  ...(resultAuditFailed ? { warning: 'result_audit_log_write_failed' } : {}),
                 });
                 continue;
+              }
+              let resultAuditFailed = false;
+              if (ownerApproved) {
+                try {
+                  await log(stateRoot, 'requeue_owner_approved_result', {
+                    ...auditBase,
+                    status: 'queued',
+                    publish_id: record.publish_id,
+                  }, { now });
+                } catch {
+                  resultAuditFailed = true;
+                }
               }
               executed.set(entry.relativePath, {
                 status: 'queued',
@@ -1721,13 +1758,38 @@ export async function runNoteRequeue({
                 publish_id: record.publish_id,
                 authorization_mode: entry.authorizationMode,
                 ...(clearQuarantine ? { quarantine_cleared: true } : {}),
+                ...(resultAuditFailed ? { warning: 'result_audit_log_write_failed' } : {}),
               });
             } catch (error) {
+              const partialQueueWritten = Boolean(error?.partial_queue_written);
+              const errorCode = error?.code ?? 'queue_write_failed';
+              const effectivePublishId = error?.publish_id ?? plannedPublishId;
+              let resultAuditFailed = false;
+              if (ownerApproved) {
+                try {
+                  await log(stateRoot, 'requeue_owner_approved_result', {
+                    ...auditBase,
+                    status: partialQueueWritten ? 'partial_queue_written' : 'failed',
+                    error: errorCode,
+                    publish_id: effectivePublishId,
+                  }, { now });
+                } catch {
+                  resultAuditFailed = true;
+                }
+              }
               executed.set(entry.relativePath, {
                 status: 'failed',
                 path: entry.relativePath,
                 source: entry.source,
-                reason: error?.code ?? 'queue_write_failed',
+                reason: errorCode,
+                ...(ownerApproved ? {
+                  publish_id: effectivePublishId,
+                  partial_queue_written: partialQueueWritten,
+                } : (partialQueueWritten ? {
+                  publish_id: effectivePublishId,
+                  partial_queue_written: true,
+                } : {})),
+                ...(resultAuditFailed ? { warning: 'result_audit_log_write_failed' } : {}),
               });
             }
           }

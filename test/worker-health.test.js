@@ -2021,10 +2021,17 @@ test('P1-8/P2-10: drift corrupt-store errors propagate, requeue audit log failur
   const logFile = path.join(ws.stateRoot, 'logs', '2026-12-06.jsonl');
   const logRecords = (await readFile(logFile, 'utf8')).trim().split('\n').map(JSON.parse);
   const approvalEvent = logRecords.find((r) => r.event === 'requeue_owner_approved' && r.path === relAudit);
+  const resultEvent = logRecords.find((r) => r.event === 'requeue_owner_approved_result' && r.path === relAudit);
   assert.ok(approvalEvent);
+  assert.equal(approvalEvent.status, 'attempting');
   assert.equal(approvalEvent.publish_id, okAudit.publish_id);
   assert.equal(approvalEvent.approval_note, 'SD-2 Bucket C unlock');
   assert.equal(approvalEvent.action, 'requeue_clear_quarantine');
+  assert.ok(resultEvent);
+  assert.equal(resultEvent.status, 'queued');
+  assert.equal(resultEvent.publish_id, okAudit.publish_id);
+  assert.equal(resultEvent.approval_note, 'SD-2 Bucket C unlock');
+  assert.equal(resultEvent.action, 'requeue_clear_quarantine');
 
   // Verify 200-char cap on approval_note
   const longNote = await runNoteRequeue({
@@ -2039,5 +2046,494 @@ test('P1-8/P2-10: drift corrupt-store errors propagate, requeue audit log failur
   assert.equal(longNote.status, 'queued');
   const logRecords2 = (await readFile(logFile, 'utf8')).trim().split('\n').map(JSON.parse);
   const longEvent = logRecords2.find((r) => r.event === 'requeue_owner_approved' && r.publish_id === longNote.publish_id);
+  assert.equal(longEvent?.status, 'attempting');
   assert.equal(longEvent?.approval_note?.length, 200);
+  const longResultEvent = logRecords2.find((r) => r.event === 'requeue_owner_approved_result' && r.publish_id === longNote.publish_id);
+  assert.equal(longResultEvent?.status, 'queued');
+  assert.equal(longResultEvent?.approval_note?.length, 200);
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Regression: P1-1 — Fallback same-bytes publish_transaction_id: null race
+// ---------------------------------------------------------------------------
+test('R2 P1-1: fallback producer does not overwrite newer same-bytes owner requeue with null publish_transaction_id', async (t) => {
+  const ws = await makeWorkspace(t);
+  const now = new Date('2026-12-06T12:00:00.000Z');
+
+  // Case 1: runNotePublish fallback (!afterCommitCalled) vs intervening same-bytes owner requeue (publish_transaction_id: null)
+  const relPub = '00 수집함/r2-p1-1-pub.md';
+  const srcPub = 'https://public.example.com/r2-p1-1-pub';
+  const textPub = `---\nsource: ${srcPub}\ncreated: 2026-12-01\n---\nIdentical bytes publish\n`;
+  let ownerReqPub = null;
+  const pubRes = await runNotePublish({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relPub,
+    source: srcPub,
+    replacementText: textPub,
+    activation: ws.activation,
+    lockRoot: ws.lockRoot,
+    apply: async ({ writes }) => {
+      for (const [p, content] of writes) await ws.writeNote(p, content);
+      ownerReqPub = await runNoteRequeue({
+        config: ws.config,
+        stateRoot: ws.stateRoot,
+        relativePath: relPub,
+        ownerApproved: true,
+        lockRoot: ws.lockRoot,
+        now: () => now,
+      });
+      assert.equal(ownerReqPub.status, 'queued');
+      return 'mock-tx-pub-old';
+    },
+  });
+  assert.equal(pubRes.classification_input, 'held');
+  const qPub = await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relPub });
+  assert.equal(qPub?.publish_id, ownerReqPub.publish_id);
+  assert.equal(qPub?.publish_transaction_id, null);
+
+  // Case 2: runNoteUpdate fallback (!afterCommitCalled) vs intervening same-bytes owner requeue (publish_transaction_id: null)
+  const relUpd = '00 수집함/r2-p1-1-upd.md';
+  const srcUpd = 'https://public.example.com/r2-p1-1-upd';
+  const textV1 = `---\nsource: ${srcUpd}\ncreated: 2026-12-01\n---\nVersion 1\n`;
+  const textV2 = `---\nsource: ${srcUpd}\ncreated: 2026-12-01\n---\nVersion 2 same bytes\n`;
+  const initPub = await runNotePublish({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relUpd,
+    source: srcUpd,
+    replacementText: textV1,
+    apply: ws.apply,
+    activation: ws.activation,
+    lockRoot: ws.lockRoot,
+  });
+  assert.equal(initPub.classification_input, 'queued');
+
+  let ownerReqUpd = null;
+  const updRes = await runNoteUpdate({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relUpd,
+    source: srcUpd,
+    expectedText: textV1,
+    replacementText: textV2,
+    activation: ws.activation,
+    lockRoot: ws.lockRoot,
+    apply: async ({ writes }) => {
+      for (const [p, content] of writes) await ws.writeNote(p, content);
+      ownerReqUpd = await runNoteRequeue({
+        config: ws.config,
+        stateRoot: ws.stateRoot,
+        relativePath: relUpd,
+        ownerApproved: true,
+        lockRoot: ws.lockRoot,
+        now: () => now,
+      });
+      assert.equal(ownerReqUpd.status, 'queued');
+      return 'mock-tx-upd-old';
+    },
+  });
+  assert.equal(updRes.classification_input, 'held');
+  const qUpd = await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relUpd });
+  assert.equal(qUpd?.publish_id, ownerReqUpd.publish_id);
+  assert.equal(qUpd?.publish_transaction_id, null);
+
+  // Case 3: direct enqueueAndSyncLedger with older transaction_id must not overwrite newer null-tx owner requeue
+  const laterRequeueTime = new Date(Date.now() + 60_000);
+  const directOwnerReq = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relUpd,
+    ownerApproved: true,
+    lockRoot: ws.lockRoot,
+    now: () => laterRequeueTime,
+  });
+  assert.equal(directOwnerReq.status, 'queued');
+  const staleEnqueue = await enqueueAndSyncLedger({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relUpd,
+    source: srcUpd,
+    text: textV2,
+    publishTransactionId: initPub.transaction_id,
+    verifyDiskBytes: true,
+  });
+  assert.equal(staleEnqueue, null);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relUpd }))?.publish_id, directOwnerReq.publish_id);
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Regression: P1-2 — Pre-eval corrupt ledger immutability & pre-write corrupt store gate
+// ---------------------------------------------------------------------------
+test('R2 P1-2: pre-evaluation never mutates corrupt ledger and enqueueAndSyncLedger checks corrupt store before writing queue', async (t) => {
+  const ws = await makeWorkspace(t);
+  const now = new Date('2026-12-06T12:00:00.000Z');
+  const rel = '00 수집함/r2-p1-2-corrupt.md';
+  const src = 'https://public.example.com/r2-p1-2';
+  const text = `---\nsource: ${src}\ncreated: 2026-12-01\n---\nCorrupt pre-eval body\n`;
+  await ws.writeNote(rel, text);
+
+  const vaultId = await vaultIdFor(ws.vault);
+  const entryKey = await entryKeyFor(ws.vault, rel);
+  const lPath = ledgerEntryPath(ws.stateRoot, entryKey);
+  const storePath = corruptQuarantinePath(ws.stateRoot, vaultId);
+  const corruptArchiveDir = path.join(ws.stateRoot, 'worker-ledger-corrupt');
+  const rawCorruptBytes = '{INVALID_CORRUPT_LEDGER_BYTES';
+  await mkdir(path.dirname(lPath), { recursive: true, mode: 0o700 });
+  await writeFile(lPath, rawCorruptBytes, { mode: 0o600 });
+
+  // 1) --owner-approved --clear-quarantine with ENOSPC audit log failure must leave corrupt ledger & archive untouched.
+  const auditFailed = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    ownerApproved: true,
+    clearQuarantine: true,
+    approvalNote: 'Should not quarantine during pre-eval',
+    lockRoot: ws.lockRoot,
+    now: () => now,
+    log: async () => { throw Object.assign(new Error('audit disk full'), { code: 'ENOSPC' }); },
+  });
+  assert.equal(auditFailed.status, 'failed');
+  assert.equal(auditFailed.reason, 'audit_log_write_failed');
+  assert.equal(await readFile(lPath, 'utf8'), rawCorruptBytes);
+  await assert.rejects(lstat(storePath), { code: 'ENOENT' });
+  const archiveNames1 = await readdir(corruptArchiveDir).catch((e) => (e.code === 'ENOENT' ? [] : Promise.reject(e)));
+  assert.deepEqual(archiveNames1, []);
+  assert.equal(await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel }), null);
+
+  // 2) Unapproved runNoteRequeue must also leave corrupt ledger & archive untouched.
+  const unapproved = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(unapproved.status, 'held');
+  assert.equal(unapproved.reason, 'ledger_corrupt_quarantined');
+  assert.equal(await readFile(lPath, 'utf8'), rawCorruptBytes);
+  await assert.rejects(lstat(storePath), { code: 'ENOENT' });
+  const archiveNames2 = await readdir(corruptArchiveDir).catch((e) => (e.code === 'ENOENT' ? [] : Promise.reject(e)));
+  assert.deepEqual(archiveNames2, []);
+  assert.equal(await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel }), null);
+
+  // 3) Corrupt <vaultId>.corrupt-quarantine.json must fail enqueueAndSyncLedger BEFORE writing any public-inputs/*.json.
+  await mkdir(path.dirname(storePath), { recursive: true, mode: 0o700 });
+  await writeFile(storePath, 'CORRUPT_STORE_JSON', { mode: 0o600 });
+
+  for (const clearQuarantine of [false, true]) {
+    await assert.rejects(
+      enqueueAndSyncLedger({
+        config: ws.config,
+        stateRoot: ws.stateRoot,
+        relativePath: rel,
+        source: src,
+        text,
+        clearQuarantine,
+        now: () => now,
+      }),
+      { code: 'ledger_quarantine_store_corrupt' },
+    );
+  }
+  const publicInputFiles = await readdir(path.join(ws.stateRoot, 'public-inputs')).catch((e) => (e.code === 'ENOENT' ? [] : Promise.reject(e)));
+  assert.deepEqual(publicInputFiles, []);
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Regression: P1-3 — Partial restore retry after resolving EEXIST conflict
+// ---------------------------------------------------------------------------
+test('R2 P1-3: partial GC restore with EEXIST can be retried cleanly after conflict resolution and is idempotent', async (t) => {
+  const ws = await makeWorkspace(t);
+  const now = new Date('2026-12-06T12:00:00.000Z');
+  const src1 = 'https://public.example.com/r2-p1-3-a';
+  const src2 = 'https://public.example.com/r2-p1-3-b';
+  const rel1 = '00 수집함/r2-p1-3-a.md';
+  const rel2 = '00 수집함/r2-p1-3-b.md';
+  const text1 = `---\nsource: ${src1}\nprimary_topic: 개발 워크플로\nsecondary_topics: []\nresource_form: 도구\ntaxonomy_version: subject-v2\n---\nClassified 1\n`;
+  const text2 = `---\nsource: ${src2}\nprimary_topic: 개발 워크플로\nsecondary_topics: []\nresource_form: 도구\ntaxonomy_version: subject-v2\n---\nClassified 2\n`;
+  await ws.writeNote(rel1, text1);
+  await ws.writeNote(rel2, text2);
+  const rec1 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel1, source: src1, text: text1, now: () => now });
+  const rec2 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel2, source: src2, text: text2, now: () => now });
+
+  const dry = await gcPublicInputs({ config: ws.config, stateRoot: ws.stateRoot, lockRoot: ws.lockRoot, now: () => now });
+  assert.equal(dry.candidates.length, 2);
+  const manifestPath = path.join(ws.root, 'gc-r2-p1-3.json');
+  const manifestBody = JSON.stringify(dry, null, 2);
+  await writeFile(manifestPath, manifestBody, { mode: 0o600 });
+
+  const applied = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    apply: true,
+    manifestPath,
+    manifestSha256: sha256(manifestBody),
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(applied.archived.length, 2);
+
+  // Create EEXIST conflict on rel1 while rel2 is absent.
+  const newer1 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel1, source: src1, text: text1, now: () => now });
+  const key1File = `${await entryKeyFor(ws.vault, rel1)}.json`;
+  const key2File = `${await entryKeyFor(ws.vault, rel2)}.json`;
+
+  // Pass 1: rel2 restores, rel1 skips with EEXIST and remains in archive.
+  const pass1 = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    restoreRunId: applied.run_id,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.deepEqual(pass1.restored, [{ file_name: key2File }]);
+  assert.deepEqual(pass1.skipped, [{ file_name: key1File, reason: 'existing_publish_id_present' }]);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel2 }))?.publish_id, rec2.publish_id);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel1 }))?.publish_id, newer1.publish_id);
+
+  const archiveManifestAfterPass1 = JSON.parse(await readFile(path.join(applied.archive_dir, 'gc-manifest.json'), 'utf8'));
+  assert.equal(archiveManifestAfterPass1.version, 2);
+  assert.equal(archiveManifestAfterPass1.status, 'completed');
+  assert.deepEqual(archiveManifestAfterPass1.restored, [key2File]);
+
+  // Clear conflict on rel1 and retry restore with the same run_id.
+  await rm(await publicInputRecordPath(ws.vault, ws.stateRoot, rel1));
+  const pass2 = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    restoreRunId: applied.run_id,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.deepEqual(pass2.restored, [{ file_name: key1File }]);
+  assert.deepEqual(pass2.skipped, []);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel1 }))?.publish_id, rec1.publish_id);
+
+  // Pass 3: idempotent retry after full restoration returns empty restored & skipped.
+  const pass3 = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    restoreRunId: applied.run_id,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.deepEqual(pass3.restored, []);
+  assert.deepEqual(pass3.skipped, []);
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Regression: P1-4 — Write-Ahead GC manifest crash recovery & strict reason validation
+// ---------------------------------------------------------------------------
+test('R2 P1-4: interrupted GC apply is recoverable via Write-Ahead in_progress manifest and non-string candidate.reason is rejected', async (t) => {
+  const ws = await makeWorkspace(t);
+  const now = new Date('2026-12-06T12:00:00.000Z');
+  const srcA = 'https://public.example.com/r2-p1-4-a';
+  const srcB = 'https://public.example.com/r2-p1-4-b';
+  const relA = '00 수집함/r2-p1-4-a.md';
+  const relB = '00 수집함/r2-p1-4-b.md';
+  const textA = `---\nsource: ${srcA}\nprimary_topic: 개발 워크플로\nsecondary_topics: []\nresource_form: 도구\ntaxonomy_version: subject-v2\n---\nClassified A\n`;
+  const textB = `---\nsource: ${srcB}\nprimary_topic: 개발 워크플로\nsecondary_topics: []\nresource_form: 도구\ntaxonomy_version: subject-v2\n---\nClassified B\n`;
+  await ws.writeNote(relA, textA);
+  await ws.writeNote(relB, textB);
+  const recA = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relA, source: srcA, text: textA, now: () => now });
+  const recB = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relB, source: srcB, text: textB, now: () => now });
+
+  const dry = await gcPublicInputs({ config: ws.config, stateRoot: ws.stateRoot, lockRoot: ws.lockRoot, now: () => now });
+  assert.equal(dry.candidates.length, 2);
+  const manifestPath = path.join(ws.root, 'gc-r2-p1-4.json');
+  const manifestBody = JSON.stringify(dry, null, 2);
+  await writeFile(manifestPath, manifestBody, { mode: 0o600 });
+
+  // Case 1: fail on the 2nd rename after 1st file was moved.
+  let renameCount = 0;
+  let caughtErr = null;
+  try {
+    await gcPublicInputs({
+      config: ws.config,
+      stateRoot: ws.stateRoot,
+      apply: true,
+      manifestPath,
+      manifestSha256: sha256(manifestBody),
+      lockRoot: ws.lockRoot,
+      now: () => now,
+      renameImpl: async (from, to) => {
+        renameCount += 1;
+        if (renameCount === 2) throw Object.assign(new Error('injected mid-GC rename error'), { code: 'EIO' });
+        return rename(from, to);
+      },
+    });
+  } catch (error) {
+    caughtErr = error;
+  }
+  assert.equal(caughtErr?.code, 'EIO');
+  assert.ok(caughtErr?.run_id);
+
+  const inProgressManifest = JSON.parse(await readFile(path.join(caughtErr.archive_dir, 'gc-manifest.json'), 'utf8'));
+  assert.equal(inProgressManifest.version, 2);
+  assert.equal(inProgressManifest.status, 'in_progress');
+  assert.equal(inProgressManifest.planned.length, 2);
+  assert.equal(inProgressManifest.archived.length, 1);
+
+  const restoredMid = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    restoreRunId: caughtErr.run_id,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(restoredMid.restored.length, 1);
+  assert.equal(restoredMid.skipped.length, 0);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relA }))?.publish_id, recA.publish_id);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relB }))?.publish_id, recB.publish_id);
+
+  // Case 2: fail when writing final 'completed' archive manifest (both files moved, in_progress manifest still durable).
+  let finalErr = null;
+  try {
+    await gcPublicInputs({
+      config: ws.config,
+      stateRoot: ws.stateRoot,
+      apply: true,
+      manifestPath,
+      manifestSha256: sha256(manifestBody),
+      lockRoot: ws.lockRoot,
+      now: () => now,
+      writeArchiveManifestImpl: async (filePath, payload) => {
+        if (payload.status === 'completed') {
+          throw Object.assign(new Error('manifest complete write failed'), { code: 'ENOSPC' });
+        }
+        await mkdir(path.dirname(filePath), { recursive: true, mode: 0o700 });
+        await writeFile(filePath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 });
+      },
+    });
+  } catch (error) {
+    finalErr = error;
+  }
+  assert.equal(finalErr?.code, 'ENOSPC');
+  assert.ok(finalErr?.run_id);
+
+  const restoredFinalFail = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    restoreRunId: finalErr.run_id,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(restoredFinalFail.restored.length, 2);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relA }))?.publish_id, recA.publish_id);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relB }))?.publish_id, recB.publish_id);
+
+  // Case 3: non-string or empty candidate.reason must be rejected as invalid_candidate (no stale-reason bypass).
+  const badReasonManifest = {
+    mode: 'dry-run',
+    vault_id: await vaultIdFor(ws.vault),
+    candidates: [
+      { ...dry.candidates[0], reason: null },
+      { ...dry.candidates[1], reason: 123 },
+      { ...dry.candidates[0], reason: '' },
+    ],
+  };
+  const badManifestPath = path.join(ws.root, 'gc-bad-reason.json');
+  const badManifestBody = JSON.stringify(badReasonManifest, null, 2);
+  await writeFile(badManifestPath, badManifestBody, { mode: 0o600 });
+
+  const badApplied = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    apply: true,
+    manifestPath: badManifestPath,
+    manifestSha256: sha256(badManifestBody),
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(badApplied.archived.length, 0);
+  assert.equal(badApplied.skipped.length, 3);
+  assert.ok(badApplied.skipped.every((s) => s.reason === 'invalid_candidate'));
+});
+
+// ---------------------------------------------------------------------------
+// Round-2 Regression: P2-5 — Two-phase owner-approved audit log & partial_queue_written visibility
+// ---------------------------------------------------------------------------
+test('R2 P2-5: owner-approved requeue records attempting + result audit logs for queued, failed, and partial_queue_written outcomes', async (t) => {
+  const ws = await makeWorkspace(t);
+  const now = new Date('2026-12-06T12:00:00.000Z');
+  const src = 'https://public.example.com/r2-p2-5';
+  const rel = '00 수집함/r2-p2-5.md';
+  const text = `---\nsource: ${src}\ncreated: 2026-12-01\n---\nTwo-phase audit body\n`;
+  await ws.writeNote(rel, text);
+  const initialQ = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, source: src, text, now: () => now });
+  await recordFailureAttempt({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, sha256: initialQ.sha256, publishId: initialQ.publish_id, errorCode: 'public_source_unverifiable', now: () => now });
+  await recordFailureAttempt({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, sha256: initialQ.sha256, publishId: initialQ.publish_id, errorCode: 'public_source_unverifiable', now: () => now });
+
+  // 1) Queue write failure -> attempting + failed (partial_queue_written: false)
+  const failedWrite = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    ownerApproved: true,
+    clearQuarantine: true,
+    approvalNote: 'Fail before queue write',
+    lockRoot: ws.lockRoot,
+    now: () => now,
+    writeFileImpl: async () => { throw Object.assign(new Error('disk full'), { code: 'ENOSPC' }); },
+  });
+  assert.equal(failedWrite.status, 'failed');
+  assert.equal(failedWrite.reason, 'ENOSPC');
+  assert.equal(failedWrite.partial_queue_written, false);
+  assert.ok(isUuidV4(failedWrite.publish_id));
+
+  // 2) Queue write succeeds, post-queue ledger unlink fails -> attempting + partial_queue_written (partial_queue_written: true)
+  const partialFail = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    ownerApproved: true,
+    clearQuarantine: true,
+    approvalNote: 'Fail on ledger unlink',
+    lockRoot: ws.lockRoot,
+    now: () => now,
+    unlinkImpl: async () => { throw Object.assign(new Error('unlink io error'), { code: 'EIO' }); },
+  });
+  assert.equal(partialFail.status, 'failed');
+  assert.equal(partialFail.reason, 'EIO');
+  assert.equal(partialFail.partial_queue_written, true);
+  assert.ok(isUuidV4(partialFail.publish_id));
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel }))?.publish_id, partialFail.publish_id);
+
+  // 3) Full success -> attempting + queued
+  const succeeded = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    ownerApproved: true,
+    clearQuarantine: true,
+    approvalNote: 'Retry after EIO',
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(succeeded.status, 'queued');
+  assert.equal(succeeded.quarantine_cleared, true);
+
+  const logFile = path.join(ws.stateRoot, 'logs', '2026-12-06.jsonl');
+  const records = (await readFile(logFile, 'utf8')).trim().split('\n').map(JSON.parse);
+
+  const findPair = (publishId) => ({
+    attempt: records.find((r) => r.event === 'requeue_owner_approved' && r.publish_id === publishId),
+    result: records.find((r) => r.event === 'requeue_owner_approved_result' && r.publish_id === publishId),
+  });
+
+  const pairFailed = findPair(failedWrite.publish_id);
+  assert.equal(pairFailed.attempt?.status, 'attempting');
+  assert.equal(pairFailed.result?.status, 'failed');
+  assert.equal(pairFailed.result?.error, 'ENOSPC');
+
+  const pairPartial = findPair(partialFail.publish_id);
+  assert.equal(pairPartial.attempt?.status, 'attempting');
+  assert.equal(pairPartial.result?.status, 'partial_queue_written');
+  assert.equal(pairPartial.result?.error, 'EIO');
+
+  const pairOk = findPair(succeeded.publish_id);
+  assert.equal(pairOk.attempt?.status, 'attempting');
+  assert.equal(pairOk.result?.status, 'queued');
+  assert.equal(pairOk.result?.approval_note, 'Retry after EIO');
 });

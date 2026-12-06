@@ -594,18 +594,23 @@ export async function enqueueAndSyncLedger({
   text,
   publishTransactionId = null,
   publishId = null,
+  expectedPreviousPublishId = undefined,
   verifyDiskBytes = false,
   clearQuarantine = false,
   resetRetrying = false,
   lockHeld = false,
   now = () => new Date(),
   writeFileImpl,
+  unlinkImpl = unlink,
 }) {
   const vaultId = await vaultIdFor(config.vault_path);
   const entryKey = await entryKeyFor(config.vault_path, relativePath);
   const ledgerPath = ledgerEntryPath(stateRoot, entryKey);
 
   const run = async () => {
+    // Fail closed on a corrupt vault quarantine store BEFORE writing any new public-input file.
+    const corruptStore = await readCorruptQuarantineStore(stateRoot, vaultId);
+
     // Write the new public-input.v3 file FIRST. Any failure preserves existing ledger/quarantine state.
     const record = await writePublicInputUnlocked({
       config,
@@ -615,50 +620,58 @@ export async function enqueueAndSyncLedger({
       text,
       publishTransactionId,
       publishId,
+      expectedPreviousPublishId,
       verifyDiskBytes,
       now,
       ...(writeFileImpl ? { writeFileImpl } : {}),
     });
     if (!record) return null;
 
-    if (clearQuarantine) {
-      const store = await readCorruptQuarantineStore(stateRoot, vaultId);
-      if (Object.hasOwn(store.data.entries, entryKey)) {
-        const nextEntries = { ...store.data.entries };
-        delete nextEntries[entryKey];
-        await atomicWritePrivateJson(store.filePath, {
-          version: 1,
-          vault_id: vaultId,
-          entries: nextEntries,
+    try {
+      if (clearQuarantine) {
+        if (Object.hasOwn(corruptStore.data.entries, entryKey)) {
+          const nextEntries = { ...corruptStore.data.entries };
+          delete nextEntries[entryKey];
+          await atomicWritePrivateJson(corruptStore.filePath, {
+            version: 1,
+            vault_id: vaultId,
+            entries: nextEntries,
+          });
+        }
+        await unlinkImpl(ledgerPath).catch((error) => {
+          if (error.code !== 'ENOENT') throw error;
+        });
+        return record;
+      }
+
+      let existing = null;
+      try {
+        existing = await readLedgerEntry({ config, stateRoot, relativePath, now, lockHeld: true, readOnly: true });
+      } catch (error) {
+        if (error?.code === 'ledger_quarantine_store_corrupt') throw error;
+        existing = null;
+      }
+      if (
+        existing
+        && existing.error_class !== 'ledger_corrupt'
+        && (
+          existing.status === 'drift_orphan'
+          || existing.sha256 !== record.sha256
+          || (resetRetrying && existing.status === 'retrying')
+        )
+      ) {
+        await unlinkImpl(ledgerPath).catch((error) => {
+          if (error.code !== 'ENOENT') throw error;
         });
       }
-      await unlink(ledgerPath).catch((error) => {
-        if (error.code !== 'ENOENT') throw error;
-      });
       return record;
-    }
-
-    let existing = null;
-    try {
-      existing = await readLedgerEntry({ config, stateRoot, relativePath, now, lockHeld: true, readOnly: true });
     } catch (error) {
-      if (error?.code === 'ledger_quarantine_store_corrupt') throw error;
-      existing = null;
+      if (error && typeof error === 'object') {
+        error.partial_queue_written = true;
+        error.publish_id = record.publish_id;
+      }
+      throw error;
     }
-    if (
-      existing
-      && existing.error_class !== 'ledger_corrupt'
-      && (
-        existing.status === 'drift_orphan'
-        || existing.sha256 !== record.sha256
-        || (resetRetrying && existing.status === 'retrying')
-      )
-    ) {
-      await unlink(ledgerPath).catch((error) => {
-        if (error.code !== 'ENOENT') throw error;
-      });
-    }
-    return record;
   };
 
   return lockHeld

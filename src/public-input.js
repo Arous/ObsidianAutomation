@@ -156,6 +156,7 @@ export async function writePublicInputUnlocked({
   text,
   publishTransactionId = null,
   publishId = null,
+  expectedPreviousPublishId = undefined,
   verifyDiskBytes = false,
   now = () => new Date(),
   writeFileImpl = writeFile,
@@ -203,15 +204,26 @@ export async function writePublicInputUnlocked({
       return null;
     }
   }
-  if (publishTransactionId) {
+  if (expectedPreviousPublishId !== undefined || publishTransactionId) {
     const existing = await readPublicInput({ config, stateRoot, relativePath });
-    if (existing?.publish_transaction_id && existing.publish_transaction_id !== publishTransactionId) {
-      const [existingOrder, currentOrder] = await Promise.all([
-        readTransactionOrder(stateRoot, existing.publish_transaction_id),
-        readTransactionOrder(stateRoot, publishTransactionId),
-      ]);
-      if (isTransactionNewer(existingOrder, currentOrder)) {
-        return null;
+    if (expectedPreviousPublishId !== undefined && (existing?.publish_id ?? null) !== expectedPreviousPublishId) {
+      return null;
+    }
+    if (publishTransactionId && existing) {
+      if (existing.publish_transaction_id && existing.publish_transaction_id !== publishTransactionId) {
+        const [existingOrder, currentOrder] = await Promise.all([
+          readTransactionOrder(stateRoot, existing.publish_transaction_id),
+          readTransactionOrder(stateRoot, publishTransactionId),
+        ]);
+        if (isTransactionNewer(existingOrder, currentOrder)) {
+          return null;
+        }
+      } else if (existing.publish_transaction_id === null && expectedPreviousPublishId === undefined) {
+        const currentOrder = await readTransactionOrder(stateRoot, publishTransactionId);
+        const existingQueuedMs = Date.parse(existing.queued_at ?? '');
+        if (currentOrder && Number.isFinite(existingQueuedMs) && existingQueuedMs >= currentOrder.primaryMs) {
+          return null;
+        }
       }
     }
   }
@@ -243,6 +255,7 @@ export async function queuePublicInput({
   text,
   publishTransactionId = null,
   publishId = null,
+  expectedPreviousPublishId = undefined,
   verifyDiskBytes = false,
   now = () => new Date(),
   writeFileImpl = writeFile,
@@ -259,6 +272,7 @@ export async function queuePublicInput({
       text,
       publishTransactionId,
       publishId,
+      expectedPreviousPublishId,
       verifyDiskBytes,
       now,
       writeFileImpl,

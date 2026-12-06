@@ -745,9 +745,10 @@ async function classifyGcStaleReason({ config, record, taxonomy }) {
   return null;
 }
 
-async function moveFileNoOverwrite(src, dst) {
+async function linkOrCopyFileNoOverwrite(src, dst) {
   try {
     await link(src, dst);
+    return true;
   } catch (error) {
     if (error.code === 'EEXIST') return false;
     if (error.code === 'EXDEV') {
@@ -759,18 +760,41 @@ async function moveFileNoOverwrite(src, dst) {
         await handle.sync();
         await handle.close();
         handle = null;
+        return true;
       } catch (openError) {
         if (handle) await handle.close().catch(() => {});
         if (openError.code === 'EEXIST') return false;
         throw openError;
       }
-      await unlink(src);
-      return true;
     }
     throw error;
   }
-  await unlink(src);
-  return true;
+}
+
+async function validateManifestEntryList({ config, entries }) {
+  const byFileName = new Map();
+  for (const entry of entries) {
+    if (
+      !entry
+      || typeof entry !== 'object'
+      || Array.isArray(entry)
+      || typeof entry.file_name !== 'string'
+      || !/^[a-f0-9]{64}\.json$/u.test(entry.file_name)
+      || typeof entry.path !== 'string'
+      || !entry.path
+      || typeof entry.publish_id !== 'string'
+      || !entry.publish_id
+      || byFileName.has(entry.file_name)
+    ) {
+      throw fail('archive_manifest_invalid');
+    }
+    const expectedFileName = `${await entryKeyFor(config.vault_path, entry.path)}.json`;
+    if (entry.file_name !== expectedFileName) {
+      throw fail('archive_manifest_invalid');
+    }
+    byFileName.set(entry.file_name, entry);
+  }
+  return byFileName;
 }
 
 async function readAndValidateRestoreArchive({ config, archiveDir, canonicalRoot, vaultId }) {
@@ -807,32 +831,69 @@ async function readAndValidateRestoreArchive({ config, archiveDir, canonicalRoot
     throw fail('archive_vault_mismatch');
   }
 
-  const archivedByFileName = new Map();
-  for (const entry of archiveManifest.archived) {
+  const isV1 = archiveManifest.version === undefined || archiveManifest.version === 1;
+  const isV2 = archiveManifest.version === 2;
+  if (!isV1 && !isV2) {
+    throw fail('archive_manifest_invalid');
+  }
+
+  let knownEntries;
+  if (isV2) {
     if (
-      !entry
-      || typeof entry !== 'object'
-      || Array.isArray(entry)
-      || typeof entry.file_name !== 'string'
-      || !/^[a-f0-9]{64}\.json$/u.test(entry.file_name)
-      || typeof entry.path !== 'string'
-      || !entry.path
-      || typeof entry.publish_id !== 'string'
-      || !entry.publish_id
-      || archivedByFileName.has(entry.file_name)
+      !['in_progress', 'completed'].includes(archiveManifest.status)
+      || !Array.isArray(archiveManifest.planned)
+      || !Array.isArray(archiveManifest.restored)
     ) {
       throw fail('archive_manifest_invalid');
     }
-    const expectedFileName = `${await entryKeyFor(config.vault_path, entry.path)}.json`;
-    if (entry.file_name !== expectedFileName) {
+    knownEntries = archiveManifest.planned;
+  } else {
+    if (archiveManifest.restored !== undefined && !Array.isArray(archiveManifest.restored)) {
       throw fail('archive_manifest_invalid');
     }
-    archivedByFileName.set(entry.file_name, entry);
+    knownEntries = archiveManifest.archived;
+  }
+
+  const knownByFileName = await validateManifestEntryList({ config, entries: knownEntries });
+
+  const archivedFileSet = new Set();
+  if (isV2) {
+    const archivedByFileName = await validateManifestEntryList({ config, entries: archiveManifest.archived });
+    for (const [fileName, entry] of archivedByFileName) {
+      const planned = knownByFileName.get(fileName);
+      if (
+        !planned
+        || planned.path !== entry.path
+        || planned.publish_id !== entry.publish_id
+        || (planned.sha256 != null && entry.sha256 !== planned.sha256)
+      ) {
+        throw fail('archive_manifest_invalid');
+      }
+      archivedFileSet.add(fileName);
+    }
+  } else {
+    for (const fileName of knownByFileName.keys()) {
+      archivedFileSet.add(fileName);
+    }
+  }
+
+  const restoredSet = new Set();
+  for (const fileName of archiveManifest.restored ?? []) {
+    if (
+      typeof fileName !== 'string'
+      || !/^[a-f0-9]{64}\.json$/u.test(fileName)
+      || !knownByFileName.has(fileName)
+      || restoredSet.has(fileName)
+    ) {
+      throw fail('archive_manifest_invalid');
+    }
+    restoredSet.add(fileName);
   }
 
   const actualJsonFiles = names
     .filter((name) => name.endsWith('.json') && name !== 'gc-manifest.json')
     .sort();
+  const actualJsonFileSet = new Set(actualJsonFiles);
 
   // Inspect every JSON file in archiveDir (including orphans) before moving anything.
   for (const fileName of actualJsonFiles) {
@@ -849,7 +910,7 @@ async function readAndValidateRestoreArchive({ config, archiveDir, canonicalRoot
     if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.vault_id != null && raw.vault_id !== vaultId) {
       throw fail('archive_vault_mismatch');
     }
-    const manifestEntry = archivedByFileName.get(fileName);
+    const manifestEntry = knownByFileName.get(fileName);
     if (!manifestEntry) {
       throw fail('archive_manifest_invalid');
     }
@@ -873,11 +934,16 @@ async function readAndValidateRestoreArchive({ config, archiveDir, canonicalRoot
     }
   }
 
-  if (actualJsonFiles.length !== archivedByFileName.size) {
+  // Reverse integrity check: every planned/archived entry absent from archiveDir
+  // must either be already recorded as restored or an unmoved item from an in_progress v2 GC run.
+  for (const fileName of knownByFileName.keys()) {
+    if (actualJsonFileSet.has(fileName)) continue;
+    if (restoredSet.has(fileName)) continue;
+    if (isV2 && archiveManifest.status === 'in_progress' && !archivedFileSet.has(fileName)) continue;
     throw fail('archive_manifest_invalid');
   }
 
-  return actualJsonFiles;
+  return { actualJsonFiles, archiveManifest, manifestFile, restoredSet };
 }
 
 export async function gcPublicInputs({
@@ -890,6 +956,8 @@ export async function gcPublicInputs({
   lockRoot,
   now = () => new Date(),
   taxonomy: suppliedTaxonomy,
+  renameImpl = rename,
+  writeArchiveManifestImpl = atomicWritePrivateJson,
 }) {
   const canonicalRoot = await canonicalVaultRoot(config.vault_path);
   const vaultId = sha256(canonicalRoot);
@@ -929,7 +997,12 @@ export async function gcPublicInputs({
           throw fail('invalid_run_id');
         }
         const archiveDir = path.join(stateRoot, 'public-inputs-archive', restoreRunId);
-        const verifiedFiles = await readAndValidateRestoreArchive({
+        const {
+          actualJsonFiles,
+          archiveManifest,
+          manifestFile,
+          restoredSet,
+        } = await readAndValidateRestoreArchive({
           config,
           archiveDir,
           canonicalRoot,
@@ -939,14 +1012,24 @@ export async function gcPublicInputs({
         await mkdir(inputsDir, { recursive: true, mode: 0o700 });
         const restored = [];
         const skipped = [];
-        for (const name of verifiedFiles) {
+        for (const name of actualJsonFiles) {
           const src = path.join(archiveDir, name);
+          if (restoredSet.has(name)) {
+            await unlink(src).catch((error) => {
+              if (error.code !== 'ENOENT') throw error;
+            });
+            continue;
+          }
           const dst = path.join(inputsDir, name);
-          const moved = await moveFileNoOverwrite(src, dst);
-          if (!moved) {
+          const placed = await linkOrCopyFileNoOverwrite(src, dst);
+          if (!placed) {
             skipped.push({ file_name: name, reason: 'existing_publish_id_present' });
             continue;
           }
+          restoredSet.add(name);
+          archiveManifest.restored = Array.from(restoredSet);
+          await writeArchiveManifestImpl(manifestFile, archiveManifest);
+          await unlink(src);
           restored.push({ file_name: name });
         }
         return { mode: 'restore', vault_id: vaultId, run_id: restoreRunId, restored, skipped };
@@ -960,6 +1043,8 @@ export async function gcPublicInputs({
       const runId = `${now().toISOString().replace(/[:.]/gu, '-')}-${randomUUID().slice(0, 8)}`;
       const archiveDir = path.join(stateRoot, 'public-inputs-archive', runId);
       const inputsDir = path.join(stateRoot, 'public-inputs');
+      const eligibleToArchive = [];
+      const seenFileNames = new Set();
       const archived = [];
       const skipped = [];
 
@@ -971,6 +1056,9 @@ export async function gcPublicInputs({
           || typeof candidate.path !== 'string'
           || !candidate.path
           || typeof candidate.publish_id !== 'string'
+          || !candidate.publish_id
+          || typeof candidate.reason !== 'string'
+          || !candidate.reason
         ) {
           skipped.push({ file_name: candidate?.file_name ?? null, reason: 'invalid_candidate' });
           continue;
@@ -981,6 +1069,14 @@ export async function gcPublicInputs({
             file_name: candidate.file_name,
             path: candidate.path,
             reason: 'manifest_file_name_mismatch',
+          });
+          continue;
+        }
+        if (seenFileNames.has(expectedFileName)) {
+          skipped.push({
+            file_name: expectedFileName,
+            path: candidate.path,
+            reason: 'duplicate_candidate',
           });
           continue;
         }
@@ -1007,7 +1103,7 @@ export async function gcPublicInputs({
           });
           continue;
         }
-        if (typeof candidate.reason === 'string' && currentReason !== candidate.reason) {
+        if (currentReason !== candidate.reason) {
           skipped.push({
             file_name: expectedFileName,
             path: candidate.path,
@@ -1016,11 +1112,8 @@ export async function gcPublicInputs({
           });
           continue;
         }
-        if (archived.length === 0) {
-          await mkdir(archiveDir, { recursive: true, mode: 0o700 });
-        }
-        await rename(path.join(inputsDir, expectedFileName), path.join(archiveDir, expectedFileName));
-        archived.push({
+        seenFileNames.add(expectedFileName);
+        eligibleToArchive.push({
           file_name: expectedFileName,
           path: candidate.path,
           publish_id: candidate.publish_id,
@@ -1029,14 +1122,42 @@ export async function gcPublicInputs({
         });
       }
 
-      if (archived.length > 0) {
-        await atomicWritePrivateJson(path.join(archiveDir, 'gc-manifest.json'), {
-          run_id: runId,
-          vault_id: vaultId,
-          archived_at: now().toISOString(),
-          manifest_sha256: manifestSha256,
-          archived,
-        });
+      if (eligibleToArchive.length > 0) {
+        await mkdir(archiveDir, { recursive: true, mode: 0o700 });
+        const manifestFile = path.join(archiveDir, 'gc-manifest.json');
+        const archivedAt = now().toISOString();
+        const writeArchiveManifest = async (status) => {
+          await writeArchiveManifestImpl(manifestFile, {
+            version: 2,
+            run_id: runId,
+            vault_id: vaultId,
+            status,
+            archived_at: archivedAt,
+            manifest_sha256: manifestSha256,
+            planned: eligibleToArchive,
+            archived: [...archived],
+            restored: [],
+          });
+        };
+        try {
+          // Write-Ahead intent manifest BEFORE moving any queue file.
+          await writeArchiveManifest('in_progress');
+          for (const item of eligibleToArchive) {
+            await renameImpl(
+              path.join(inputsDir, item.file_name),
+              path.join(archiveDir, item.file_name),
+            );
+            archived.push(item);
+            await writeArchiveManifest('in_progress');
+          }
+          await writeArchiveManifest('completed');
+        } catch (error) {
+          if (error && typeof error === 'object') {
+            error.run_id = runId;
+            error.archive_dir = archiveDir;
+          }
+          throw error;
+        }
       }
 
       return {
