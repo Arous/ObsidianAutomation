@@ -46,6 +46,7 @@ import {
   releaseAbandonedQueueLedgerLock,
   vaultLockPath,
   withQueueLedgerLock,
+  withVaultLock,
 } from '../src/vault-lock.js';
 import { createWorker, scanPaths } from '../src/worker.js';
 import {
@@ -59,6 +60,7 @@ import {
   corruptQuarantinePath,
   enqueueAndSyncLedger,
   finalizeClassifiedInput,
+  isEligibleNow,
   ledgerEntryPath,
   readLedgerEntry,
   recordDriftOrphan,
@@ -356,13 +358,16 @@ test('Scenario 2: queue write failure preserves existing quarantined ledger and 
 
   // Verify transient (6th -> quarantined) and unknown (3rd -> quarantined) schedules
   const relT = '00 수집함/transient.md';
+  const textT = `---\nsource: ${source}\ncreated: 2026-12-01\n---\nTransient failure body\n`;
+  await ws.writeNote(relT, textT);
+  const recT = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relT, source, text: textT, now: () => t0 });
   for (let i = 1; i <= 6; i += 1) {
     const entry = await recordFailureAttempt({
       config: ws.config,
       stateRoot: ws.stateRoot,
       relativePath: relT,
-      sha256: 'a'.repeat(64),
-      publishId: randomUUID(),
+      sha256: recT.sha256,
+      publishId: recT.publish_id,
       errorCode: 'provider_http_503',
       now: () => t0,
     });
@@ -370,13 +375,16 @@ test('Scenario 2: queue write failure preserves existing quarantined ledger and 
     assert.equal(entry.status, i < 6 ? 'retrying' : 'quarantined');
   }
   const relU = '00 수집함/unknown.md';
+  const textU = `---\nsource: ${source}\ncreated: 2026-12-01\n---\nUnknown failure body\n`;
+  await ws.writeNote(relU, textU);
+  const recU = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relU, source, text: textU, now: () => t0 });
   for (let i = 1; i <= 3; i += 1) {
     const entry = await recordFailureAttempt({
       config: ws.config,
       stateRoot: ws.stateRoot,
       relativePath: relU,
-      sha256: 'b'.repeat(64),
-      publishId: randomUUID(),
+      sha256: recU.sha256,
+      publishId: recU.publish_id,
       errorCode: 'classification_failed',
       now: () => t0,
     });
@@ -1284,4 +1292,752 @@ test('Scenario 9: CLI routing for worker health, inbox audit, gc-inputs newer-pu
     },
   }), 0);
   assert.equal(JSON.parse(approveOut[0]).approved.approved, true);
+});
+
+// ---------------------------------------------------------------------------
+// Round-1 Regression: P1-1 — Delayed older producer cannot overwrite newer queue
+// ---------------------------------------------------------------------------
+test('P1-1: delayed older producer cannot overwrite newer queue publish_id or file hash, and afterCommit runs inside vault lock', async (t) => {
+  const ws = await makeWorkspace(t);
+  const rel = '00 수집함/p1-1-race.md';
+  const source = 'https://public.example.com/p1-1';
+  const textV1 = `---\nsource: ${source}\ncreated: 2026-12-01\n---\nVersion 1 body\n`;
+  const textV2 = `---\nsource: ${source}\ncreated: 2026-12-01\n---\nVersion 2 newer body\n`;
+
+  // Verify applyTransaction invokes afterCommit while still holding the vault lock.
+  let lockHeldInAfterCommit = false;
+  const vLockPath = await vaultLockPath(ws.vault, { lockRoot: ws.lockRoot });
+  const pubRes = await runNotePublish({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    source,
+    replacementText: textV1,
+    activation: ws.activation,
+    lockRoot: ws.lockRoot,
+    apply: (opts) => applyTransaction({
+      ...opts,
+      lockRoot: ws.lockRoot,
+      afterCommit: async (ctx) => {
+        const info = await stat(vLockPath).catch(() => null);
+        lockHeldInAfterCommit = Boolean(info?.isDirectory());
+        if (opts.afterCommit) await opts.afterCommit(ctx);
+      },
+    }),
+  });
+  assert.equal(lockHeldInAfterCommit, true);
+  assert.equal(pubRes.classification_input, 'queued');
+  assert.ok(isUuidV4(pubRes.publish_id));
+
+  // Ensure newer transaction has a strictly later timestamp even on fast filesystems.
+  await new Promise((resolve) => setTimeout(resolve, 15));
+  const updRes = await runNoteUpdate({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    source,
+    expectedText: textV1,
+    replacementText: textV2,
+    apply: ws.apply,
+    activation: ws.activation,
+    lockRoot: ws.lockRoot,
+  });
+  assert.equal(updRes.classification_input, 'queued');
+  assert.notEqual(updRes.publish_id, pubRes.publish_id);
+
+  // Delayed older producer tries to enqueue V1 with tx1 (verifyDiskBytes: true) -> must return null and preserve V2!
+  const delayedDiskCheck = await enqueueAndSyncLedger({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    source,
+    text: textV1,
+    publishTransactionId: pubRes.transaction_id,
+    verifyDiskBytes: true,
+  });
+  assert.equal(delayedDiskCheck, null);
+
+  // Even without verifyDiskBytes, an older publishTransactionId must not overwrite a newer transaction's queue record!
+  const delayedTxCheck = await enqueueAndSyncLedger({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    source,
+    text: textV2,
+    publishTransactionId: pubRes.transaction_id,
+    verifyDiskBytes: false,
+  });
+  assert.equal(delayedTxCheck, null);
+
+  const currentQueue = await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel });
+  assert.equal(currentQueue?.publish_id, updRes.publish_id);
+  assert.equal(currentQueue?.sha256, sha256(textV2));
+  assert.equal(currentQueue?.publish_transaction_id, updRes.transaction_id);
+
+  // Custom mock apply that does NOT invoke afterCommit falls back to vault-locked enqueue,
+  // and still refuses to overwrite if disk bytes changed concurrently before fallback ran.
+  const relFallback = '00 수집함/p1-1-fallback.md';
+  const srcFallback = 'https://public.example.com/p1-1-fb';
+  const textFb1 = `---\nsource: ${srcFallback}\ncreated: 2026-12-01\n---\nFallback v1\n`;
+  const textFb2 = `---\nsource: ${srcFallback}\ncreated: 2026-12-01\n---\nFallback v2 overwritten\n`;
+  let newerFallbackRec = null;
+  const fbRes = await runNotePublish({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relFallback,
+    source: srcFallback,
+    replacementText: textFb1,
+    activation: ws.activation,
+    lockRoot: ws.lockRoot,
+    apply: async ({ writes }) => {
+      // Simulate commit writing v1, then a newer producer immediately overwriting disk & queue with v2 before fallback!
+      for (const [p, content] of writes) await ws.writeNote(p, content);
+      await ws.writeNote(relFallback, textFb2);
+      newerFallbackRec = await queuePublicInput({
+        config: ws.config,
+        stateRoot: ws.stateRoot,
+        relativePath: relFallback,
+        source: srcFallback,
+        text: textFb2,
+      });
+      return 'mock-tx-old';
+    },
+  });
+  assert.equal(fbRes.classification_input, 'held');
+  const afterFbQueue = await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relFallback });
+  assert.equal(afterFbQueue?.publish_id, newerFallbackRec.publish_id);
+  assert.equal(afterFbQueue?.sha256, sha256(textFb2));
+});
+
+// ---------------------------------------------------------------------------
+// Round-1 Regression: P1-2 — Stale failure/drift protection & publish_id eligibility
+// ---------------------------------------------------------------------------
+test('P1-2: stale failure/drift cannot overwrite newer publish_id ledger and same-SHA republish does not inherit backoff or quarantine', async (t) => {
+  const ws = await makeWorkspace(t);
+  const rel = '00 수집함/p1-2-publish.md';
+  const source = 'https://public.example.com/p1-2';
+  const text = `---\nsource: ${source}\ncreated: 2026-12-01\n---\nIdentical bytes body\n`;
+  await ws.writeNote(rel, text);
+  const now = new Date('2026-12-06T12:00:00.000Z');
+
+  const q1 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, source, text, now: () => now });
+  const q2 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, source, text, now: () => now });
+  assert.notEqual(q1.publish_id, q2.publish_id);
+  assert.equal(q1.sha256, q2.sha256);
+
+  // Delayed failure from q1 must be rejected as stale and must not create a ledger entry for q2.
+  const staleFail = await recordFailureAttempt({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    sha256: q1.sha256,
+    publishId: q1.publish_id,
+    errorCode: 'public_source_unverifiable',
+    now: () => now,
+  });
+  assert.equal(staleFail.recorded, false);
+  assert.equal(staleFail.stale, true);
+  assert.equal(staleFail.reason, 'superseded_by_newer_publish_id');
+  assert.equal(staleFail.current_publish_id, q2.publish_id);
+  assert.equal(await readLedgerEntry({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel }), null);
+
+  // Delayed drift from q1 must also be rejected as stale and must not overwrite ledger.
+  const staleDrift = await recordDriftOrphan({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    record: q1,
+    diskSize: 999,
+    diskSha256: 'd'.repeat(64),
+    now: () => now,
+  });
+  assert.equal(staleDrift.recorded, false);
+  assert.equal(staleDrift.stale, true);
+  assert.equal(staleDrift.reason, 'superseded_by_newer_publish_id');
+  assert.equal(staleDrift.current_publish_id, q2.publish_id);
+  assert.equal(await readLedgerEntry({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel }), null);
+
+  // In-flight processNote superseded by a fresh publish_id before failing must report stale and leave new ledger clean.
+  let q3 = null;
+  const supersededProc = await processNote({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: rel,
+    now: () => now,
+    fetchPublicInput: async () => {
+      q3 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, source, text, now: () => now });
+      throw Object.assign(new Error('down'), { code: 'provider_http_503' });
+    },
+  });
+  assert.equal(supersededProc.status, 'blocked');
+  assert.equal(supersededProc.stale, true);
+  assert.equal(supersededProc.superseded_by_newer_publish_id, q3.publish_id);
+  assert.equal(await readLedgerEntry({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel }), null);
+
+  // Quarantine q3 (2 permanent_source failures).
+  await recordFailureAttempt({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, sha256: q3.sha256, publishId: q3.publish_id, errorCode: 'public_source_unverifiable', now: () => now });
+  const q3Quarantined = await recordFailureAttempt({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, sha256: q3.sha256, publishId: q3.publish_id, errorCode: 'public_source_unverifiable', now: () => now });
+  assert.equal(q3Quarantined.status, 'quarantined');
+  assert.equal((await isEligibleNow({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, sha256: q3.sha256, publishId: q3.publish_id, now: () => now })).eligible, false);
+  assert.deepEqual(await scanPaths(ws.config, { stateRoot: ws.stateRoot, now: () => now }), []);
+
+  // Republish identical bytes with a new publish_id q4 (without clearing q3's ledger file):
+  // q4 must NOT inherit q3's quarantine in isEligibleNow, scanPaths, or auditInbox!
+  const q4 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, source, text, now: () => now });
+  assert.notEqual(q4.publish_id, q3.publish_id);
+  assert.equal(q4.sha256, q3.sha256);
+  const eligQ4 = await isEligibleNow({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, sha256: q4.sha256, publishId: q4.publish_id, now: () => now });
+  assert.equal(eligQ4.eligible, true);
+  assert.deepEqual(await scanPaths(ws.config, { stateRoot: ws.stateRoot, now: () => now }), [rel]);
+  const auditQ4 = await auditInbox({ config: ws.config, stateRoot: ws.stateRoot, now: () => now });
+  assert.equal(auditQ4.items.find((i) => i.path === rel)?.state, 'queued_ready');
+
+  // Same check for retrying_backoff inheritance: q4 enters backoff -> fresh q5 with identical sha256 is immediately eligible!
+  const q4Retry = await recordFailureAttempt({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, sha256: q4.sha256, publishId: q4.publish_id, errorCode: 'provider_http_503', now: () => now });
+  assert.equal(q4Retry.status, 'retrying');
+  assert.equal((await isEligibleNow({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, sha256: q4.sha256, publishId: q4.publish_id, now: () => now })).reason, 'retrying_backoff');
+
+  const q5 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, source, text, now: () => now });
+  const eligQ5 = await isEligibleNow({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, sha256: q5.sha256, publishId: q5.publish_id, now: () => now });
+  assert.equal(eligQ5.eligible, true);
+  assert.deepEqual(await scanPaths(ws.config, { stateRoot: ws.stateRoot, now: () => now }), [rel]);
+  const auditQ5 = await auditInbox({ config: ws.config, stateRoot: ws.stateRoot, now: () => now });
+  assert.equal(auditQ5.items.find((i) => i.path === rel)?.state, 'queued_ready');
+});
+
+// ---------------------------------------------------------------------------
+// Round-1 Regression: P1-3 — Corrupt detection raced by valid replacement / delete
+// ---------------------------------------------------------------------------
+test('P1-3: corrupt ledger replaced with valid entry or deleted before lock acquisition is not falsely quarantined', async (t) => {
+  const ws = await makeWorkspace(t);
+  const rel = '00 수집함/p1-3-corrupt-race.md';
+  const source = 'https://public.example.com/p1-3';
+  const text = `---\nsource: ${source}\ncreated: 2026-12-01\n---\nCorrupt race body\n`;
+  await ws.writeNote(rel, text);
+  const q1 = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel, source, text });
+
+  const vaultId = await vaultIdFor(ws.vault);
+  const entryKey = await entryKeyFor(ws.vault, rel);
+  const entryFile = ledgerEntryPath(ws.stateRoot, entryKey);
+  const storePath = corruptQuarantinePath(ws.stateRoot, vaultId);
+  await mkdir(path.dirname(entryFile), { recursive: true, mode: 0o700 });
+
+  // Case A: corrupt file replaced by a valid ledger entry while readLedgerEntry waits for queue-ledger lock.
+  await writeFile(entryFile, '{ broken json', { mode: 0o600 });
+  let releaseHoldA;
+  const holdGateA = new Promise((resolve) => { releaseHoldA = resolve; });
+  let enteredA;
+  const lockAcquiredA = new Promise((resolve) => { enteredA = resolve; });
+  const holderA = withQueueLedgerLock(ws.stateRoot, ws.vault, { purpose: 'p1-3-hold-a' }, async () => {
+    enteredA();
+    await holdGateA;
+  });
+  await lockAcquiredA;
+
+  const readerPromiseA = readLedgerEntry({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+
+  const validReplacement = {
+    version: 1,
+    vault_id: vaultId,
+    path: rel,
+    sha256: q1.sha256,
+    publish_id: q1.publish_id,
+    status: 'retrying',
+    error_class: 'transient',
+    last_error: 'provider_http_503',
+    attempts: 1,
+    next_eligible_at: '2026-12-06T12:15:00.000Z',
+    updated_at: '2026-12-06T12:00:00.000Z',
+    quarantined_at: null,
+    drift: null,
+  };
+  await writeFile(entryFile, `${JSON.stringify(validReplacement, null, 2)}\n`, { mode: 0o600 });
+  releaseHoldA();
+  await holderA;
+
+  const readA = await readerPromiseA;
+  assert.equal(readA?.status, 'retrying');
+  assert.equal(readA?.error_class, 'transient');
+  assert.equal(readA?.publish_id, q1.publish_id);
+  await assert.rejects(lstat(storePath), { code: 'ENOENT' });
+
+  // Case B: corrupt file deleted before lock acquisition -> returns null without quarantining.
+  await writeFile(entryFile, '{ broken json 2', { mode: 0o600 });
+  let releaseHoldB;
+  const holdGateB = new Promise((resolve) => { releaseHoldB = resolve; });
+  let enteredB;
+  const lockAcquiredB = new Promise((resolve) => { enteredB = resolve; });
+  const holderB = withQueueLedgerLock(ws.stateRoot, ws.vault, { purpose: 'p1-3-hold-b' }, async () => {
+    enteredB();
+    await holdGateB;
+  });
+  await lockAcquiredB;
+
+  const readerPromiseB = readLedgerEntry({ config: ws.config, stateRoot: ws.stateRoot, relativePath: rel });
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  await rm(entryFile, { force: true });
+  releaseHoldB();
+  await holderB;
+
+  const readB = await readerPromiseB;
+  assert.equal(readB, null);
+  await assert.rejects(lstat(storePath), { code: 'ENOENT' });
+});
+
+// ---------------------------------------------------------------------------
+// Round-1 Regression: P1-4 — Requeue re-verifies quarantine, batch queue, & journal under locks
+// ---------------------------------------------------------------------------
+test('P1-4: runNoteRequeue re-verifies quarantine, batch queue presence, and journal expiry under vault->queue locks', async (t) => {
+  const ws = await makeWorkspace(t);
+  const src = 'https://public.example.com/p1-4';
+  const baseNow = new Date('2026-12-06T12:00:00.000Z');
+
+  // Case A: worker quarantines note between pre-evaluation and vault lock acquisition.
+  const relQ = '00 수집함/p1-4-quarantine-race.md';
+  const textQ = `---\nsource: ${src}\ncreated: 2026-12-01\n---\nQuarantine race body\n`;
+  const pubQ = await runNotePublish({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relQ,
+    source: src,
+    replacementText: textQ,
+    apply: ws.apply,
+    activation: ws.activation,
+    lockRoot: ws.lockRoot,
+  });
+  // Keep public-input temporarily removed so requeue tries to restore it via verified journal.
+  await rm(await publicInputRecordPath(ws.vault, ws.stateRoot, relQ), { force: true });
+
+  let releaseVaultA;
+  const vaultGateA = new Promise((resolve) => { releaseVaultA = resolve; });
+  let vaultEnteredA;
+  const vaultReadyA = new Promise((resolve) => { vaultEnteredA = resolve; });
+  const holderVaultA = withVaultLock(ws.vault, { lockRoot: ws.lockRoot, purpose: 'p1-4-hold-a' }, async () => {
+    vaultEnteredA();
+    await vaultGateA;
+  });
+  await vaultReadyA;
+
+  let readCountA = 0;
+  let preEvalDoneA;
+  const preEvalPromiseA = new Promise((resolve) => { preEvalDoneA = resolve; });
+  const requeuePromiseA = runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relQ,
+    recoverVerifiedJournal: true,
+    lockRoot: ws.lockRoot,
+    now: () => baseNow,
+    readText: async (filePath) => {
+      const content = await readFile(filePath, 'utf8');
+      readCountA += 1;
+      if (readCountA === 1) preEvalDoneA();
+      return content;
+    },
+  });
+
+  await preEvalPromiseA;
+  // Simulate worker quarantining this exact sha256 before runNoteRequeue acquires the lock.
+  const vaultId = await vaultIdFor(ws.vault);
+  const keyQ = await entryKeyFor(ws.vault, relQ);
+  const ledgerFileQ = ledgerEntryPath(ws.stateRoot, keyQ);
+  await mkdir(path.dirname(ledgerFileQ), { recursive: true, mode: 0o700 });
+  await writeFile(ledgerFileQ, JSON.stringify({
+    version: 1,
+    vault_id: vaultId,
+    path: relQ,
+    sha256: sha256(textQ),
+    publish_id: pubQ.publish_id,
+    status: 'quarantined',
+    error_class: 'permanent_source',
+    last_error: 'public_source_unverifiable',
+    attempts: 2,
+    next_eligible_at: null,
+    updated_at: baseNow.toISOString(),
+    quarantined_at: baseNow.toISOString(),
+    drift: null,
+  }), { mode: 0o600 });
+
+  releaseVaultA();
+  await holderVaultA;
+  const resA = await requeuePromiseA;
+  assert.equal(resA.status, 'held');
+  assert.equal(resA.reason, 'quarantined_same_sha256');
+  assert.equal(await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relQ }), null);
+
+  // Case B: --all-missing-input batch where another producer queues the file before lock acquisition.
+  const relB = '00 수집함/p1-4-batch-race.md';
+  const srcB = 'https://public.example.com/p1-4-b';
+  const textB = `---\nsource: ${srcB}\ncreated: 2026-12-01\n---\nBatch race body\n`;
+  await runNotePublish({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relB,
+    source: srcB,
+    replacementText: textB,
+    apply: ws.apply,
+    activation: ws.activation,
+    lockRoot: ws.lockRoot,
+  });
+  await rm(await publicInputRecordPath(ws.vault, ws.stateRoot, relB), { force: true });
+
+  let releaseVaultB;
+  const vaultGateB = new Promise((resolve) => { releaseVaultB = resolve; });
+  let vaultEnteredB;
+  const vaultReadyB = new Promise((resolve) => { vaultEnteredB = resolve; });
+  const holderVaultB = withVaultLock(ws.vault, { lockRoot: ws.lockRoot, purpose: 'p1-4-hold-b' }, async () => {
+    vaultEnteredB();
+    await vaultGateB;
+  });
+  await vaultReadyB;
+
+  let seenRelB = false;
+  let preEvalDoneB;
+  const preEvalPromiseB = new Promise((resolve) => { preEvalDoneB = resolve; });
+  const requeuePromiseB = runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    allMissingInput: true,
+    recoverVerifiedJournal: true,
+    lockRoot: ws.lockRoot,
+    now: () => baseNow,
+    readText: async (filePath) => {
+      const content = await readFile(filePath, 'utf8');
+      if (!seenRelB && filePath.endsWith('p1-4-batch-race.md')) {
+        seenRelB = true;
+        preEvalDoneB();
+      }
+      return content;
+    },
+  });
+
+  await preEvalPromiseB;
+  const concurrentQueue = await queuePublicInput({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relB,
+    source: srcB,
+    text: textB,
+    now: () => baseNow,
+  });
+  releaseVaultB();
+  await holderVaultB;
+
+  const resB = await requeuePromiseB;
+  const itemB = resB.items.find((i) => i.path === relB);
+  assert.equal(itemB?.status, 'held');
+  assert.equal(itemB?.reason, 'public_input_already_present');
+  assert.equal(
+    (await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relB }))?.publish_id,
+    concurrentQueue.publish_id,
+  );
+
+  // Case C: --recover-verified-journal expires between pre-evaluation and lock acquisition.
+  const relC = '00 수집함/p1-4-expire-race.md';
+  const srcC = 'https://public.example.com/p1-4-c';
+  const textC = `---\nsource: ${srcC}\ncreated: 2026-12-01\n---\nJournal expiry body\n`;
+  await runNotePublish({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relC,
+    source: srcC,
+    replacementText: textC,
+    apply: ws.apply,
+    activation: ws.activation,
+    lockRoot: ws.lockRoot,
+  });
+  await rm(await publicInputRecordPath(ws.vault, ws.stateRoot, relC), { force: true });
+
+  let clock = new Date();
+  let readCountC = 0;
+  const resC = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relC,
+    recoverVerifiedJournal: true,
+    lockRoot: ws.lockRoot,
+    now: () => clock,
+    readText: async (filePath) => {
+      const content = await readFile(filePath, 'utf8');
+      readCountC += 1;
+      if (readCountC === 2) {
+        // Jump clock past the 7-day journal authorization window right inside the lock!
+        clock = new Date(clock.getTime() + 8 * 86_400_000);
+      }
+      return content;
+    },
+  });
+  assert.equal(resC.status, 'held');
+  assert.equal(resC.reason, 'publish_provenance_unverified_requires_owner_approval');
+  assert.equal(await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relC }), null);
+});
+
+// ---------------------------------------------------------------------------
+// Round-1 Regression: P1-5, P1-6, P1-7, P2-9 — GC dry-run lockless, file_name
+// binding, stale reason recheck, cross-vault restore block, atomic no-overwrite
+// ---------------------------------------------------------------------------
+test('P1-5/P1-6/P1-7/P2-9: GC dry-run creates no locks, rejects mismatched file_name, rechecks stale reasons, blocks cross-vault restore, and preserves EEXIST', async (t) => {
+  const ws = await makeWorkspace(t);
+  const now = new Date('2026-12-06T12:00:00.000Z');
+  const src = 'https://public.example.com/gc-reg';
+
+  // P2-9: dry-run must NOT create vault lockRoot or stateRoot/locks directories.
+  const dryEmpty = await gcPublicInputs({ config: ws.config, stateRoot: ws.stateRoot, lockRoot: ws.lockRoot, now: () => now });
+  assert.equal(dryEmpty.mode, 'dry-run');
+  assert.equal(dryEmpty.snapshot, true);
+  await assert.rejects(lstat(ws.lockRoot), { code: 'ENOENT' });
+  await assert.rejects(lstat(path.join(ws.stateRoot, 'locks')), { code: 'ENOENT' });
+
+  // P1-5: manifest candidate whose file_name points to a different valid queue file B must be rejected!
+  const relA = '00 수집함/gc-a-classified.md';
+  const relB = '00 수집함/gc-b-ready.md';
+  const textA = `---\nsource: ${src}\nprimary_topic: 개발 워크플로\nsecondary_topics: []\nresource_form: 도구\ntaxonomy_version: subject-v2\n---\nClassified A\n`;
+  const textB = `---\nsource: ${src}\ncreated: 2026-12-01\n---\nValid Ready B\n`;
+  await ws.writeNote(relA, textA);
+  await ws.writeNote(relB, textB);
+  const recA = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relA, source: src, text: textA, now: () => now });
+  const recB = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relB, source: src, text: textB, now: () => now });
+  const keyB = await entryKeyFor(ws.vault, relB);
+
+  const tamperedManifest = {
+    mode: 'dry-run',
+    vault_id: await vaultIdFor(ws.vault),
+    candidates: [{
+      file_name: `${keyB}.json`, // Points to B instead of A!
+      path: relA,
+      publish_id: recA.publish_id,
+      sha256: recA.sha256,
+      reason: 'classified_in_place',
+    }],
+  };
+  const tamperedPath = path.join(ws.root, 'gc-tampered.json');
+  const tamperedBody = JSON.stringify(tamperedManifest, null, 2);
+  await writeFile(tamperedPath, tamperedBody, { mode: 0o600 });
+  const tamperedApply = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    apply: true,
+    manifestPath: tamperedPath,
+    manifestSha256: sha256(tamperedBody),
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(tamperedApply.archived.length, 0);
+  assert.equal(tamperedApply.skipped[0]?.reason, 'manifest_file_name_mismatch');
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relA }))?.publish_id, recA.publish_id);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relB }))?.publish_id, recB.publish_id);
+
+  // P1-6: restored missing file & cleared local_only_folders must be skipped as no_longer_stale!
+  const relMissing = '00 수집함/gc-missing.md';
+  const relLocal = '00 수집함/gc-local.md';
+  const textMissing = `---\nsource: ${src}\ncreated: 2026-12-01\n---\nTemporarily missing\n`;
+  const textLocal = `---\nsource: ${src}\ncreated: 2026-12-01\n---\nTemporarily local_only\n`;
+  await ws.writeNote(relMissing, textMissing);
+  await ws.writeNote(relLocal, textLocal);
+  const recMissing = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relMissing, source: src, text: textMissing, now: () => now });
+  const recLocal = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relLocal, source: src, text: textLocal, now: () => now });
+
+  await rm(ws.notePath(relMissing));
+  ws.config.local_only_folders = [relLocal];
+  const dryStale = await gcPublicInputs({ config: ws.config, stateRoot: ws.stateRoot, lockRoot: ws.lockRoot, now: () => now });
+  assert.ok(dryStale.candidates.some((c) => c.path === relMissing && c.reason === 'missing_file'));
+  assert.ok(dryStale.candidates.some((c) => c.path === relLocal && c.reason === 'intentional_local_only'));
+
+  const staleManifestPath = path.join(ws.root, 'gc-stale-recheck.json');
+  const staleManifestBody = JSON.stringify({
+    ...dryStale,
+    candidates: dryStale.candidates.filter((c) => c.path === relMissing || c.path === relLocal),
+  }, null, 2);
+  await writeFile(staleManifestPath, staleManifestBody, { mode: 0o600 });
+
+  // Restore relMissing and remove relLocal from local_only_folders before --apply!
+  await ws.writeNote(relMissing, textMissing);
+  ws.config.local_only_folders = [];
+
+  const applyRecheck = await gcPublicInputs({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    apply: true,
+    manifestPath: staleManifestPath,
+    manifestSha256: sha256(staleManifestBody),
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(applyRecheck.archived.length, 0);
+  assert.equal(applyRecheck.skipped.find((s) => s.path === relMissing)?.reason, 'no_longer_stale');
+  assert.equal(applyRecheck.skipped.find((s) => s.path === relLocal)?.reason, 'no_longer_stale');
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relMissing }))?.publish_id, recMissing.publish_id);
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relLocal }))?.publish_id, recLocal.publish_id);
+
+  // P1-7: cross-vault --restore rejection + EEXIST non-overwrite atomic restore
+  const vaultBRoot = path.join(ws.root, 'vault-b');
+  await mkdir(path.join(vaultBRoot, '00 수집함'), { recursive: true });
+  await mkdir(path.join(vaultBRoot, '10 노트'), { recursive: true });
+  await mkdir(path.join(vaultBRoot, '90 검토'), { recursive: true });
+  const configB = { ...ws.config, vault_name: 'vault-b', vault_path: vaultBRoot };
+  const relVaultB = '00 수집함/b-classified.md';
+  await writeFile(path.join(vaultBRoot, ...relVaultB.split('/')), textA, 'utf8');
+  await queuePublicInput({ config: configB, stateRoot: ws.stateRoot, relativePath: relVaultB, source: src, text: textA, now: () => now });
+
+  const dryB = await gcPublicInputs({ config: configB, stateRoot: ws.stateRoot, lockRoot: ws.lockRoot, now: () => now });
+  const manifestBPath = path.join(ws.root, 'gc-vault-b.json');
+  const manifestBBody = JSON.stringify(dryB, null, 2);
+  await writeFile(manifestBPath, manifestBBody, { mode: 0o600 });
+  const applyB = await gcPublicInputs({
+    config: configB,
+    stateRoot: ws.stateRoot,
+    apply: true,
+    manifestPath: manifestBPath,
+    manifestSha256: sha256(manifestBBody),
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(applyB.archived.length, 1);
+
+  // Attempting to restore Vault B's archive using Vault A's config MUST fail with archive_vault_mismatch and move 0 files!
+  await assert.rejects(
+    gcPublicInputs({
+      config: ws.config,
+      stateRoot: ws.stateRoot,
+      restoreRunId: applyB.run_id,
+      lockRoot: ws.lockRoot,
+      now: () => now,
+    }),
+    { code: 'archive_vault_mismatch' },
+  );
+  assert.equal(await readPublicInput({ config: configB, stateRoot: ws.stateRoot, relativePath: relVaultB }), null);
+  const archiveBEntries = await readdir(applyB.archive_dir);
+  assert.ok(archiveBEntries.includes(applyB.archived[0].file_name));
+
+  // Normal Vault B restore must preserve EEXIST without overwriting a newer publish_id, then restore once absent.
+  const newerB = await queuePublicInput({ config: configB, stateRoot: ws.stateRoot, relativePath: relVaultB, source: src, text: textA, now: () => now });
+  const restoreBlocked = await gcPublicInputs({
+    config: configB,
+    stateRoot: ws.stateRoot,
+    restoreRunId: applyB.run_id,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(restoreBlocked.restored.length, 0);
+  assert.equal(restoreBlocked.skipped[0]?.reason, 'existing_publish_id_present');
+  assert.equal((await readPublicInput({ config: configB, stateRoot: ws.stateRoot, relativePath: relVaultB }))?.publish_id, newerB.publish_id);
+
+  await rm(await publicInputRecordPath(vaultBRoot, ws.stateRoot, relVaultB));
+  const restoreOk = await gcPublicInputs({
+    config: configB,
+    stateRoot: ws.stateRoot,
+    restoreRunId: applyB.run_id,
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(restoreOk.restored.length, 1);
+  assert.equal((await readPublicInput({ config: configB, stateRoot: ws.stateRoot, relativePath: relVaultB }))?.publish_id, applyB.archived[0].publish_id);
+});
+
+// ---------------------------------------------------------------------------
+// Round-1 Regression: P1-8 & P2-10 — Error propagation, audit log ordering, approval_note
+// ---------------------------------------------------------------------------
+test('P1-8/P2-10: drift corrupt-store errors propagate, requeue audit log failure prevents queue/ledger mutation, and approval_note is sanitized and persisted', async (t) => {
+  const ws = await makeWorkspace(t);
+  const now = new Date('2026-12-06T12:00:00.000Z');
+  const src = 'https://public.example.com/p1-8';
+
+  // P1-8a: corrupt-quarantine store failure during drift processing & enqueueAndSyncLedger must propagate!
+  const relDrift = '00 수집함/p1-8-drift.md';
+  const textOrig = `---\nsource: ${src}\ncreated: 2026-12-01\n---\nOriginal body\n`;
+  await ws.writeNote(relDrift, textOrig);
+  await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relDrift, source: src, text: textOrig, now: () => now });
+  await ws.writeNote(relDrift, `${textOrig}drifted`);
+
+  const vaultId = await vaultIdFor(ws.vault);
+  const storePath = corruptQuarantinePath(ws.stateRoot, vaultId);
+  await mkdir(path.dirname(storePath), { recursive: true, mode: 0o700 });
+  await writeFile(storePath, 'NOT_VALID_JSON', { mode: 0o600 });
+
+  await assert.rejects(
+    processNote({
+      config: ws.config,
+      stateRoot: ws.stateRoot,
+      relativePath: relDrift,
+      now: () => now,
+    }),
+    { code: 'ledger_quarantine_store_corrupt' },
+  );
+
+  await assert.rejects(
+    enqueueAndSyncLedger({
+      config: ws.config,
+      stateRoot: ws.stateRoot,
+      relativePath: relDrift,
+      source: src,
+      text: `${textOrig}drifted`,
+      now: () => now,
+    }),
+    { code: 'ledger_quarantine_store_corrupt' },
+  );
+
+  // Restore healthy store for P1-8b & P2-10 tests.
+  await rm(storePath, { force: true });
+
+  // P1-8b: audit log write failure in runNoteRequeue --owner-approved must abort BEFORE mutating queue/ledger!
+  const relAudit = '00 수집함/p1-8-audit.md';
+  const textAudit = `---\nsource: ${src}\ncreated: 2026-12-01\n---\nAudit body\n`;
+  await ws.writeNote(relAudit, textAudit);
+  const qAuditBefore = await queuePublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relAudit, source: src, text: textAudit, now: () => now });
+  await recordFailureAttempt({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relAudit, sha256: qAuditBefore.sha256, publishId: qAuditBefore.publish_id, errorCode: 'public_source_unverifiable', now: () => now });
+  await recordFailureAttempt({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relAudit, sha256: qAuditBefore.sha256, publishId: qAuditBefore.publish_id, errorCode: 'public_source_unverifiable', now: () => now });
+
+  const failedAudit = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relAudit,
+    ownerApproved: true,
+    clearQuarantine: true,
+    approvalNote: 'Should not mutate',
+    lockRoot: ws.lockRoot,
+    now: () => now,
+    log: async () => { throw Object.assign(new Error('audit disk full'), { code: 'ENOSPC' }); },
+  });
+  assert.equal(failedAudit.status, 'failed');
+  assert.equal(failedAudit.reason, 'audit_log_write_failed');
+  assert.equal((await readPublicInput({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relAudit }))?.publish_id, qAuditBefore.publish_id);
+  assert.equal((await readLedgerEntry({ config: ws.config, stateRoot: ws.stateRoot, relativePath: relAudit }))?.status, 'quarantined');
+
+  // P2-10: successful --owner-approved persists sanitized approval_note & matching publish_id in JSONL audit log.
+  const okAudit = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relAudit,
+    ownerApproved: true,
+    clearQuarantine: true,
+    approvalNote: '  SD-2\nBucket\r\tC\x00unlock  ',
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(okAudit.status, 'queued');
+  assert.notEqual(okAudit.publish_id, qAuditBefore.publish_id);
+
+  const logFile = path.join(ws.stateRoot, 'logs', '2026-12-06.jsonl');
+  const logRecords = (await readFile(logFile, 'utf8')).trim().split('\n').map(JSON.parse);
+  const approvalEvent = logRecords.find((r) => r.event === 'requeue_owner_approved' && r.path === relAudit);
+  assert.ok(approvalEvent);
+  assert.equal(approvalEvent.publish_id, okAudit.publish_id);
+  assert.equal(approvalEvent.approval_note, 'SD-2 Bucket C unlock');
+  assert.equal(approvalEvent.action, 'requeue_clear_quarantine');
+
+  // Verify 200-char cap on approval_note
+  const longNote = await runNoteRequeue({
+    config: ws.config,
+    stateRoot: ws.stateRoot,
+    relativePath: relAudit,
+    ownerApproved: true,
+    approvalNote: 'N'.repeat(250),
+    lockRoot: ws.lockRoot,
+    now: () => now,
+  });
+  assert.equal(longNote.status, 'queued');
+  const logRecords2 = (await readFile(logFile, 'utf8')).trim().split('\n').map(JSON.parse);
+  const longEvent = logRecords2.find((r) => r.event === 'requeue_owner_approved' && r.publish_id === longNote.publish_id);
+  assert.equal(longEvent?.approval_note?.length, 200);
 });

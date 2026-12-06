@@ -300,7 +300,7 @@ export async function processNote({
             diskSha256 = null;
           }
         }
-        await recordDriftOrphan({
+        const driftResult = await recordDriftOrphan({
           config,
           stateRoot,
           relativePath,
@@ -309,7 +309,29 @@ export async function processNote({
           diskSha256,
           reason: driftReason,
           now,
-        }).catch(() => {});
+        });
+        if (driftResult?.recorded === false && driftResult?.reason === 'ledger_corrupt') {
+          return {
+            status: 'blocked',
+            path: relativePath,
+            error: 'ledger_corrupt',
+            error_class: 'ledger_corrupt',
+            quarantined: true,
+            publish_id: candidate.publish_id,
+          };
+        }
+        if (driftResult?.stale === true) {
+          return {
+            status: 'blocked',
+            path: relativePath,
+            error: 'content_drift',
+            error_class: 'content_drift',
+            quarantined: false,
+            publish_id: candidate.publish_id,
+            stale: true,
+            superseded_by_newer_publish_id: driftResult.current_publish_id ?? null,
+          };
+        }
         return {
           status: 'blocked',
           path: relativePath,
@@ -329,6 +351,17 @@ export async function processNote({
           errorCode: code,
           now,
         });
+        if (ledger?.stale === true) {
+          return {
+            status: 'blocked',
+            path: relativePath,
+            error: code,
+            ...(error?.transaction_id ? { transaction_id: error.transaction_id } : {}),
+            publish_id: candidate.publish_id,
+            stale: true,
+            superseded_by_newer_publish_id: ledger.current_publish_id ?? null,
+          };
+        }
         return {
           status: 'blocked',
           path: relativePath,

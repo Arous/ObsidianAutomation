@@ -21,7 +21,7 @@ import { resolveSafeVaultPath } from './paths.js';
 import { SERVICE_LABEL } from './service.js';
 import { applyTransaction } from './vault.js';
 import { isQueueablePublicSource, readPublicInput } from './public-input.js';
-import { defaultLockRoot, withVaultLock } from './vault-lock.js';
+import { defaultLockRoot, withQueueLedgerLock, withVaultLock } from './vault-lock.js';
 import { loadTaxonomy } from './taxonomy.js';
 import { normalizeClassification } from './classifier.js';
 import { canonicalSourceIdentity } from './url-normalize.js';
@@ -992,6 +992,7 @@ export async function runNoteUpdate({
   walk = walkNotes,
   apply = applyTransaction,
   activation = checkWorkerActivation,
+  lockRoot,
 }) {
   if (localOnly) {
     if (source !== undefined) fail('source_local_only_conflict');
@@ -1037,6 +1038,27 @@ export async function runNoteUpdate({
     },
   } : null;
 
+  let classificationInput = 'held';
+  let queuedRecord = null;
+  let afterCommitCalled = false;
+  const enqueueAfterCommit = async (txId) => {
+    if (!continuesPublishedInput) return;
+    try {
+      queuedRecord = await enqueueAndSyncLedger({
+        config,
+        stateRoot,
+        relativePath,
+        source: priorCandidate.source,
+        text: planned,
+        publishTransactionId: txId,
+        verifyDiskBytes: true,
+      });
+      if (queuedRecord) classificationInput = 'queued';
+    } catch {
+      classificationInput = 'queue_failed';
+    }
+  };
+
   const transactionId = await apply({
     vaultRoot: config.vault_path,
     stateRoot,
@@ -1044,22 +1066,23 @@ export async function runNoteUpdate({
     expected: new Map([[relativePath, expectedText]]),
     validate,
     metadata,
+    ...(lockRoot !== undefined ? { lockRoot } : {}),
+    afterCommit: async ({ transactionId: txId }) => {
+      afterCommitCalled = true;
+      await enqueueAfterCommit(txId);
+    },
   });
-  let classificationInput = 'held';
-  let queuedRecord = null;
-  try {
-    if (continuesPublishedInput) {
-      queuedRecord = await enqueueAndSyncLedger({
-        config,
-        stateRoot,
-        relativePath,
-        source: priorCandidate.source,
-        text: planned,
-        publishTransactionId: transactionId,
-      });
-      if (queuedRecord) classificationInput = 'queued';
+  if (continuesPublishedInput && !afterCommitCalled) {
+    try {
+      await withVaultLock(
+        config.vault_path,
+        { lockRoot, purpose: 'enqueueFallback' },
+        () => enqueueAfterCommit(transactionId),
+      );
+    } catch {
+      classificationInput = 'queue_failed';
     }
-  } catch { classificationInput = 'queue_failed'; }
+  }
   return {
     status: 'updated',
     path: relativePath,
@@ -1080,6 +1103,7 @@ export async function runNotePublish({
   walk = walkNotes,
   apply = applyTransaction,
   activation = checkWorkerActivation,
+  lockRoot,
 }) {
   if (localOnly) {
     if (source !== undefined) fail('source_local_only_conflict');
@@ -1125,6 +1149,25 @@ export async function runNotePublish({
       expires_at: new Date(Date.now() + 7 * 86_400_000).toISOString(),
     },
   } : null;
+  let classificationInput = 'held';
+  let queuedRecord = null;
+  let afterCommitCalled = false;
+  const enqueueAfterCommit = async (txId) => {
+    try {
+      queuedRecord = await enqueueAndSyncLedger({
+        config,
+        stateRoot,
+        relativePath,
+        source,
+        text: replacementText,
+        publishTransactionId: txId,
+        verifyDiskBytes: true,
+      });
+      if (queuedRecord) classificationInput = 'queued';
+    } catch {
+      classificationInput = 'queue_failed';
+    }
+  };
   const transactionId = await apply({
     vaultRoot: config.vault_path,
     stateRoot,
@@ -1132,20 +1175,23 @@ export async function runNotePublish({
     expected: new Map([[relativePath, null]]),
     validate,
     metadata,
+    ...(lockRoot !== undefined ? { lockRoot } : {}),
+    afterCommit: async ({ transactionId: txId }) => {
+      afterCommitCalled = true;
+      await enqueueAfterCommit(txId);
+    },
   });
-  let classificationInput = 'held';
-  let queuedRecord = null;
-  try {
-    queuedRecord = await enqueueAndSyncLedger({
-      config,
-      stateRoot,
-      relativePath,
-      source,
-      text: replacementText,
-      publishTransactionId: transactionId,
-    });
-    if (queuedRecord) classificationInput = 'queued';
-  } catch { classificationInput = 'queue_failed'; }
+  if (!afterCommitCalled) {
+    try {
+      await withVaultLock(
+        config.vault_path,
+        { lockRoot, purpose: 'enqueueFallback' },
+        () => enqueueAfterCommit(transactionId),
+      );
+    } catch {
+      classificationInput = 'queue_failed';
+    }
+  }
   return {
     status: 'published',
     path: relativePath,
@@ -1499,83 +1545,194 @@ export async function runNoteRequeue({
         : entry.item
     ));
   } else {
+    const normalizedApprovalNote = typeof approvalNote === 'string'
+      ? approvalNote.replace(/[\r\n\x00-\x1f\x7f]+/gu, ' ').trim().slice(0, 200)
+      : '';
     const eligibleEntries = evaluated.filter((entry) => entry.eligible);
     const executed = new Map();
     if (eligibleEntries.length > 0) {
-      await withVaultLock(config.vault_path, { lockRoot, purpose: 'note-requeue' }, async () => {
-        for (const entry of eligibleEntries) {
-          let freshText;
-          try {
-            freshText = await readText(entry.absolutePath);
-          } catch {
-            executed.set(entry.relativePath, {
-              status: 'held',
-              path: entry.relativePath,
-              source: entry.source,
-              reason: 'concurrently_modified',
-            });
-            continue;
-          }
-          const freshSha256 = createHash('sha256').update(freshText).digest('hex');
-          if (freshSha256 !== entry.diskSha256) {
-            executed.set(entry.relativePath, {
-              status: 'held',
-              path: entry.relativePath,
-              source: entry.source,
-              reason: 'concurrently_modified',
-            });
-            continue;
-          }
-          try {
-            const record = await enqueueAndSyncLedger({
-              config,
-              stateRoot,
-              relativePath: entry.relativePath,
-              source: entry.source,
-              text: freshText,
-              publishTransactionId: entry.publishTransactionId,
-              clearQuarantine,
-              resetRetrying: true,
-              now,
-              ...(writeFileImpl ? { writeFileImpl } : {}),
-            });
-            if (!record) {
+      await withVaultLock(config.vault_path, { lockRoot, purpose: 'note-requeue' }, () => (
+        withQueueLedgerLock(stateRoot, config.vault_path, { purpose: 'note-requeue' }, async () => {
+          for (const entry of eligibleEntries) {
+            let freshText;
+            try {
+              freshText = await readText(entry.absolutePath);
+            } catch {
               executed.set(entry.relativePath, {
                 status: 'held',
                 path: entry.relativePath,
                 source: entry.source,
-                reason: 'unqueueable_source',
+                reason: 'concurrently_modified',
               });
               continue;
             }
-            if (ownerApproved) {
-              await log(stateRoot, 'requeue_owner_approved', {
+            const freshSha256 = createHash('sha256').update(freshText).digest('hex');
+            if (freshSha256 !== entry.diskSha256) {
+              executed.set(entry.relativePath, {
+                status: 'held',
                 path: entry.relativePath,
-                status: 'queued',
-                publish_id: record.publish_id,
-                authorization_mode: 'owner_approved',
-                action: clearQuarantine ? 'requeue_clear_quarantine' : 'requeue',
-              }, { now }).catch(() => {});
+                source: entry.source,
+                reason: 'concurrently_modified',
+              });
+              continue;
             }
-            executed.set(entry.relativePath, {
-              status: 'queued',
-              path: entry.relativePath,
-              source: entry.source,
-              sha256: record.sha256,
-              publish_id: record.publish_id,
-              authorization_mode: entry.authorizationMode,
-              ...(clearQuarantine ? { quarantine_cleared: true } : {}),
-            });
-          } catch (error) {
-            executed.set(entry.relativePath, {
-              status: 'failed',
-              path: entry.relativePath,
-              source: entry.source,
-              reason: error?.code ?? 'queue_write_failed',
-            });
+
+            if (allMissingInput) {
+              const existingQueue = await readPublicInput({ config, stateRoot, relativePath: entry.relativePath });
+              if (existingQueue !== null) {
+                executed.set(entry.relativePath, {
+                  status: 'held',
+                  path: entry.relativePath,
+                  source: entry.source,
+                  sha256: freshSha256,
+                  reason: 'public_input_already_present',
+                });
+                continue;
+              }
+            }
+
+            let freshLedger = null;
+            try {
+              freshLedger = await readLedgerEntry({
+                config,
+                stateRoot,
+                relativePath: entry.relativePath,
+                now,
+                lockHeld: true,
+                readOnly: true,
+              });
+            } catch (error) {
+              if (error?.code === 'ledger_quarantine_store_corrupt') {
+                executed.set(entry.relativePath, {
+                  status: 'failed',
+                  path: entry.relativePath,
+                  source: entry.source,
+                  reason: 'ledger_quarantine_store_corrupt',
+                });
+                continue;
+              }
+              throw error;
+            }
+            if (freshLedger?.error_class === 'ledger_corrupt' && !clearQuarantine) {
+              executed.set(entry.relativePath, {
+                status: 'held',
+                path: entry.relativePath,
+                source: entry.source,
+                sha256: freshSha256,
+                reason: 'ledger_corrupt_quarantined',
+              });
+              continue;
+            }
+            if (freshLedger?.status === 'quarantined' && freshLedger.sha256 === freshSha256 && !clearQuarantine) {
+              executed.set(entry.relativePath, {
+                status: 'held',
+                path: entry.relativePath,
+                source: entry.source,
+                sha256: freshSha256,
+                reason: 'quarantined_same_sha256',
+              });
+              continue;
+            }
+            if (recoverVerifiedJournal && freshLedger?.status === 'quarantined') {
+              executed.set(entry.relativePath, {
+                status: 'held',
+                path: entry.relativePath,
+                source: entry.source,
+                sha256: freshSha256,
+                reason: 'quarantined_same_sha256',
+              });
+              continue;
+            }
+
+            let publishTransactionId = entry.publishTransactionId;
+            if (recoverVerifiedJournal) {
+              const verified = await verifyPublishJournalAuthorization({
+                stateRoot,
+                vaultId,
+                relativePath: entry.relativePath,
+                source: entry.source,
+                diskSha256: freshSha256,
+                now,
+              });
+              if (!verified.verified) {
+                executed.set(entry.relativePath, {
+                  status: 'held',
+                  path: entry.relativePath,
+                  source: entry.source,
+                  sha256: freshSha256,
+                  reason: 'publish_provenance_unverified_requires_owner_approval',
+                });
+                continue;
+              }
+              publishTransactionId = verified.transaction_id;
+            }
+
+            const plannedPublishId = randomUUID();
+            if (ownerApproved) {
+              try {
+                await log(stateRoot, 'requeue_owner_approved', {
+                  path: entry.relativePath,
+                  status: 'queued',
+                  publish_id: plannedPublishId,
+                  authorization_mode: 'owner_approved',
+                  action: clearQuarantine ? 'requeue_clear_quarantine' : 'requeue',
+                  ...(normalizedApprovalNote ? { approval_note: normalizedApprovalNote } : {}),
+                }, { now });
+              } catch {
+                executed.set(entry.relativePath, {
+                  status: 'failed',
+                  path: entry.relativePath,
+                  source: entry.source,
+                  reason: 'audit_log_write_failed',
+                });
+                continue;
+              }
+            }
+
+            try {
+              const record = await enqueueAndSyncLedger({
+                config,
+                stateRoot,
+                relativePath: entry.relativePath,
+                source: entry.source,
+                text: freshText,
+                publishTransactionId,
+                publishId: plannedPublishId,
+                clearQuarantine,
+                resetRetrying: true,
+                lockHeld: true,
+                now,
+                ...(writeFileImpl ? { writeFileImpl } : {}),
+              });
+              if (!record) {
+                executed.set(entry.relativePath, {
+                  status: 'held',
+                  path: entry.relativePath,
+                  source: entry.source,
+                  reason: 'unqueueable_source',
+                });
+                continue;
+              }
+              executed.set(entry.relativePath, {
+                status: 'queued',
+                path: entry.relativePath,
+                source: entry.source,
+                sha256: record.sha256,
+                publish_id: record.publish_id,
+                authorization_mode: entry.authorizationMode,
+                ...(clearQuarantine ? { quarantine_cleared: true } : {}),
+              });
+            } catch (error) {
+              executed.set(entry.relativePath, {
+                status: 'failed',
+                path: entry.relativePath,
+                source: entry.source,
+                reason: error?.code ?? 'queue_write_failed',
+              });
+            }
           }
-        }
-      });
+        })
+      ));
     }
     items = evaluated.map((entry) => (entry.eligible ? executed.get(entry.relativePath) : entry.item));
   }

@@ -13,6 +13,7 @@ const ALLOWED = [
   'path', 'status', 'provider', 'model', 'error', 'transaction_id',
   'attempts', 'action', 'dry_run', 'duration_ms',
   'quarantined', 'error_class', 'next_eligible_at', 'publish_id', 'authorization_mode',
+  'approval_note',
 ];
 const ARCHIVE_RETENTION_DAYS = 30;
 const SHA256_HEX = /^[a-f0-9]{64}$/u;

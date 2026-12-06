@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { constants } from 'node:fs';
 import {
   chmod,
+  link,
   lstat,
   mkdir,
   open,
@@ -10,6 +11,7 @@ import {
   rename,
   rm,
   stat,
+  unlink,
 } from 'node:fs/promises';
 import path from 'node:path';
 
@@ -22,12 +24,13 @@ import {
   entryKeyFor,
   isQueueablePublicSource,
   listVaultPublicInputs,
+  parsePublicInputRecord,
   readPublicInput,
   vaultIdFor,
 } from './public-input.js';
 import { loadTaxonomy, validateSubjectFields } from './taxonomy.js';
 import { vaultLockPath, withQueueLedgerLock, withVaultLock } from './vault-lock.js';
-import { listVaultLedgerSummary, readLedgerEntry } from './worker-ledger.js';
+import { isEligibleNow, listVaultLedgerSummary } from './worker-ledger.js';
 
 const SHA256_HEX = /^[a-f0-9]{64}$/u;
 const RUN_ID_PATTERN = /^[a-z0-9-]+$/iu;
@@ -216,22 +219,24 @@ export async function auditInbox({
     const entryKey = await entryKeyFor(config.vault_path, relativePath);
     const inCorruptStore = Object.hasOwn(corruptEntries, entryKey);
 
-    let ledger = null;
+    let eligibility = null;
     if (!corruptStoreError) {
       try {
-        ledger = await readLedgerEntry({ config, stateRoot, relativePath, now: () => nowDate, readOnly: true });
+        eligibility = await isEligibleNow({
+          config,
+          stateRoot,
+          relativePath,
+          sha256: diskSha256,
+          publishId: record?.publish_id ?? null,
+          now: () => nowDate,
+          readOnly: true,
+        });
       } catch (error) {
         if (error?.code !== 'ledger_quarantine_store_corrupt') throw error;
       }
     }
-
-    const isRetryExpired = Boolean(
-      ledger
-      && ledger.status === 'retrying'
-      && ledger.sha256 === diskSha256
-      && Number.isFinite(Date.parse(ledger.next_eligible_at))
-      && nowMs >= Date.parse(ledger.next_eligible_at),
-    );
+    const ledger = eligibility?.entry ?? null;
+    const isRetryExpired = eligibility?.eligible === true && eligibility?.retry_ready === true;
 
     let state;
     const extra = {};
@@ -250,31 +255,26 @@ export async function auditInbox({
       extra.reason = 'config_local_only_folders';
     } else if (
       inCorruptStore
-      || ledger?.error_class === 'ledger_corrupt'
-      || (ledger?.status === 'quarantined' && ledger.sha256 === diskSha256)
+      || eligibility?.reason === 'ledger_corrupt'
+      || eligibility?.reason === 'quarantined'
     ) {
       state = 'quarantined_poison_pill';
-      if (inCorruptStore || ledger?.error_class === 'ledger_corrupt') {
+      if (inCorruptStore || eligibility?.reason === 'ledger_corrupt') {
         extra.subreason = 'ledger_corrupt';
       }
-    } else if (
-      ledger?.status === 'retrying'
-      && ledger.sha256 === diskSha256
-      && Number.isFinite(Date.parse(ledger.next_eligible_at))
-      && nowMs < Date.parse(ledger.next_eligible_at)
-    ) {
+    } else if (eligibility?.reason === 'retrying_backoff') {
       state = 'retrying_backoff';
     } else if (record !== null && diskSize === record.size && diskSha256 === record.sha256 && diskMtimeMs !== record.mtime_ms) {
       state = 'mtime_drift_recoverable';
       if (isRetryExpired) {
         extra.retry_ready = true;
-        extra.prior_attempts = ledger.attempts;
+        extra.prior_attempts = eligibility.prior_attempts;
       }
     } else if (record !== null && diskSize === record.size && diskSha256 === record.sha256 && diskMtimeMs === record.mtime_ms) {
       state = 'queued_ready';
       if (isRetryExpired) {
         extra.retry_ready = true;
-        extra.prior_attempts = ledger.attempts;
+        extra.prior_attempts = eligibility.prior_attempts;
       }
     } else {
       state = 'missing_public_input';
@@ -712,6 +712,174 @@ async function readVerifiedGcManifest(manifestPath, expectedSha256) {
   return parsed;
 }
 
+async function classifyGcStaleReason({ config, record, taxonomy }) {
+  let targetPath;
+  try {
+    targetPath = await resolveSafeVaultPath(config.vault_path, record.path);
+  } catch {
+    return 'invalid_path';
+  }
+  let text = null;
+  try {
+    text = await readFile(targetPath, 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return 'missing_file';
+    return null;
+  }
+  try {
+    const note = parseNote(text);
+    if (
+      note.data.local_only === true
+      || note.data.classification_locked === true
+      || isExcludedByLocalOnlyConfig(config, record.path)
+    ) {
+      return 'intentional_local_only';
+    }
+    if (isClassifiedInPlace(note.data, taxonomy)) {
+      return 'classified_in_place';
+    }
+  } catch {
+    // Conservative: do not GC unreadable/invalid YAML notes automatically.
+    return null;
+  }
+  return null;
+}
+
+async function moveFileNoOverwrite(src, dst) {
+  try {
+    await link(src, dst);
+  } catch (error) {
+    if (error.code === 'EEXIST') return false;
+    if (error.code === 'EXDEV') {
+      const bytes = await readFile(src);
+      let handle = null;
+      try {
+        handle = await open(dst, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL, 0o600);
+        await handle.writeFile(bytes);
+        await handle.sync();
+        await handle.close();
+        handle = null;
+      } catch (openError) {
+        if (handle) await handle.close().catch(() => {});
+        if (openError.code === 'EEXIST') return false;
+        throw openError;
+      }
+      await unlink(src);
+      return true;
+    }
+    throw error;
+  }
+  await unlink(src);
+  return true;
+}
+
+async function readAndValidateRestoreArchive({ config, archiveDir, canonicalRoot, vaultId }) {
+  let names;
+  try {
+    names = await readdir(archiveDir);
+  } catch (error) {
+    if (error.code === 'ENOENT') throw fail('archive_not_found');
+    throw error;
+  }
+
+  const manifestFile = path.join(archiveDir, 'gc-manifest.json');
+  let archiveManifest;
+  try {
+    const info = await lstat(manifestFile);
+    if (!info.isFile() || info.isSymbolicLink()) throw fail('archive_manifest_invalid');
+    archiveManifest = JSON.parse(await readFile(manifestFile, 'utf8'));
+  } catch (error) {
+    if (error?.code === 'archive_manifest_invalid') throw error;
+    throw fail('archive_manifest_invalid');
+  }
+
+  if (
+    !archiveManifest
+    || typeof archiveManifest !== 'object'
+    || Array.isArray(archiveManifest)
+    || typeof archiveManifest.vault_id !== 'string'
+    || !SHA256_HEX.test(archiveManifest.vault_id)
+    || !Array.isArray(archiveManifest.archived)
+  ) {
+    throw fail('archive_manifest_invalid');
+  }
+  if (archiveManifest.vault_id !== vaultId) {
+    throw fail('archive_vault_mismatch');
+  }
+
+  const archivedByFileName = new Map();
+  for (const entry of archiveManifest.archived) {
+    if (
+      !entry
+      || typeof entry !== 'object'
+      || Array.isArray(entry)
+      || typeof entry.file_name !== 'string'
+      || !/^[a-f0-9]{64}\.json$/u.test(entry.file_name)
+      || typeof entry.path !== 'string'
+      || !entry.path
+      || typeof entry.publish_id !== 'string'
+      || !entry.publish_id
+      || archivedByFileName.has(entry.file_name)
+    ) {
+      throw fail('archive_manifest_invalid');
+    }
+    const expectedFileName = `${await entryKeyFor(config.vault_path, entry.path)}.json`;
+    if (entry.file_name !== expectedFileName) {
+      throw fail('archive_manifest_invalid');
+    }
+    archivedByFileName.set(entry.file_name, entry);
+  }
+
+  const actualJsonFiles = names
+    .filter((name) => name.endsWith('.json') && name !== 'gc-manifest.json')
+    .sort();
+
+  // Inspect every JSON file in archiveDir (including orphans) before moving anything.
+  for (const fileName of actualJsonFiles) {
+    const src = path.join(archiveDir, fileName);
+    let raw;
+    try {
+      const info = await lstat(src);
+      if (!info.isFile() || info.isSymbolicLink()) throw fail('archive_manifest_invalid');
+      raw = JSON.parse(await readFile(src, 'utf8'));
+    } catch (error) {
+      if (error?.code === 'archive_manifest_invalid') throw error;
+      throw fail('archive_manifest_invalid');
+    }
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && raw.vault_id != null && raw.vault_id !== vaultId) {
+      throw fail('archive_vault_mismatch');
+    }
+    const manifestEntry = archivedByFileName.get(fileName);
+    if (!manifestEntry) {
+      throw fail('archive_manifest_invalid');
+    }
+    const parsed = parsePublicInputRecord(raw, {
+      canonicalRoot,
+      vaultId,
+      fileName,
+      relativePath: manifestEntry.path,
+    });
+    if (!parsed) {
+      throw fail('archive_manifest_invalid');
+    }
+    if (parsed.vault_id !== vaultId) {
+      throw fail('archive_vault_mismatch');
+    }
+    if (parsed.publish_id !== manifestEntry.publish_id) {
+      throw fail('archive_manifest_invalid');
+    }
+    if (manifestEntry.sha256 != null && parsed.sha256 !== manifestEntry.sha256) {
+      throw fail('archive_manifest_invalid');
+    }
+  }
+
+  if (actualJsonFiles.length !== archivedByFileName.size) {
+    throw fail('archive_manifest_invalid');
+  }
+
+  return actualJsonFiles;
+}
+
 export async function gcPublicInputs({
   config,
   stateRoot,
@@ -723,7 +891,36 @@ export async function gcPublicInputs({
   now = () => new Date(),
   taxonomy: suppliedTaxonomy,
 }) {
-  const vaultId = await vaultIdFor(config.vault_path);
+  const canonicalRoot = await canonicalVaultRoot(config.vault_path);
+  const vaultId = sha256(canonicalRoot);
+
+  // Read-only --dry-run runs without creating vault or queue-ledger locks.
+  if (!apply && restoreRunId === null) {
+    const taxonomy = suppliedTaxonomy ?? await loadTaxonomy();
+    const inputs = await listVaultPublicInputs({ config, stateRoot });
+    const candidates = [];
+    for (const item of inputs) {
+      const rec = item.record;
+      const reason = await classifyGcStaleReason({ config, record: rec, taxonomy });
+      if (reason) {
+        candidates.push({
+          file_name: item.fileName,
+          path: rec.path,
+          publish_id: rec.publish_id,
+          sha256: rec.sha256,
+          reason,
+        });
+      }
+    }
+    return {
+      mode: 'dry-run',
+      snapshot: true,
+      vault_id: vaultId,
+      scanned: inputs.length,
+      count: candidates.length,
+      candidates,
+    };
+  }
 
   return withVaultLock(config.vault_path, { lockRoot, purpose: 'worker-gc-inputs' }, () => (
     withQueueLedgerLock(stateRoot, config.vault_path, { purpose: 'worker-gc-inputs' }, async () => {
@@ -732,93 +929,33 @@ export async function gcPublicInputs({
           throw fail('invalid_run_id');
         }
         const archiveDir = path.join(stateRoot, 'public-inputs-archive', restoreRunId);
-        let names;
-        try {
-          names = await readdir(archiveDir);
-        } catch (error) {
-          if (error.code === 'ENOENT') throw fail('archive_not_found');
-          throw error;
-        }
+        const verifiedFiles = await readAndValidateRestoreArchive({
+          config,
+          archiveDir,
+          canonicalRoot,
+          vaultId,
+        });
         const inputsDir = path.join(stateRoot, 'public-inputs');
         await mkdir(inputsDir, { recursive: true, mode: 0o700 });
         const restored = [];
         const skipped = [];
-        for (const name of names.sort()) {
-          if (!name.endsWith('.json') || name === 'gc-manifest.json') continue;
+        for (const name of verifiedFiles) {
           const src = path.join(archiveDir, name);
           const dst = path.join(inputsDir, name);
-          let existsAtDest = false;
-          try {
-            await lstat(dst);
-            existsAtDest = true;
-          } catch (error) {
-            if (error.code !== 'ENOENT') throw error;
-          }
-          if (existsAtDest) {
+          const moved = await moveFileNoOverwrite(src, dst);
+          if (!moved) {
             skipped.push({ file_name: name, reason: 'existing_publish_id_present' });
             continue;
           }
-          await rename(src, dst);
           restored.push({ file_name: name });
         }
         return { mode: 'restore', vault_id: vaultId, run_id: restoreRunId, restored, skipped };
       }
 
-      if (!apply) {
-        const taxonomy = suppliedTaxonomy ?? await loadTaxonomy();
-        const inputs = await listVaultPublicInputs({ config, stateRoot });
-        const candidates = [];
-        for (const item of inputs) {
-          const rec = item.record;
-          let reason = null;
-          let targetPath;
-          try {
-            targetPath = await resolveSafeVaultPath(config.vault_path, rec.path);
-          } catch {
-            reason = 'invalid_path';
-          }
-          if (!reason) {
-            let text = null;
-            try {
-              text = await readFile(targetPath, 'utf8');
-            } catch (error) {
-              if (error.code === 'ENOENT') reason = 'missing_file';
-            }
-            if (text !== null) {
-              try {
-                const note = parseNote(text);
-                if (note.data.local_only === true || note.data.classification_locked === true || isExcludedByLocalOnlyConfig(config, rec.path)) {
-                  reason = 'intentional_local_only';
-                } else if (isClassifiedInPlace(note.data, taxonomy)) {
-                  reason = 'classified_in_place';
-                }
-              } catch {
-                // Conservative: do not GC unreadable/invalid YAML notes automatically.
-              }
-            }
-          }
-          if (reason) {
-            candidates.push({
-              file_name: item.fileName,
-              path: rec.path,
-              publish_id: rec.publish_id,
-              sha256: rec.sha256,
-              reason,
-            });
-          }
-        }
-        return {
-          mode: 'dry-run',
-          vault_id: vaultId,
-          scanned: inputs.length,
-          count: candidates.length,
-          candidates,
-        };
-      }
-
       if (!manifestPath || !manifestSha256) throw fail('manifest_required');
       const manifest = await readVerifiedGcManifest(manifestPath, manifestSha256);
       if (manifest.vault_id !== vaultId) throw fail('manifest_vault_mismatch');
+      const taxonomy = suppliedTaxonomy ?? await loadTaxonomy();
 
       const runId = `${now().toISOString().replace(/[:.]/gu, '-')}-${randomUUID().slice(0, 8)}`;
       const archiveDir = path.join(stateRoot, 'public-inputs-archive', runId);
@@ -832,34 +969,63 @@ export async function gcPublicInputs({
           || typeof candidate.file_name !== 'string'
           || !/^[a-f0-9]{64}\.json$/u.test(candidate.file_name)
           || typeof candidate.path !== 'string'
+          || !candidate.path
           || typeof candidate.publish_id !== 'string'
         ) {
           skipped.push({ file_name: candidate?.file_name ?? null, reason: 'invalid_candidate' });
           continue;
         }
+        const expectedFileName = `${await entryKeyFor(config.vault_path, candidate.path)}.json`;
+        if (candidate.file_name !== expectedFileName) {
+          skipped.push({
+            file_name: candidate.file_name,
+            path: candidate.path,
+            reason: 'manifest_file_name_mismatch',
+          });
+          continue;
+        }
         const current = await readPublicInput({ config, stateRoot, relativePath: candidate.path });
         if (!current) {
-          skipped.push({ file_name: candidate.file_name, path: candidate.path, reason: 'already_absent' });
+          skipped.push({ file_name: expectedFileName, path: candidate.path, reason: 'already_absent' });
           continue;
         }
         if (current.publish_id !== candidate.publish_id || current.sha256 !== candidate.sha256) {
           skipped.push({
-            file_name: candidate.file_name,
+            file_name: expectedFileName,
             path: candidate.path,
             reason: 'preserved_newer_publish_id',
             current_publish_id: current.publish_id,
           });
           continue;
         }
+        const currentReason = await classifyGcStaleReason({ config, record: current, taxonomy });
+        if (currentReason === null) {
+          skipped.push({
+            file_name: expectedFileName,
+            path: candidate.path,
+            reason: 'no_longer_stale',
+          });
+          continue;
+        }
+        if (typeof candidate.reason === 'string' && currentReason !== candidate.reason) {
+          skipped.push({
+            file_name: expectedFileName,
+            path: candidate.path,
+            reason: 'stale_reason_changed',
+            current_reason: currentReason,
+          });
+          continue;
+        }
         if (archived.length === 0) {
           await mkdir(archiveDir, { recursive: true, mode: 0o700 });
         }
-        await rename(path.join(inputsDir, candidate.file_name), path.join(archiveDir, candidate.file_name));
+        await rename(path.join(inputsDir, expectedFileName), path.join(archiveDir, expectedFileName));
         archived.push({
-          file_name: candidate.file_name,
+          file_name: expectedFileName,
           path: candidate.path,
           publish_id: candidate.publish_id,
           sha256: candidate.sha256,
+          reason: currentReason,
         });
       }
 

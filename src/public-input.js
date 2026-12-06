@@ -113,6 +113,41 @@ async function atomicWriteJson(file, payload, { writeFileImpl = writeFile } = {}
   }
 }
 
+const TX_ID_PATTERN = /^[a-z0-9-]{1,160}$/iu;
+
+async function readTransactionOrder(stateRoot, txId) {
+  if (typeof txId !== 'string' || !TX_ID_PATTERN.test(txId)) return null;
+  const journalPath = path.join(stateRoot, 'transactions', `${txId}.json`);
+  let raw;
+  let info;
+  try {
+    [raw, info] = await Promise.all([
+      readFile(journalPath, 'utf8').then(JSON.parse),
+      stat(journalPath),
+    ]);
+  } catch {
+    return null;
+  }
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const committedMs = Date.parse(raw.committed_at ?? raw.completed_at ?? '');
+  const createdMs = Date.parse(raw.created_at ?? '');
+  const primaryMs = Number.isFinite(committedMs)
+    ? committedMs
+    : (Number.isFinite(createdMs) ? createdMs : info.mtimeMs);
+  return {
+    primaryMs,
+    createdMs: Number.isFinite(createdMs) ? createdMs : info.mtimeMs,
+    mtimeMs: info.mtimeMs,
+  };
+}
+
+function isTransactionNewer(candidate, baseline) {
+  if (!candidate || !baseline) return false;
+  if (candidate.primaryMs !== baseline.primaryMs) return candidate.primaryMs > baseline.primaryMs;
+  if (candidate.createdMs !== baseline.createdMs) return candidate.createdMs > baseline.createdMs;
+  return candidate.mtimeMs > baseline.mtimeMs;
+}
+
 export async function writePublicInputUnlocked({
   config,
   stateRoot,
@@ -120,9 +155,14 @@ export async function writePublicInputUnlocked({
   source,
   text,
   publishTransactionId = null,
+  publishId = null,
+  verifyDiskBytes = false,
   now = () => new Date(),
   writeFileImpl = writeFile,
 }) {
+  if (publishId !== null && !isUuidV4(publishId)) {
+    throw fail('invalid_publish_id');
+  }
   const queueable = isQueueablePublicSource(source);
   const note = parseNote(text);
   const protectedFlag = (key) => Object.hasOwn(note.data, key) && note.data[key] !== false;
@@ -141,7 +181,40 @@ export async function writePublicInputUnlocked({
   ) {
     return null;
   }
-  const current = await stat(path.join(config.vault_path, relativePath));
+  const targetPath = path.join(config.vault_path, relativePath);
+  let current;
+  try {
+    current = await stat(targetPath);
+  } catch (error) {
+    if (verifyDiskBytes && error.code === 'ENOENT') return null;
+    throw error;
+  }
+  const textBytes = Buffer.from(text, 'utf8');
+  const expectedSha = sha(textBytes);
+  if (verifyDiskBytes) {
+    let diskBytes;
+    try {
+      diskBytes = await readFile(targetPath);
+    } catch (error) {
+      if (error.code === 'ENOENT') return null;
+      throw error;
+    }
+    if (diskBytes.length !== textBytes.length || current.size !== textBytes.length || sha(diskBytes) !== expectedSha) {
+      return null;
+    }
+  }
+  if (publishTransactionId) {
+    const existing = await readPublicInput({ config, stateRoot, relativePath });
+    if (existing?.publish_transaction_id && existing.publish_transaction_id !== publishTransactionId) {
+      const [existingOrder, currentOrder] = await Promise.all([
+        readTransactionOrder(stateRoot, existing.publish_transaction_id),
+        readTransactionOrder(stateRoot, publishTransactionId),
+      ]);
+      if (isTransactionNewer(existingOrder, currentOrder)) {
+        return null;
+      }
+    }
+  }
   const canonical = await canonicalVaultRoot(config.vault_path);
   const vaultId = sha(canonical);
   const file = path.join(stateRoot, 'public-inputs', `${sha(`${canonical}\0${relativePath}`)}.json`);
@@ -149,11 +222,11 @@ export async function writePublicInputUnlocked({
     version: 3,
     origin: 'published',
     vault_id: vaultId,
-    publish_id: randomUUID(),
+    publish_id: publishId ?? randomUUID(),
     publish_transaction_id: publishTransactionId ?? null,
     path: relativePath,
     source,
-    sha256: sha(text),
+    sha256: expectedSha,
     size: current.size,
     mtime_ms: current.mtimeMs,
     queued_at: now().toISOString(),
@@ -169,6 +242,8 @@ export async function queuePublicInput({
   source,
   text,
   publishTransactionId = null,
+  publishId = null,
+  verifyDiskBytes = false,
   now = () => new Date(),
   writeFileImpl = writeFile,
 }) {
@@ -183,6 +258,8 @@ export async function queuePublicInput({
       source,
       text,
       publishTransactionId,
+      publishId,
+      verifyDiskBytes,
       now,
       writeFileImpl,
     }),

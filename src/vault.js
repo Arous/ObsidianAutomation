@@ -211,12 +211,17 @@ export async function applyTransaction({
   retainEvidence = false,
   deferMoveVerification = false,
   metadata = null,
+  afterCommit = null,
   lockRoot,
   lockTimeout,
 }) {
   return withVaultLock(vaultRoot, { lockRoot, timeout: lockTimeout, purpose: 'applyTransaction' }, async () => {
     if (validate) await validate({ vaultRoot, stateRoot, writes, expected, move });
-    return commitTransaction({ vaultRoot, stateRoot, writes, expected, move, moveFile, rollbackOnFailure, postApply, subjectMove, retainEvidence, deferMoveVerification, metadata });
+    const transactionId = await commitTransaction({ vaultRoot, stateRoot, writes, expected, move, moveFile, rollbackOnFailure, postApply, subjectMove, retainEvidence, deferMoveVerification, metadata });
+    if (typeof afterCommit === 'function') {
+      await afterCommit({ transactionId, vaultRoot, stateRoot });
+    }
+    return transactionId;
   });
 }
 

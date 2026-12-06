@@ -194,6 +194,26 @@ async function quarantineCorruptLedgerUnlocked({ stateRoot, vaultId, entryKey, r
     return corruptQuarantineEntryView(vaultId, relativePath, existingRecord);
   }
 
+  // Re-inspect the ledger file under the queue-ledger lock to avoid quarantining
+  // a valid replacement or cleaned-up entry that occurred before lock acquisition.
+  let stats;
+  try {
+    stats = await lstat(filePath);
+  } catch (error) {
+    if (error.code === 'ENOENT') return null;
+    stats = null;
+  }
+  if (stats && stats.isFile() && !stats.isSymbolicLink() && (stats.mode & 0o077) === 0) {
+    try {
+      const parsed = JSON.parse(await readFile(filePath, 'utf8'));
+      if (validateLedgerEntry(parsed, { vaultId, relativePath })) {
+        return parsed;
+      }
+    } catch {
+      // Still corrupt; proceed to persistent quarantine.
+    }
+  }
+
   const quarantinedAt = now().toISOString();
   const archiveDir = corruptArchiveDirectory(stateRoot);
   const archivePath = path.join(archiveDir, `${entryKey}-${randomUUID()}.corrupt`);
@@ -332,6 +352,7 @@ export async function isEligibleNow({
   stateRoot,
   relativePath,
   sha256,
+  publishId = null,
   now = () => new Date(),
   readOnly = false,
 }) {
@@ -340,14 +361,16 @@ export async function isEligibleNow({
   if (entry.error_class === 'ledger_corrupt') {
     return { eligible: false, reason: 'ledger_corrupt', retry_ready: false, prior_attempts: null, entry };
   }
+  const sameAttempt = entry.sha256 === sha256
+    && (publishId === null || entry.publish_id === null || entry.publish_id === publishId);
   if (entry.status === 'quarantined') {
-    if (entry.sha256 === sha256) {
+    if (sameAttempt) {
       return { eligible: false, reason: 'quarantined', retry_ready: false, prior_attempts: entry.attempts, entry };
     }
     return { eligible: true, retry_ready: false, prior_attempts: 0, entry };
   }
   if (entry.status === 'retrying') {
-    if (entry.sha256 === sha256) {
+    if (sameAttempt) {
       const nextMs = Date.parse(entry.next_eligible_at);
       if (Number.isFinite(nextMs) && now().getTime() < nextMs) {
         return { eligible: false, reason: 'retrying_backoff', retry_ready: false, prior_attempts: entry.attempts, entry };
@@ -373,12 +396,32 @@ export async function recordFailureAttempt({
   const filePath = ledgerEntryPath(stateRoot, entryKey);
 
   return withQueueLedgerLock(stateRoot, config.vault_path, { purpose: 'recordFailureAttempt' }, async () => {
+    await readCorruptQuarantineStore(stateRoot, vaultId);
+    const current = await readPublicInput({ config, stateRoot, relativePath });
+    if (
+      !current
+      || current.vault_id !== vaultId
+      || current.path !== relativePath
+      || current.sha256 !== sha256
+      || (publishId !== null && current.publish_id !== publishId)
+    ) {
+      return {
+        recorded: false,
+        stale: true,
+        reason: 'superseded_by_newer_publish_id',
+        current_publish_id: current?.publish_id ?? null,
+      };
+    }
+
     const existing = await readLedgerEntry({ config, stateRoot, relativePath, now, lockHeld: true });
     if (existing?.error_class === 'ledger_corrupt') return existing;
 
     const errorClass = classifyError(errorCode);
     const schedule = BACKOFF_MS[errorClass] ?? BACKOFF_MS.unknown;
-    const sameRevision = existing && existing.sha256 === sha256 && (existing.status === 'retrying' || existing.status === 'quarantined');
+    const sameRevision = existing
+      && existing.sha256 === sha256
+      && (publishId === null || existing.publish_id === null || existing.publish_id === publishId)
+      && (existing.status === 'retrying' || existing.status === 'quarantined');
     const attempts = (sameRevision ? (existing.attempts ?? 0) : 0) + 1;
     const nowDate = now();
     const nowIso = nowDate.toISOString();
@@ -420,6 +463,24 @@ export async function recordDriftOrphan({
   const publishId = record?.publish_id ?? null;
 
   return withQueueLedgerLock(stateRoot, config.vault_path, { purpose: 'recordDriftOrphan' }, async () => {
+    await readCorruptQuarantineStore(stateRoot, vaultId);
+    const current = await readPublicInput({ config, stateRoot, relativePath });
+    if (
+      !current
+      || current.vault_id !== vaultId
+      || current.path !== relativePath
+      || (record?.sha256 != null && current.sha256 !== record.sha256)
+      || (publishId !== null && current.publish_id !== publishId)
+    ) {
+      return {
+        recorded: false,
+        stale: true,
+        duplicate: false,
+        reason: 'superseded_by_newer_publish_id',
+        current_publish_id: current?.publish_id ?? null,
+      };
+    }
+
     const existing = await readLedgerEntry({ config, stateRoot, relativePath, now, lockHeld: true });
     if (existing?.error_class === 'ledger_corrupt') {
       return { recorded: false, duplicate: false, reason: 'ledger_corrupt', entry: existing };
@@ -532,8 +593,11 @@ export async function enqueueAndSyncLedger({
   source,
   text,
   publishTransactionId = null,
+  publishId = null,
+  verifyDiskBytes = false,
   clearQuarantine = false,
   resetRetrying = false,
+  lockHeld = false,
   now = () => new Date(),
   writeFileImpl,
 }) {
@@ -541,7 +605,7 @@ export async function enqueueAndSyncLedger({
   const entryKey = await entryKeyFor(config.vault_path, relativePath);
   const ledgerPath = ledgerEntryPath(stateRoot, entryKey);
 
-  return withQueueLedgerLock(stateRoot, config.vault_path, { purpose: 'enqueueAndSyncLedger' }, async () => {
+  const run = async () => {
     // Write the new public-input.v3 file FIRST. Any failure preserves existing ledger/quarantine state.
     const record = await writePublicInputUnlocked({
       config,
@@ -550,6 +614,8 @@ export async function enqueueAndSyncLedger({
       source,
       text,
       publishTransactionId,
+      publishId,
+      verifyDiskBytes,
       now,
       ...(writeFileImpl ? { writeFileImpl } : {}),
     });
@@ -575,7 +641,8 @@ export async function enqueueAndSyncLedger({
     let existing = null;
     try {
       existing = await readLedgerEntry({ config, stateRoot, relativePath, now, lockHeld: true, readOnly: true });
-    } catch {
+    } catch (error) {
+      if (error?.code === 'ledger_quarantine_store_corrupt') throw error;
       existing = null;
     }
     if (
@@ -592,7 +659,11 @@ export async function enqueueAndSyncLedger({
       });
     }
     return record;
-  });
+  };
+
+  return lockHeld
+    ? run()
+    : withQueueLedgerLock(stateRoot, config.vault_path, { purpose: 'enqueueAndSyncLedger' }, run);
 }
 
 export async function listVaultLedgerSummary({ config, stateRoot, now = () => new Date() }) {

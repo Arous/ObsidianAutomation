@@ -107,6 +107,7 @@ export async function processable(config, relativePath, stateRoot, { now } = {})
     stateRoot,
     relativePath,
     sha256: verification.record.sha256,
+    publishId: verification.record.publish_id,
     ...(now ? { now } : {}),
   });
   return eligibility.eligible === true;
