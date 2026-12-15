@@ -24,6 +24,7 @@ export function publicClassificationMessages(evidence, taxonomy) {
   return messages;
 }
 
+export const isVerifiedPublicEvidence = (evidence) => issuedEvidence.has(evidence);
 export const isVerifiedPublicMessages = (messages) => issuedMessages.has(messages);
 
 export function isQueueablePublicSource(source) {

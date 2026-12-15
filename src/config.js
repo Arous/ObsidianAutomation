@@ -71,6 +71,12 @@ export function defaultConfig({ home = homedir() } = {}) {
     log_retention_days: 7,
     taxonomy: { enabled: true },
     local_only_folders: [],
+    shadow_jev: {
+      enabled: false,
+      timeout_ms: 5000,
+      max_chars: 28_000,
+      model: 'sionic-ai/jev-omni',
+    },
     providers: {
       primary: 'openai',
       fallback: null,

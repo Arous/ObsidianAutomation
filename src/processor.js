@@ -7,6 +7,7 @@ import { parseNote, updateFrontmatter, validateNote } from './note.js';
 import { resolveSafeVaultPath } from './paths.js';
 import { completeJson } from './provider.js';
 import { fetchVerifiedPublicInput, publicClassificationMessages, readPublicInput } from './public-input.js';
+import { runSubjectShadow } from './jev-shadow.js';
 import { loadTaxonomy, taxonomyPrompt } from './taxonomy.js';
 import { captureLinkSnapshot, createLinkInspector, linkSnapshotHash } from './link-audit.js';
 import { applyTransaction, moveWithObsidian } from './vault.js';
@@ -211,6 +212,10 @@ export async function processNote({
   complete = completeJson,
   fetchPublicInput = fetchVerifiedPublicInput,
   fetchImpl,
+  shadowFetchImpl,
+  shadowEnv,
+  shadowHomeDir,
+  runShadow = runSubjectShadow,
   webRequestImpl,
   dnsLookupImpl,
   moveFile,
@@ -267,6 +272,24 @@ export async function processNote({
       });
       const completion = await complete({ providers: config.providers, inputPolicy: 'verified_public_source', messages: publicClassificationMessages(publicEvidence, taxonomyPrompt(taxonomy)), timeoutMs: 600_000, validate: (value) => normalizeClassification(value, { taxonomy }) });
       classification = normalizeClassification(completion.value, { taxonomy });
+      if (config.shadow_jev?.enabled === true) {
+        try {
+          await runShadow({
+            config,
+            stateRoot,
+            publicEvidence,
+            taxonomy,
+            baselineClassification: classification,
+            noteSha256: record.sha256,
+            now,
+            ...(shadowFetchImpl ? { fetchImpl: shadowFetchImpl } : {}),
+            ...(shadowEnv ? { env: shadowEnv } : {}),
+            ...(shadowHomeDir ? { homeDir: shadowHomeDir } : {}),
+          });
+        } catch {
+          // Fail-open: shadow errors must never alter classification or vault transactions.
+        }
+      }
       const latest = await readText(await resolveSafeVaultPath(config.vault_path, relativePath));
       if (sha256(latest) !== record.sha256 || latest !== text) throw failure('stale_transaction');
     }
