@@ -74,6 +74,7 @@ const fail = (code, detail) => {
 };
 
 const automationField = (key) => AUTOMATION_FIELDS.has(key) || key.startsWith('classification_');
+const allowLocalOnlyAuthorFrontmatter = (config) => config?.local_only_author_frontmatter === true;
 const has = (data, key) => Object.hasOwn(data, key);
 const within = (relativePath, root) => relativePath === root || relativePath.startsWith(`${root}/`);
 
@@ -895,15 +896,17 @@ export function planUpdate({ originalText, replacementText, relativePath, source
     fail('created_changed', relativePath);
   }
 
-  for (const [key, value] of Object.entries(original.data)) {
-    if (AROUS_RESEARCH_FIELDS.has(key)) continue;
-    if (!has(replacement.data, key)) fail(automationField(key) ? 'automation_field_removed' : 'field_removed', key);
-    if (!isDeepStrictEqual(replacement.data[key], value)) {
-      fail(automationField(key) ? 'automation_field_changed' : 'field_changed', key);
+  if (!(localOnly && allowLocalOnlyAuthorFrontmatter(config))) {
+    for (const [key, value] of Object.entries(original.data)) {
+      if (AROUS_RESEARCH_FIELDS.has(key)) continue;
+      if (!has(replacement.data, key)) fail(automationField(key) ? 'automation_field_removed' : 'field_removed', key);
+      if (!isDeepStrictEqual(replacement.data[key], value)) {
+        fail(automationField(key) ? 'automation_field_changed' : 'field_changed', key);
+      }
     }
-  }
-  for (const key of Object.keys(replacement.data)) {
-    if (!has(original.data, key) && automationField(key)) fail('automation_field_added', key);
+    for (const key of Object.keys(replacement.data)) {
+      if (!has(original.data, key) && automationField(key)) fail('automation_field_added', key);
+    }
   }
 
   checkDiagramSubset(original.data.diagrams, replacement.data.diagrams);
@@ -1112,7 +1115,9 @@ export async function runNotePublish({
     assertManagedPath(config, relativePath, { roots: [config.paths.inbox, 'LORE'] });
     const note = validateNote(replacementText, { maxBytes: config.max_note_bytes });
     if (note.data.local_only !== true) fail('local_only_required', relativePath);
-    for (const key of Object.keys(note.data)) if (automationField(key)) fail('automation_field_added', key);
+    if (!allowLocalOnlyAuthorFrontmatter(config)) {
+      for (const key of Object.keys(note.data)) if (automationField(key)) fail('automation_field_added', key);
+    }
     await activation({ vaultRoot: config.vault_path });
     const { filePath } = await noteText(config.vault_path, relativePath).catch((error) => {
       if (error.code === 'target_missing') return { filePath: null };

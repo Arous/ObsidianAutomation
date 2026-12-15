@@ -77,6 +77,7 @@ export function defaultConfig({ home = homedir() } = {}) {
       max_chars: 28_000,
       model: 'sionic-ai/jev-omni',
     },
+    local_only_author_frontmatter: false,
     providers: {
       primary: 'openai',
       fallback: null,

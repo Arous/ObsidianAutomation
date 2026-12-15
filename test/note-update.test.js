@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { runCli } from '../src/cli.js';
-import { defaultConfig } from '../src/config.js';
+import { defaultConfig, saveConfig } from '../src/config.js';
 import { contentHash, parseNote } from '../src/note.js';
 import {
   PARTICIPANT_PROTOCOL,
@@ -1222,4 +1222,369 @@ test('participation proof retries transient timeouts and still fails closed on p
   attempts = 0;
   assert.equal(await errorCode(activate()), 'unprotected_writer');
   assert.equal(attempts, 1);
+});
+
+test('local-only author frontmatter stays blocked by default, false, and non-boolean values', async (t) => {
+  const space = await workspace(t);
+  const prefilled = `---\nlocal_only: true\ntitle: 게임 설계\ncreated: ${CREATED}\nupdated: 2026-12-16\ntags: [gamedev, design]\n---\n설계 본문\n`;
+  const omittedConfig = { ...space.config };
+  delete omittedConfig.local_only_author_frontmatter;
+
+  for (const [label, config] of [
+    ['default false', space.config],
+    ['omitted', omittedConfig],
+    ['non-boolean string', { ...space.config, local_only_author_frontmatter: 'true' }],
+  ]) {
+    assert.equal(await errorCode(runNotePublish({
+      config,
+      stateRoot: space.stateRoot,
+      relativePath: '00 수집함/gamedev.md',
+      replacementText: prefilled,
+      localOnly: true,
+      apply: space.apply,
+      activation: space.activation,
+    })), 'automation_field_added', label);
+  }
+  await assert.rejects(readFile(space.file('00 수집함/gamedev.md'), 'utf8'), { code: 'ENOENT' });
+  assert.deepEqual(await listTransactions(space.stateRoot), []);
+
+  const original = `---\nlocal_only: true\ncreated: ${CREATED}\ntitle: 기존 제목\ncustom_field: keep\n---\n본문\n`;
+  await space.write('10 노트/gamedev.md', original);
+  assert.equal(await errorCode(runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/gamedev.md',
+    expectedText: original,
+    replacementText: original.replace('title: 기존 제목', 'title: 새 제목'),
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'automation_field_changed');
+  assert.equal(await errorCode(runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/gamedev.md',
+    expectedText: original,
+    replacementText: original.replace('custom_field: keep', 'custom_field: edited'),
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'field_changed');
+});
+
+test('local_only_author_frontmatter opt-in permits local-only publish with author frontmatter', async (t) => {
+  const space = await workspace(t);
+  await mkdir(path.join(space.vault, 'LORE'), { recursive: true });
+  const config = { ...space.config, local_only_author_frontmatter: true };
+
+  for (const relativePath of ['00 수집함/gamedev-design.md', 'LORE/gamedev-lore.md']) {
+    const text = [
+      '---',
+      'local_only: true',
+      'title: 전투 루프 설계',
+      `created: ${CREATED}`,
+      'updated: 2026-12-16',
+      'tags:',
+      '  - gamedev',
+      '  - combat',
+      'status: draft',
+      'implemented: false',
+      'classification_status: manual',
+      '---',
+      '# 전투 루프',
+      '',
+    ].join('\n');
+
+    const result = await runNotePublish({
+      config,
+      stateRoot: space.stateRoot,
+      relativePath,
+      replacementText: text,
+      localOnly: true,
+      apply: space.apply,
+      activation: space.activation,
+    });
+
+    assert.equal(result.status, 'published');
+    assert.equal(result.local_only, true);
+    assert.equal(result.classification_input, 'local_only');
+    assert.ok(result.transaction_id);
+    assert.equal(await readFile(space.file(relativePath), 'utf8'), text);
+    const journal = (await listTransactions(space.stateRoot)).find((tx) => tx.id === result.transaction_id);
+    assert.ok(journal);
+    assert.equal(journal.status, 'committed');
+    assert.equal(journal.entries[0].after_hash, journal.entries[0].write_hash);
+  }
+});
+
+test('local_only_author_frontmatter opt-in permits local-only update field edits, additions, deletions, and body appends', async (t) => {
+  const space = await workspace(t);
+  const config = { ...space.config, local_only_author_frontmatter: true };
+  const original = [
+    '---',
+    'local_only: true',
+    `created: ${CREATED}`,
+    'title: 초기 설계',
+    'updated: 2026-12-15',
+    'tags: [gamedev, draft]',
+    'status: draft',
+    'obsolete_field: remove-me',
+    '---',
+    '# 설계 개요',
+    '초기 내용',
+    '',
+  ].join('\n');
+  await space.write('10 노트/gamedev-design.md', original);
+
+  const replacement = [
+    '---',
+    'local_only: true',
+    `created: ${CREATED}`,
+    'title: 확정 설계',
+    'updated: 2026-12-16',
+    'tags: [gamedev, combat, final]',
+    'status: approved',
+    'implemented: true',
+    'summary: 요약',
+    '---',
+    '# 설계 개요',
+    '초기 내용',
+    '',
+    '## 구현 메모',
+    '추가된 본문',
+    '',
+  ].join('\n');
+
+  const result = await runNoteUpdate({
+    config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/gamedev-design.md',
+    expectedText: original,
+    replacementText: replacement,
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  });
+
+  assert.equal(result.status, 'updated');
+  assert.equal(result.local_only, true);
+  assert.equal(result.classification_input, 'local_only');
+  assert.equal(await readFile(space.file('10 노트/gamedev-design.md'), 'utf8'), replacement);
+  const journal = (await listTransactions(space.stateRoot)).find((tx) => tx.id === result.transaction_id);
+  assert.ok(journal);
+  assert.equal(journal.status, 'committed');
+  assert.equal(journal.entries[0].after_hash, journal.entries[0].write_hash);
+});
+
+test('local_only_author_frontmatter opt-in preserves all local-only safety invariants', async (t) => {
+  const space = await workspace(t);
+  const config = { ...space.config, local_only_author_frontmatter: true };
+
+  assert.equal(await errorCode(runNotePublish({
+    config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/missing-flag.md',
+    replacementText: '---\ntitle: 누락\n---\n본문\n',
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'local_only_required');
+
+  assert.equal(await errorCode(runNotePublish({
+    config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/false-flag.md',
+    replacementText: '---\nlocal_only: false\ntitle: 거부\n---\n본문\n',
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'local_only_required');
+
+  assert.equal(await errorCode(runNotePublish({
+    config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/conflict.md',
+    source: SOURCE,
+    replacementText: '---\nlocal_only: true\ntitle: 충돌\n---\n본문\n',
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'source_local_only_conflict');
+
+  const original = [
+    '---',
+    'local_only: true',
+    `created: ${CREATED}`,
+    'title: 설계',
+    'diagrams: [20 첨부/a.png]',
+    '---',
+    '본문',
+    '',
+    '![[20 첨부/a.png]]',
+    '',
+  ].join('\n');
+  await space.write('10 노트/invariants.md', original);
+
+  const attemptUpdate = (replacementText) => runNoteUpdate({
+    config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/invariants.md',
+    expectedText: original,
+    replacementText,
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  });
+
+  assert.equal(await errorCode(attemptUpdate(original.replace('local_only: true\n', ''))), 'local_only_required');
+  assert.equal(await errorCode(attemptUpdate(original.replace('local_only: true', 'local_only: false'))), 'local_only_required');
+  assert.equal(await errorCode(attemptUpdate(original.replace(`created: ${CREATED}`, 'created: 2026-12-16'))), 'created_changed');
+  assert.equal(await errorCode(attemptUpdate(original.replace(`created: ${CREATED}\n`, ''))), 'created_changed');
+  assert.equal(await errorCode(attemptUpdate(original.replace('title: 설계', `title: 설계\nsource: ${SOURCE}`))), 'source_changed');
+  assert.equal(await errorCode(attemptUpdate(original.replace('![[20 첨부/a.png]]\n', ''))), 'attachment_removed');
+  assert.equal(await errorCode(attemptUpdate(original.replace('diagrams: [20 첨부/a.png]', 'diagrams: []'))), 'attachment_removed');
+  assert.equal(await errorCode(attemptUpdate(`\uFEFF${original}`)), 'bom_mismatch');
+  assert.equal(await readFile(space.file('10 노트/invariants.md'), 'utf8'), original);
+});
+
+test('local_only_author_frontmatter opt-in never relaxes source-based publish or update', async (t) => {
+  const space = await workspace(t);
+  const config = { ...space.config, local_only_author_frontmatter: true };
+
+  const prefilledPublic = `---\nsource: ${SOURCE}\ncreated: ${CREATED}\ntitle: 미리 채움\nupdated: 2026-12-16\ntags: [예시]\n---\n본문\n`;
+  assert.equal(await errorCode(runNotePublish({
+    config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/public-prefilled.md',
+    source: SOURCE,
+    replacementText: prefilledPublic,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'automation_field_added');
+  await assert.rejects(readFile(space.file('00 수집함/public-prefilled.md'), 'utf8'), { code: 'ENOENT' });
+
+  const original = noteText({ extra: 'my_field: keep\n' });
+  await space.write('10 노트/public.md', original);
+
+  assert.equal(await errorCode(runNoteUpdate({
+    config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/public.md',
+    source: SOURCE,
+    expectedText: original,
+    replacementText: original.replace('title: 기존 제목', 'title: 새 제목'),
+    apply: space.apply,
+    activation: space.activation,
+  })), 'automation_field_changed');
+
+  assert.equal(await errorCode(runNoteUpdate({
+    config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/public.md',
+    source: SOURCE,
+    expectedText: original,
+    replacementText: original.replace('my_field: keep', 'my_field: keep\ntags: [추가]'),
+    apply: space.apply,
+    activation: space.activation,
+  })), 'automation_field_added');
+
+  assert.equal(await errorCode(runNoteUpdate({
+    config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/public.md',
+    source: SOURCE,
+    expectedText: original,
+    replacementText: original.replace('my_field: keep', 'my_field: changed'),
+    apply: space.apply,
+    activation: space.activation,
+  })), 'field_changed');
+});
+
+test('CLI --config-root loads local_only_author_frontmatter from config.json', async (t) => {
+  const space = await workspace(t);
+  await saveConfig({ ...space.config, local_only_author_frontmatter: true }, { home: space.root, stateRoot: space.stateRoot });
+  const defaultStateRoot = path.join(space.root, 'default-state');
+  await saveConfig({ ...space.config }, { home: space.root, stateRoot: defaultStateRoot });
+
+  const first = [
+    '---',
+    'local_only: true',
+    'title: CLI 설계 노트',
+    `created: ${CREATED}`,
+    'updated: 2026-12-15',
+    'tags: [gamedev, cli]',
+    'status: draft',
+    '---',
+    '초기 본문',
+    '',
+  ].join('\n');
+  const next = [
+    '---',
+    'local_only: true',
+    'title: CLI 설계 노트 v2',
+    `created: ${CREATED}`,
+    'updated: 2026-12-16',
+    'tags: [gamedev, cli, updated]',
+    'status: ready',
+    'implemented: true',
+    '---',
+    '초기 본문',
+    '추가 내용',
+    '',
+  ].join('\n');
+  const firstFile = path.join(space.root, 'first.md');
+  const nextFile = path.join(space.root, 'next.md');
+  await writeFile(firstFile, first);
+  await writeFile(nextFile, next);
+
+  const output = [];
+  const errors = [];
+  const deps = {
+    notePublish: (args) => runNotePublish({ ...args, apply: space.apply, activation: space.activation }),
+    noteUpdate: (args) => runNoteUpdate({ ...args, apply: space.apply, activation: space.activation }),
+  };
+  const invoke = (argv) => runCli(argv, {
+    home: space.root,
+    deps,
+    write: (line) => output.push(line),
+    writeError: (line) => errors.push(line),
+  });
+
+  assert.equal(await invoke([
+    '--config-root', defaultStateRoot,
+    'note', 'publish',
+    '--path', '00 수집함/design.md',
+    '--local-only',
+    '--replacement-file', firstFile,
+  ]), 1);
+  assert.ok(errors.includes('automation_field_added'));
+  await assert.rejects(readFile(space.file('00 수집함/design.md'), 'utf8'), { code: 'ENOENT' });
+
+  errors.length = 0;
+  assert.equal(await invoke([
+    '--config-root', space.stateRoot,
+    'note', 'publish',
+    '--path', '00 수집함/design.md',
+    '--local-only',
+    '--replacement-file', firstFile,
+  ]), 0, errors.join(' '));
+  const publishedJson = JSON.parse(output.at(-1));
+  assert.equal(publishedJson.status, 'published');
+  assert.equal(publishedJson.local_only, true);
+  assert.equal(publishedJson.classification_input, 'local_only');
+  assert.equal(await readFile(space.file('00 수집함/design.md'), 'utf8'), first);
+
+  assert.equal(await invoke([
+    '--config-root', space.stateRoot,
+    'note', 'update',
+    '--path', '00 수집함/design.md',
+    '--local-only',
+    '--expected-file', firstFile,
+    '--replacement-file', nextFile,
+  ]), 0, errors.join(' '));
+  const updatedJson = JSON.parse(output.at(-1));
+  assert.equal(updatedJson.status, 'updated');
+  assert.equal(updatedJson.local_only, true);
+  assert.equal(updatedJson.classification_input, 'local_only');
+  assert.equal(await readFile(space.file('00 수집함/design.md'), 'utf8'), next);
 });
