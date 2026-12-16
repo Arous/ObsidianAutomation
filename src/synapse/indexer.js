@@ -3,6 +3,7 @@ import { lstat, readdir, readFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import { resolveSafeVaultPath } from '../paths.js';
+import { recordSynapseRun } from './activity.js';
 import { createEmbedClient } from './embed-client.js';
 import { parseVaultNote } from './parser.js';
 import { openSynapseDb } from './schema.js';
@@ -354,6 +355,25 @@ export async function indexVault({
     }
 
     const dbBytes = targetDbPath === ':memory:' ? 0 : statSync(targetDbPath).size;
+    const durationMs = Math.round(performance.now() - t0);
+    recordSynapseRun(db, {
+      command: 'index',
+      mode: full ? 'full' : 'incremental',
+      ok: errors.length === 0 ? 1 : 0,
+      duration_ms: durationMs,
+      notes_scanned: files.length,
+      notes_changed: changed.length,
+      notes_skipped: skipped,
+      chunks_embedded: toEmbed.length,
+      errors_count: errors.length,
+      summary_json: {
+        embed_mode: noEmbed ? 'none' : 'local_metal',
+        removed: removedIds.length,
+        chunks_total: chunksTotal,
+        db_bytes: dbBytes,
+        error_codes: [...new Set(errors.map((e) => e.code))],
+      },
+    });
     return {
       db_path: targetDbPath,
       scanned: files.length,
@@ -364,7 +384,7 @@ export async function indexVault({
       chunks_total: chunksTotal,
       chunks_embedded: toEmbed.length,
       embed_mode: noEmbed ? 'none' : 'local_metal',
-      duration_ms: Math.round(performance.now() - t0),
+      duration_ms: durationMs,
       db_bytes: dbBytes,
     };
   } finally {

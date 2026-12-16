@@ -64,7 +64,9 @@ import {
 } from './worker-health.js';
 import {
   findRelatedNotes,
+  getSynapseActivity,
   indexVault,
+  linkVault,
   openSynapseDb,
   searchSynapse,
   synapseDbPath,
@@ -108,6 +110,8 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation synapse related <vault-relative.md> [--k <n>] [--explain] [--json]
   obsidian-automation synapse search --query <text> [--k <n>] [--no-embed] [--json]
   obsidian-automation synapse status [--json]
+  obsidian-automation synapse link [--path <vault-relative.md>] [--dry-run | --apply] [--daily-cap <n>] [--no-jev] [--refresh-jev] [--json]
+  obsidian-automation synapse activity [--days <n>] [--json]
   각 명령에서 --config-root <dir>을 지정할 수 있습니다.
 `;
 
@@ -497,6 +501,30 @@ export async function runCli(argv, {
       config,
       stateRoot,
     }),
+    synapseLink: ({ config, stateRoot, targetPath, apply, dailyCap, noJev, refreshJev }) => linkVault({
+      config,
+      stateRoot,
+      targetPath,
+      apply,
+      dailyCap,
+      noJev,
+      refreshJev,
+    }),
+    synapseActivity: ({ config, stateRoot, days }) => {
+      const dbPath = synapseDbPath(config, stateRoot);
+      if (!existsSync(dbPath)) {
+        throw Object.assign(new Error('synapse_db_missing'), {
+          code: 'synapse_db_missing',
+          detail: `Run "obsidian-automation synapse index" first (${dbPath})`,
+        });
+      }
+      const db = openSynapseDb(dbPath, { readOnly: true });
+      try {
+        return getSynapseActivity({ db, days });
+      } finally {
+        db.close();
+      }
+    },
     ...deps,
   };
   const [command = 'help', subcommand, ...rest] = stripped;
@@ -1222,6 +1250,88 @@ export async function runCli(argv, {
           write(JSON.stringify(result, null, 2));
         } else {
           write(`synapse_status db_exists=${result.db_exists} notes=${result.counts?.notes_total ?? 0} chunks=${result.counts?.chunks_total ?? 0} tier=${result.external_judge.local_only_tier}`);
+        }
+        return 0;
+      }
+      const parseBoundedInt = (raw, min, max) => {
+        if (typeof raw !== 'string' || !/^\d+$/u.test(raw)) return null;
+        const num = Number(raw);
+        return Number.isInteger(num) && num >= min && num <= max ? num : null;
+      };
+      if (subcommand === 'link') {
+        const options = {};
+        for (let index = 0; index < rest.length; index += 1) {
+          const flag = rest[index];
+          if (['--dry-run', '--apply', '--no-jev', '--refresh-jev', '--json'].includes(flag)) {
+            if (Object.hasOwn(options, flag)) return 2;
+            options[flag] = true;
+            continue;
+          }
+          if (flag === '--path') {
+            if (Object.hasOwn(options, flag)) return 2;
+            const value = rest[++index];
+            if (value === undefined || !value.trim() || value.startsWith('--')) return 2;
+            options[flag] = value;
+            continue;
+          }
+          if (flag === '--daily-cap') {
+            if (Object.hasOwn(options, flag)) return 2;
+            const cap = parseBoundedInt(rest[++index], 1, 500);
+            if (!cap) return 2;
+            options[flag] = cap;
+            continue;
+          }
+          return 2;
+        }
+        if (options['--dry-run'] && options['--apply']) return 2;
+        const config = await d.load();
+        const result = await d.synapseLink({
+          config,
+          stateRoot: d.stateRoot(),
+          targetPath: options['--path'] ?? null,
+          apply: options['--apply'] === true,
+          dailyCap: options['--daily-cap'] ?? null,
+          noJev: options['--no-jev'] === true,
+          refreshJev: options['--refresh-jev'] === true,
+        });
+        if (options['--json']) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(`synapse_link mode=${result.mode} scanned=${result.scanned} eligible=${result.eligible} skipped=${result.skipped} changed=${result.changed_notes} applied=${result.applied_notes} deferred=${result.deferred_by_daily_cap} added=${result.links_added} removed=${result.links_removed} kept=${result.links_kept} jev_calls=${result.jev_stats?.api_calls ?? 0} cost_usd=${Number(result.jev_stats?.cost_usd ?? 0).toFixed(4)} duration_ms=${result.duration_ms}`);
+          for (const change of result.changes ?? []) {
+            write(`${change.status}\t${change.path}\t+${change.added.length}\t-${change.removed.length}\t=${change.kept.length}`);
+          }
+        }
+        return 0;
+      }
+      if (subcommand === 'activity') {
+        const options = {};
+        for (let index = 0; index < rest.length; index += 1) {
+          const flag = rest[index];
+          if (flag === '--json') {
+            if (Object.hasOwn(options, flag)) return 2;
+            options[flag] = true;
+            continue;
+          }
+          if (flag === '--days') {
+            if (Object.hasOwn(options, flag)) return 2;
+            const daysVal = parseBoundedInt(rest[++index], 1, 90);
+            if (!daysVal) return 2;
+            options[flag] = daysVal;
+            continue;
+          }
+          return 2;
+        }
+        const config = await d.load();
+        const result = await d.synapseActivity({
+          config,
+          stateRoot: d.stateRoot(),
+          days: options['--days'] ?? 7,
+        });
+        if (options['--json']) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(`synapse_activity period_days=${result.period_days} runs=${result.totals?.runs ?? 0} link_apply=${result.by_command?.link_apply ?? 0} links_added=${result.totals?.links_added ?? 0} jev_calls=${result.totals?.jev_calls ?? 0} cost_usd=${Number(result.totals?.jev_cost_usd ?? 0).toFixed(4)} notes=${result.vault_snapshot?.notes_total ?? 0} linked=${result.vault_snapshot?.notes_linked ?? 0}`);
         }
         return 0;
       }

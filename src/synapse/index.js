@@ -1,7 +1,22 @@
 import path from 'node:path';
 
+import { getDailyAppliedNoteCount, getSynapseActivity, recordSynapseRun } from './activity.js';
 import { createEmbedClient, formatDocumentInput, formatQueryInput } from './embed-client.js';
 import { indexVault, resolveSynapseRoots } from './indexer.js';
+import {
+  DEFAULT_JEV_CONCURRENCY,
+  DEFAULT_JEV_TIMEOUT_MS,
+  JEV_FALLBACK_COST_PER_M_INPUT_USD,
+  JEV_PROMPT_VERSION,
+  JEV_RELATIONS,
+  JEV_V2_PREDICATE,
+  buildJevPairInput,
+  computeJevCacheKey,
+  computePairAuditHash,
+  judgePairWithJev,
+  judgePairsBatch,
+} from './jev.js';
+import { formatWikilinkTarget, isSkipLinkNote, linkVault } from './linker.js';
 import { normalizeTermCandidates, parseVaultNote, sectionRole } from './parser.js';
 import { buildL1Payload, evaluateExternalPolicy, hasSensitiveText, isDenyPath } from './policy.js';
 import { findRelatedNotes, resolveNoteRow, searchSynapse, synapseStatus } from './query.js';
@@ -23,25 +38,42 @@ export function synapseRuntimeDir(config, stateRoot) {
 }
 
 export {
+  DEFAULT_JEV_CONCURRENCY,
+  DEFAULT_JEV_TIMEOUT_MS,
+  JEV_FALLBACK_COST_PER_M_INPUT_USD,
+  JEV_PROMPT_VERSION,
+  JEV_RELATIONS,
+  JEV_V2_PREDICATE,
   SYNAPSE_SCHEMA_VERSION,
   bufferToInt8,
+  buildJevPairInput,
   buildL1Payload,
+  computeJevCacheKey,
+  computePairAuditHash,
   cosineInt8,
   createEmbedClient,
   evaluateExternalPolicy,
   findRelatedNotes,
   formatDocumentInput,
   formatQueryInput,
+  formatWikilinkTarget,
+  getDailyAppliedNoteCount,
+  getSynapseActivity,
   hasSensitiveText,
   indexVault,
   int8ToBuffer,
   isDenyPath,
+  isSkipLinkNote,
+  judgePairWithJev,
+  judgePairsBatch,
   l2Normalize,
+  linkVault,
   meanNoteVector,
   normalizeTermCandidates,
   openSynapseDb,
   parseVaultNote,
   quantizeInt8,
+  recordSynapseRun,
   resolveNoteRow,
   resolveSynapseRoots,
   searchSynapse,
