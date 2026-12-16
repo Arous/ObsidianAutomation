@@ -63,14 +63,22 @@ import {
   planInboxPromotion,
 } from './worker-health.js';
 import {
+  IDEA_SIGNALS,
+  PAPER_AXES,
+  PAPER_STATUSES,
+  discoverIdeas,
   findRelatedNotes,
   getSynapseActivity,
   indexVault,
   linkVault,
+  listPapers,
+  listSynapseIdeas,
   openSynapseDb,
   searchSynapse,
   synapseDbPath,
   synapseStatus,
+  triagePaper,
+  watchPapers,
 } from './synapse/index.js';
 
 
@@ -112,6 +120,10 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation synapse status [--json]
   obsidian-automation synapse link [--path <vault-relative.md>] [--dry-run | --apply] [--daily-cap <n>] [--no-jev] [--refresh-jev] [--json]
   obsidian-automation synapse activity [--days <n>] [--json]
+  obsidian-automation synapse ideas [list] [--limit <n>] [--signal <all|cross_topic_bridge|concept_triangle|limitation_solution|paper_repo_gap>] [--status <status>] [--write-notes] [--dry-run | --apply] [--json]
+  obsidian-automation synapse papers watch [--axis <all|harness|self_eval|memory_context|tool_boundary|overconfidence_calibration>] [--max-results <n>] [--daily-limit <n>] [--dry-run | --apply] [--json]
+  obsidian-automation synapse papers list [--status <candidate|triaged|analyzed|dismissed>] [--axis <all|...>] [--limit <n>] [--json]
+  obsidian-automation synapse papers triage <paper-id> --status <candidate|triaged|analyzed|dismissed> [--note-path <path>] [--json]
   각 명령에서 --config-root <dir>을 지정할 수 있습니다.
 `;
 
@@ -410,6 +422,22 @@ async function workerCommand(config, stateRoot, deps) {
   }
 }
 
+async function withSynapseDb(config, stateRoot, { readOnly = true }, fn) {
+  const dbPath = synapseDbPath(config, stateRoot);
+  if (!existsSync(dbPath)) {
+    throw Object.assign(new Error('synapse_db_missing'), {
+      code: 'synapse_db_missing',
+      detail: `Run "obsidian-automation synapse index" first (${dbPath})`,
+    });
+  }
+  const db = openSynapseDb(dbPath, { readOnly });
+  try {
+    return await fn(db);
+  } finally {
+    db.close();
+  }
+}
+
 export async function runCli(argv, {
   home = homedir(),
   write = console.log,
@@ -466,36 +494,18 @@ export async function runCli(argv, {
     planInboxPromotion,
     approveInboxPromotionDraft,
     synapseIndex: ({ config, stateRoot, full, noEmbed }) => indexVault({ config, stateRoot, full, noEmbed }),
-    synapseRelated: ({ config, stateRoot, notePath, k, explain }) => {
-      const dbPath = synapseDbPath(config, stateRoot);
-      if (!existsSync(dbPath)) {
-        throw Object.assign(new Error('synapse_db_missing'), {
-          code: 'synapse_db_missing',
-          detail: `Run "obsidian-automation synapse index" first (${dbPath})`,
-        });
-      }
-      const db = openSynapseDb(dbPath, { readOnly: true });
-      try {
-        return findRelatedNotes({ db, notePath, k, explain, config });
-      } finally {
-        db.close();
-      }
-    },
-    synapseSearch: async ({ config, stateRoot, query, k, noEmbed }) => {
-      const dbPath = synapseDbPath(config, stateRoot);
-      if (!existsSync(dbPath)) {
-        throw Object.assign(new Error('synapse_db_missing'), {
-          code: 'synapse_db_missing',
-          detail: `Run "obsidian-automation synapse index" first (${dbPath})`,
-        });
-      }
-      const db = openSynapseDb(dbPath, { readOnly: true });
-      try {
-        return await searchSynapse({ db, query, k, noEmbed, config, stateRoot });
-      } finally {
-        db.close();
-      }
-    },
+    synapseRelated: ({ config, stateRoot, notePath, k, explain }) => withSynapseDb(
+      config,
+      stateRoot,
+      { readOnly: true },
+      (db) => findRelatedNotes({ db, notePath, k, explain, config }),
+    ),
+    synapseSearch: ({ config, stateRoot, query, k, noEmbed }) => withSynapseDb(
+      config,
+      stateRoot,
+      { readOnly: true },
+      (db) => searchSynapse({ db, query, k, noEmbed, config, stateRoot }),
+    ),
     synapseStatus: ({ config, stateRoot }) => synapseStatus({
       dbPath: synapseDbPath(config, stateRoot),
       config,
@@ -510,21 +520,46 @@ export async function runCli(argv, {
       noJev,
       refreshJev,
     }),
-    synapseActivity: ({ config, stateRoot, days }) => {
-      const dbPath = synapseDbPath(config, stateRoot);
-      if (!existsSync(dbPath)) {
-        throw Object.assign(new Error('synapse_db_missing'), {
-          code: 'synapse_db_missing',
-          detail: `Run "obsidian-automation synapse index" first (${dbPath})`,
-        });
-      }
-      const db = openSynapseDb(dbPath, { readOnly: true });
-      try {
-        return getSynapseActivity({ db, days });
-      } finally {
-        db.close();
-      }
-    },
+    synapseActivity: ({ config, stateRoot, days }) => withSynapseDb(
+      config,
+      stateRoot,
+      { readOnly: true },
+      (db) => getSynapseActivity({ db, days }),
+    ),
+    synapseIdeasDiscover: ({ config, stateRoot, limit, signal, writeNotes, apply }) => discoverIdeas({
+      config,
+      stateRoot,
+      limit,
+      signal,
+      writeNotes,
+      apply,
+    }),
+    synapseIdeasList: ({ config, stateRoot, status, limit }) => withSynapseDb(
+      config,
+      stateRoot,
+      { readOnly: true },
+      (db) => listSynapseIdeas({ db, status, limit }),
+    ),
+    synapsePapersWatch: ({ config, stateRoot, axis, maxResults, dailyLimit, apply }) => watchPapers({
+      config,
+      stateRoot,
+      axis,
+      maxResults,
+      dailyLimit,
+      apply,
+    }),
+    synapsePapersList: ({ config, stateRoot, status, axis, limit }) => withSynapseDb(
+      config,
+      stateRoot,
+      { readOnly: true },
+      (db) => listPapers({ db, status, axis, limit }),
+    ),
+    synapsePapersTriage: ({ config, stateRoot, paperId, status, notePath }) => withSynapseDb(
+      config,
+      stateRoot,
+      { readOnly: false },
+      (db) => triagePaper({ db, paperId, status, notePath }),
+    ),
     ...deps,
   };
   const [command = 'help', subcommand, ...rest] = stripped;
@@ -1334,6 +1369,183 @@ export async function runCli(argv, {
           write(`synapse_activity period_days=${result.period_days} runs=${result.totals?.runs ?? 0} link_apply=${result.by_command?.link_apply ?? 0} links_added=${result.totals?.links_added ?? 0} jev_calls=${result.totals?.jev_calls ?? 0} cost_usd=${Number(result.totals?.jev_cost_usd ?? 0).toFixed(4)} notes=${result.vault_snapshot?.notes_total ?? 0} linked=${result.vault_snapshot?.notes_linked ?? 0}`);
         }
         return 0;
+      }
+      const parseSynapseFlags = (args, { bools = [], values = {}, allowPositional = false } = {}) => {
+        const boolSet = new Set(bools);
+        const options = {};
+        let positional = null;
+        for (let i = 0; i < args.length; i += 1) {
+          const arg = args[i];
+          if (boolSet.has(arg)) {
+            if (Object.hasOwn(options, arg)) return null;
+            options[arg] = true;
+            continue;
+          }
+          if (Object.hasOwn(values, arg)) {
+            if (Object.hasOwn(options, arg)) return null;
+            const parsed = values[arg](args[++i]);
+            if (parsed === null || parsed === undefined) return null;
+            options[arg] = parsed;
+            continue;
+          }
+          if (allowPositional && !arg.startsWith('--') && arg !== '-' && positional === null) {
+            positional = arg;
+            continue;
+          }
+          return null;
+        }
+        return { options, positional };
+      };
+      const parseNonFlagText = (v) => (v !== undefined && v.trim() && !v.startsWith('--') ? v.trim() : null);
+      const parseAxisFlag = (v) => (v !== undefined && (v === 'all' || Object.hasOwn(PAPER_AXES, v)) ? v : null);
+      const parsePaperStatusFlag = (v) => (v !== undefined && PAPER_STATUSES.includes(v) ? v : null);
+
+      if (subcommand === 'ideas') {
+        if (rest[0] === 'list') {
+          const parsed = parseSynapseFlags(rest.slice(1), {
+            bools: ['--json'],
+            values: {
+              '--status': parseNonFlagText,
+              '--limit': (v) => parseBoundedInt(v, 1, 100),
+            },
+          });
+          if (!parsed) return 2;
+          const { options } = parsed;
+          const config = await d.load();
+          const result = await d.synapseIdeasList({
+            config,
+            stateRoot: d.stateRoot(),
+            status: options['--status'] ?? null,
+            limit: options['--limit'] ?? 20,
+          });
+          if (options['--json']) {
+            write(JSON.stringify(result, null, 2));
+          } else {
+            write(`synapse_ideas_list total=${result.ideas_total} shown=${result.ideas.length}`);
+            for (const idea of result.ideas ?? []) {
+              write(`${idea.id}\t${idea.signal}\t${idea.status}\t${idea.score}\t${idea.local_only ? 'local_only' : 'public'}\t${idea.title ?? ''}`);
+            }
+          }
+          return 0;
+        }
+        const parsed = parseSynapseFlags(rest, {
+          bools: ['--dry-run', '--apply', '--write-notes', '--json'],
+          values: {
+            '--limit': (v) => parseBoundedInt(v, 1, 100),
+            '--signal': (v) => (v !== undefined && (v === 'all' || IDEA_SIGNALS.includes(v)) ? v : null),
+          },
+        });
+        if (!parsed) return 2;
+        const { options } = parsed;
+        if (options['--dry-run'] && options['--apply']) return 2;
+        const config = await d.load();
+        const result = await d.synapseIdeasDiscover({
+          config,
+          stateRoot: d.stateRoot(),
+          limit: options['--limit'] ?? 20,
+          signal: options['--signal'] ?? 'all',
+          writeNotes: options['--write-notes'] === true,
+          apply: options['--apply'] === true,
+        });
+        if (options['--json']) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(`synapse_ideas mode=${result.mode} signal=${result.signal} scanned=${result.scanned_notes} candidates=${result.candidates_considered} ideas=${result.ideas_count} written=${result.written_notes_count} duration_ms=${result.duration_ms}`);
+          for (const idea of result.ideas ?? []) {
+            write(`${idea.signal}\t${idea.score}\t${idea.local_only ? 'local_only' : 'public'}\t${idea.title ?? ''}`);
+          }
+        }
+        return 0;
+      }
+      if (subcommand === 'papers') {
+        const [action, ...actionRest] = rest;
+        if (action === 'watch') {
+          const parsed = parseSynapseFlags(actionRest, {
+            bools: ['--dry-run', '--apply', '--json'],
+            values: {
+              '--axis': parseAxisFlag,
+              '--max-results': (v) => parseBoundedInt(v, 1, 100),
+              '--daily-limit': (v) => parseBoundedInt(v, 1, 50),
+            },
+          });
+          if (!parsed) return 2;
+          const { options } = parsed;
+          if (options['--dry-run'] && options['--apply']) return 2;
+          const config = await d.load();
+          const result = await d.synapsePapersWatch({
+            config,
+            stateRoot: d.stateRoot(),
+            axis: options['--axis'] ?? 'all',
+            maxResults: options['--max-results'] ?? null,
+            dailyLimit: options['--daily-limit'] ?? null,
+            apply: options['--apply'] === true,
+          });
+          if (options['--json']) {
+            write(JSON.stringify(result, null, 2));
+          } else {
+            write(`synapse_papers mode=${result.mode} axis=${result.axis} fetched=${result.fetched} deduplicated=${result.deduplicated} candidates=${result.candidates_count} saved=${result.saved_count} duration_ms=${result.duration_ms}`);
+            for (const p of result.papers ?? []) {
+              write(`${p.paper_id}\t${p.axis}\t${p.score}\t${p.code_url ?? '-'}\t${p.title}`);
+            }
+          }
+          return 0;
+        }
+        if (action === 'list') {
+          const parsed = parseSynapseFlags(actionRest, {
+            bools: ['--json'],
+            values: {
+              '--status': parsePaperStatusFlag,
+              '--axis': parseAxisFlag,
+              '--limit': (v) => parseBoundedInt(v, 1, 100),
+            },
+          });
+          if (!parsed) return 2;
+          const { options } = parsed;
+          const config = await d.load();
+          const result = await d.synapsePapersList({
+            config,
+            stateRoot: d.stateRoot(),
+            status: options['--status'] ?? null,
+            axis: options['--axis'] === 'all' ? null : (options['--axis'] ?? null),
+            limit: options['--limit'] ?? 20,
+          });
+          if (options['--json']) {
+            write(JSON.stringify(result, null, 2));
+          } else {
+            write(`synapse_papers_list total=${result.papers_total} shown=${result.papers.length}`);
+            for (const p of result.papers ?? []) {
+              write(`${p.paper_id}\t${p.status}\t${p.axis}\t${p.score}\t${p.title}`);
+            }
+          }
+          return 0;
+        }
+        if (action === 'triage') {
+          const parsed = parseSynapseFlags(actionRest, {
+            bools: ['--json'],
+            values: {
+              '--status': parsePaperStatusFlag,
+              '--note-path': parseNonFlagText,
+            },
+            allowPositional: true,
+          });
+          if (!parsed || !parsed.positional || !parsed.options['--status']) return 2;
+          const { options, positional: paperId } = parsed;
+          const config = await d.load();
+          const result = await d.synapsePapersTriage({
+            config,
+            stateRoot: d.stateRoot(),
+            paperId,
+            status: options['--status'],
+            notePath: options['--note-path'] ?? null,
+          });
+          if (options['--json']) {
+            write(JSON.stringify(result, null, 2));
+          } else {
+            write(`synapse_papers_triage paper_id=${result.paper_id} status=${result.status} note_path=${result.note_path ?? '-'}`);
+          }
+          return 0;
+        }
+        return 2;
       }
       return 2;
     }

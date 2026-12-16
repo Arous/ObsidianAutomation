@@ -109,6 +109,18 @@ export function defaultConfig({ home = homedir() } = {}) {
         public_jev_weight: 0.15,
         local_cos_min: 0.68,
       },
+      ideas: {
+        folder: '30 아이디어',
+        daily_limit: 20,
+        min_bridge_cos: 0.58,
+        min_paper_repo_cos: 0.60,
+      },
+      papers: {
+        daily_candidates: 5,
+        weekly_triaged_target: 10,
+        max_results_per_axis: 10,
+        axes: ['harness', 'self_eval', 'memory_context', 'tool_boundary', 'overconfidence_calibration'],
+      },
     },
     providers: {
       primary: 'openai',
