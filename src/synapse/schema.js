@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SYNAPSE_SCHEMA_VERSION = 1;
+export const SYNAPSE_SCHEMA_VERSION = 2;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -125,11 +125,44 @@ CREATE TABLE IF NOT EXISTS idea (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS synapse_run_log (
+  id INTEGER PRIMARY KEY,
+  ts TEXT NOT NULL,
+  kst_date TEXT NOT NULL,
+  command TEXT NOT NULL,
+  mode TEXT NOT NULL,
+  ok INTEGER NOT NULL DEFAULT 1,
+  duration_ms INTEGER NOT NULL DEFAULT 0,
+  notes_scanned INTEGER NOT NULL DEFAULT 0,
+  notes_changed INTEGER NOT NULL DEFAULT 0,
+  notes_skipped INTEGER NOT NULL DEFAULT 0,
+  chunks_embedded INTEGER NOT NULL DEFAULT 0,
+  links_written INTEGER NOT NULL DEFAULT 0,
+  links_added INTEGER NOT NULL DEFAULT 0,
+  links_removed INTEGER NOT NULL DEFAULT 0,
+  links_kept INTEGER NOT NULL DEFAULT 0,
+  jev_calls INTEGER NOT NULL DEFAULT 0,
+  jev_cache_hits INTEGER NOT NULL DEFAULT 0,
+  jev_fallbacks INTEGER NOT NULL DEFAULT 0,
+  jev_input_tokens INTEGER NOT NULL DEFAULT 0,
+  jev_cost_usd REAL NOT NULL DEFAULT 0,
+  l1_allowed INTEGER NOT NULL DEFAULT 0,
+  l1_blocked_disabled INTEGER NOT NULL DEFAULT 0,
+  l1_blocked_opt_out INTEGER NOT NULL DEFAULT 0,
+  l1_blocked_deny_path INTEGER NOT NULL DEFAULT 0,
+  l1_blocked_secret INTEGER NOT NULL DEFAULT 0,
+  errors_count INTEGER NOT NULL DEFAULT 0,
+  summary_json TEXT
+);
+
 CREATE INDEX IF NOT EXISTS idx_chunk_note ON chunk(note_id);
 CREATE INDEX IF NOT EXISTS idx_note_term_term ON note_term(term_id);
 CREATE INDEX IF NOT EXISTS idx_note_entity_entity ON note_entity(entity_id);
 CREATE INDEX IF NOT EXISTS idx_edge_dst ON edge(dst_id, kind);
 CREATE INDEX IF NOT EXISTS idx_note_kind ON note(kind);
+CREATE INDEX IF NOT EXISTS idx_run_log_ts ON synapse_run_log(ts);
+CREATE INDEX IF NOT EXISTS idx_run_log_kst_date ON synapse_run_log(kst_date, command, mode);
+CREATE INDEX IF NOT EXISTS idx_external_audit_ts ON external_audit(ts);
 `;
 
 export function openSynapseDb(dbPath, { readOnly = false } = {}) {
