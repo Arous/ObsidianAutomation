@@ -76,6 +76,7 @@ export function createEmbedClient({
         '--gpu', String(gpu),
       ];
       const proc = spawnImpl(process.execPath, args, { stdio: ['pipe', 'pipe', 'pipe'] });
+      proc.stdin?.on?.('error', () => {});
       child = proc;
       stderrTail = '';
 
@@ -193,15 +194,33 @@ export function createEmbedClient({
     const proc = child;
     try {
       const id = nextId++;
-      await Promise.race([
-        new Promise((resolve) => {
-          const t = setTimeout(resolve, 1500);
-          t.unref?.();
-          pending.set(id, { resolve, reject: resolve, timer: t });
-          proc.stdin.write(`${JSON.stringify({ id, op: 'shutdown' })}\n`);
-        }),
-        new Promise((resolve) => proc.once('close', resolve)),
-      ]);
+      await new Promise((resolve) => {
+        if (proc.exitCode !== null || proc.signalCode !== null) {
+          resolve();
+          return;
+        }
+        let done = false;
+        let timer = null;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          proc.removeListener?.('close', finish);
+          resolve();
+        };
+        timer = setTimeout(finish, 1500);
+        timer.unref?.();
+        proc.once('close', finish);
+        if (proc.stdin?.writable) {
+          try {
+            proc.stdin.write(`${JSON.stringify({ id, op: 'shutdown' })}\n`);
+          } catch {
+            finish();
+          }
+        } else {
+          finish();
+        }
+      });
     } catch { /* ignore */ }
     if (child === proc) {
       try { proc.kill('SIGTERM'); } catch { /* ignore */ }

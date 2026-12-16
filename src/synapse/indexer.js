@@ -24,6 +24,8 @@ export async function resolveSynapseRoots(config) {
     const mapper = SCOPE_TO_PATH[scope];
     if (!mapper) continue;
     const relativeRoot = mapper(config);
+    const nfcRoot = String(relativeRoot).normalize('NFC').replaceAll('\\', '/').replace(/^\/+|\/+$/gu, '');
+    if (nfcRoot === '20 첨부' || nfcRoot.startsWith('20 첨부/')) continue;
     const absoluteRoot = await resolveSafeVaultPath(config.vault_path, relativeRoot);
     try {
       const info = await lstat(absoluteRoot);
@@ -42,7 +44,9 @@ async function walkMarkdownFiles(vaultRoot, dir, prefix, out) {
   entries.sort((a, b) => a.name.localeCompare(b.name));
   for (const entry of entries) {
     if (entry.name.startsWith('.') || entry.isSymbolicLink()) continue;
-    const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+    const nfcName = entry.name.normalize('NFC');
+    if (nfcName === '20 첨부') continue;
+    const rel = prefix && prefix !== '.' ? `${prefix}/${entry.name}` : entry.name;
     const nfcRel = rel.normalize('NFC');
     if (nfcRel === '20 첨부' || nfcRel.startsWith('20 첨부/')) continue;
     const abs = path.join(dir, entry.name);

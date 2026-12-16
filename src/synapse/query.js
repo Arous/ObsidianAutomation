@@ -12,6 +12,10 @@ function codedError(code, detail) {
   return error;
 }
 
+function escapeLikeLiteral(value) {
+  return String(value).replace(/[\\%_]/gu, '\\$&');
+}
+
 export function resolveNoteRow(db, notePath) {
   const normalized = String(notePath ?? '')
     .normalize('NFC')
@@ -25,7 +29,9 @@ export function resolveNoteRow(db, notePath) {
 
   const base = path.posix.basename(normalized);
   const baseMd = base.endsWith('.md') ? base : `${base}.md`;
-  const matches = db.prepare('SELECT * FROM note WHERE path = ? OR path LIKE ?').all(baseMd, `%/${baseMd}`);
+  const matches = db
+    .prepare(`SELECT * FROM note WHERE path = ? OR path LIKE ? ESCAPE '\\'`)
+    .all(baseMd, `%/${escapeLikeLiteral(baseMd)}`);
   if (matches.length === 1) return matches[0];
   if (matches.length > 1) throw codedError('note_ambiguous', `${notePath} (${matches.length} matches)`);
   throw codedError('note_not_found', notePath);
@@ -189,7 +195,7 @@ function buildTrigramQueries(query) {
 }
 
 function likeEscape(token) {
-  return `%${token.toLowerCase().replace(/[\\%_]/gu, '\\$&')}%`;
+  return `%${escapeLikeLiteral(token.toLowerCase())}%`;
 }
 
 function shortClause(shortTokens, mode = 'AND') {

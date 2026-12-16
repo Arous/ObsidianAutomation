@@ -274,7 +274,12 @@ export function parseVaultNote(relativePath, rawText, {
 
   const headingMatch = /^#\s+(.+)$/mu.exec(body);
   const title = (headingMatch?.[1] ?? (typeof data.title === 'string' ? data.title : path.posix.basename(normalizedPath, '.md'))).trim();
-  const kind = data.paper_id ? 'paper' : data.github_stars != null ? 'repo' : 'other';
+  const rawGithubStars = data.github_stars;
+  const parsedGithubStars = rawGithubStars != null && typeof rawGithubStars !== 'boolean' && String(rawGithubStars).trim() !== ''
+    ? Number(rawGithubStars)
+    : Number.NaN;
+  const githubStars = Number.isInteger(parsedGithubStars) ? parsedGithubStars : null;
+  const kind = data.paper_id ? 'paper' : githubStars !== null ? 'repo' : 'other';
   const folded = foldPath(normalizedPath);
   const localOnly = data.local_only === true
     || data.local_only === 'true'
@@ -288,7 +293,6 @@ export function parseVaultNote(relativePath, rawText, {
   const classificationLocked = data.classification_locked === true || data.classification_locked === 'true';
   const paperId = data.paper_id != null ? String(data.paper_id).trim() : null;
   const codeUrl = typeof data.code === 'string' ? data.code.trim() : null;
-  const githubStars = Number.isInteger(Number(data.github_stars)) ? Number(data.github_stars) : null;
 
   const chunks = [];
   for (const sec of body.split(/(?:^|\r?\n)(?=## )/u)) {

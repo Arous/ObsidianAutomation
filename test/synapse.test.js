@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { spawn } from 'node:child_process';
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
@@ -20,6 +21,7 @@ import {
   openSynapseDb,
   parseVaultNote,
   quantizeInt8,
+  resolveNoteRow,
   searchSynapse,
   sectionRole,
   synapseStatus,
@@ -162,6 +164,13 @@ related_notes:
   ]);
   assert.deepEqual(parsed.bodyLinks, ['10 노트/에이전트/선행 노트']);
   assert.deepEqual(parsed.legacyRelated, ['10 노트/에이전트/연관 노트']);
+
+  const emptyStars = parseVaultNote('10 노트/plain.md', '---\ngithub_stars: ""\n---\n# Plain\n본문입니다.');
+  assert.equal(emptyStars.kind, 'other');
+  assert.equal(emptyStars.githubStars, null);
+  const nullStars = parseVaultNote('10 노트/plain2.md', '---\ntitle: Plain\n---\n# Plain\n본문입니다.');
+  assert.equal(nullStars.kind, 'other');
+  assert.equal(nullStars.githubStars, null);
 });
 
 test('external policy enforces L0, L1 allowlist, deny_paths, opt-out, and secret redaction', () => {
@@ -419,4 +428,95 @@ rl.on('line', (line) => {
   const qv = await client.embedQuery('hello');
   assert.equal(qv.length, 8);
   await client.close();
+});
+
+test('embed-client close awaits async worker disposal and exits with code 0 instead of SIGTERM', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'synapse-ipc-async-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const fakeWorker = path.join(dir, 'slow-dispose-worker.mjs');
+  await writeFile(fakeWorker, `
+import readline from 'node:readline';
+process.stdout.write(JSON.stringify({ ready: true, gpu: 'fake' }) + '\\n');
+const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+rl.on('line', (line) => {
+  const msg = JSON.parse(line);
+  if (msg.op === 'shutdown') {
+    process.stdout.write(JSON.stringify({ id: msg.id, ok: true }) + '\\n');
+    setTimeout(() => process.exit(0), 80);
+  } else if (msg.op === 'embed') {
+    const a = new Int8Array(8);
+    a[0] = 1;
+    process.stdout.write(JSON.stringify({ id: msg.id, ok: true, vectors: [Buffer.from(a.buffer).toString('base64')] }) + '\\n');
+  }
+});
+`);
+
+  let exitInfo = null;
+  const client = createEmbedClient({
+    runtimeDir: dir,
+    modelPath: dir,
+    workerScript: fakeWorker,
+    spawnImpl: (cmd, args, opts) => {
+      const proc = spawn(cmd, args, opts);
+      proc.once('close', (code, signal) => { exitInfo = { code, signal }; });
+      return proc;
+    },
+  });
+  await client.embedQuery('ping');
+  await client.close();
+  assert.deepEqual(exitInfo, { code: 0, signal: null });
+});
+
+test('resolveNoteRow escapes LIKE wildcards in basenames with underscores', () => {
+  const db = openSynapseDb(':memory:');
+  try {
+    const insert = db.prepare(`
+      INSERT INTO note(path, meta_hash, body_hash, title, kind, summary, indexed_at)
+      VALUES (?, 'm', 'b', ?, 'other', '요약', '2026-12-16T00:00:00Z')
+    `);
+    insert.run('10 노트/a_b.md', 'a_b');
+    insert.run('10 노트/axb.md', 'axb');
+    insert.run('10 노트/100%done.md', '100%done');
+    insert.run('10 노트/100xdone.md', '100xdone');
+
+    const hitUnderscore = resolveNoteRow(db, 'a_b.md');
+    assert.equal(hitUnderscore.path, '10 노트/a_b.md');
+    const hitPercent = resolveNoteRow(db, '100%done');
+    assert.equal(hitPercent.path, '10 노트/100%done.md');
+  } finally {
+    db.close();
+  }
+});
+
+test('indexer skips symlinks and 20 첨부/ directories', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'synapse-skip-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const vault = path.join(root, 'vault');
+  const outside = path.join(root, 'outside.md');
+  const state = path.join(root, 'state');
+  await mkdir(path.join(vault, '20 첨부'), { recursive: true });
+  await mkdir(path.join(vault, '10 노트', '20 첨부'), { recursive: true });
+  await mkdir(path.join(vault, '10 노트', 'sub'), { recursive: true });
+  await writeFile(outside, '# Outside\n외부 심볼릭 링크 대상 파일입니다.');
+  await writeFile(path.join(vault, '10 노트', 'real.md'), '# Real\n정상 노트 본문 내용입니다.');
+  await writeFile(path.join(vault, '20 첨부', 'root-ignored.md'), '# Root Attachment\n루트 첨부 폴더 노트입니다.');
+  await writeFile(path.join(vault, '10 노트', '20 첨부', 'ignored.md'), '# Attachment\n첨부 폴더 노트입니다.');
+  await symlink(outside, path.join(vault, '10 노트', 'sym-note.md'));
+  await symlink(path.join(vault, '10 노트', 'sub'), path.join(vault, '10 노트', 'sym-dir'));
+  await writeFile(path.join(vault, '10 노트', 'sub', 'nested.md'), '# Nested\n하위 폴더 정상 노트입니다.');
+
+  const cfg = defaultConfig({ home: root, stateRoot: state });
+  cfg.vault_path = vault;
+  const res = await indexVault({ config: cfg, stateRoot: state, noEmbed: true });
+  assert.equal(res.scanned, 2);
+
+  const db = openSynapseDb(path.join(state, 'synapse.db'), { readOnly: true });
+  try {
+    const paths = db.prepare('SELECT path FROM note ORDER BY path').all().map((r) => r.path);
+    assert.deepEqual(paths, ['10 노트/real.md', '10 노트/sub/nested.md']);
+  } finally {
+    db.close();
+  }
 });
