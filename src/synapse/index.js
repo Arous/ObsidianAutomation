@@ -2,8 +2,14 @@ import path from 'node:path';
 
 import { getDailyAppliedNoteCount, getSynapseActivity, recordSynapseRun } from './activity.js';
 import { createEmbedClient, formatDocumentInput, formatQueryInput } from './embed-client.js';
-import { IDEA_SIGNALS, discoverIdeas, listSynapseIdeas } from './ideas.js';
+import { IDEA_SIGNALS, discoverIdeas, discoverIdeasReadOnly, listSynapseIdeas } from './ideas.js';
 import { indexVault, resolveSynapseRoots } from './indexer.js';
+import {
+  MCP_PROTOCOL_VERSIONS,
+  SYNAPSE_MCP_TOOLS,
+  createSynapseMcpHandler,
+  serveSynapseMcp,
+} from './mcp.js';
 import {
   DEFAULT_JEV_CONCURRENCY,
   DEFAULT_JEV_TIMEOUT_MS,
@@ -60,8 +66,10 @@ export {
   JEV_PROMPT_VERSION,
   JEV_RELATIONS,
   JEV_V2_PREDICATE,
+  MCP_PROTOCOL_VERSIONS,
   PAPER_AXES,
   PAPER_STATUSES,
+  SYNAPSE_MCP_TOOLS,
   SYNAPSE_SCHEMA_VERSION,
   bufferToInt8,
   buildArxivQueryUrl,
@@ -71,7 +79,9 @@ export {
   computePairAuditHash,
   cosineInt8,
   createEmbedClient,
+  createSynapseMcpHandler,
   discoverIdeas,
+  discoverIdeasReadOnly,
   evaluateExternalPolicy,
   findRelatedNotes,
   formatDocumentInput,
@@ -102,6 +112,7 @@ export {
   resolveSynapseRoots,
   searchSynapse,
   sectionRole,
+  serveSynapseMcp,
   synapseStatus,
   triagePaper,
   watchPapers,
