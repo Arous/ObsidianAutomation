@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import http from 'node:http';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 import * as cli from '../src/cli.js';
 import { defaultConfig, loadConfig, saveConfig } from '../src/config.js';
@@ -12,6 +17,7 @@ import {
   PAPER_AXES,
   PAPER_STATUSES,
   buildArxivQueryUrl,
+  judgePairWithJev,
   listPapers,
   normalizePaperId,
   openSynapseDb,
@@ -692,4 +698,98 @@ test('CLI routes synapse ideas and synapse papers subcommands and rejects invali
   }), 0);
   assert.equal(JSON.parse(realOut.at(-1)).ideas_total, 0);
   assert.ok(dbPath);
+});
+
+test('standalone top-level await processes stay alive across sleep() in watchPapers and judgePairWithJev retries', async (t) => {
+  const { root, state, dbPath } = await createTempPapersEnv(t);
+  openSynapseDb(dbPath).close();
+
+  const cfgPath = path.join(root, 'config.json');
+  const cfg = defaultConfig();
+  cfg.synapse = {
+    ...cfg.synapse,
+    db_path: dbPath,
+    papers: {
+      ...cfg.synapse.papers,
+      axes: ['harness', 'self_eval'],
+      daily_candidates: 2,
+      max_results_per_axis: 2,
+    },
+  };
+  await writeFile(cfgPath, `${JSON.stringify(cfg)}\n`, 'utf8');
+
+  const synapseIndexUrl = pathToFileURL(path.resolve('src/synapse/index.js')).href;
+  const childCode = `
+    import assert from 'node:assert/strict';
+    import { readFileSync } from 'node:fs';
+    import { watchPapers, judgePairWithJev } from ${JSON.stringify(synapseIndexUrl)};
+
+    const cfg = JSON.parse(readFileSync(process.env.TEST_CFG_PATH, 'utf8'));
+    const atomXml = \`<?xml version="1.0" encoding="UTF-8"?>
+      <feed xmlns="http://www.w3.org/2005/Atom">
+        <entry>
+          <id>http://arxiv.org/abs/2612.99901v1</id>
+          <title>Agent Harness Sleep Verification</title>
+          <summary>Benchmarking coding agent harness self-improvement loops.</summary>
+          <published>2026-12-16T00:00:00Z</published>
+          <author><name>Alice</name></author>
+        </entry>
+      </feed>\`;
+
+    let jevCalls = 0;
+    globalThis.fetch = async (url) => {
+      if (String(url).startsWith('https://export.arxiv.org/')) {
+        return { ok: true, status: 200, text: async () => atomXml };
+      }
+      if (String(url).startsWith('https://apis.opengateway.ai/')) {
+        jevCalls += 1;
+        if (jevCalls === 1) return { ok: false, status: 500, text: async () => 'transient error' };
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify({
+            answers: [
+              { name: 'worth_linking', probability: 0.72 },
+              { name: 'relation', choice: 'complements' },
+            ],
+            usage: { input_tokens: 42 },
+          }),
+        };
+      }
+      throw new Error('unexpected url: ' + url);
+    };
+
+    const watchOut = await watchPapers({
+      config: cfg,
+      stateRoot: process.env.TEST_STATE_ROOT,
+      axis: 'all',
+    });
+    assert.equal(watchOut.fetched, 1);
+
+    const jevOut = await judgePairWithJev({
+      db: null,
+      noteA: { id: 1, path: '10 노트/a.md', title: 'A', summary: 'sa', body_hash: 'ha', local_only: 0 },
+      noteB: { id: 2, path: '10 노트/b.md', title: 'B', summary: 'sb', body_hash: 'hb', local_only: 0 },
+      config: cfg,
+      apiKey: 'dummy-test-key',
+      maxRetries: 1,
+      retryDelayMs: 60,
+    });
+    assert.equal(jevOut.ok, true);
+    assert.equal(jevOut.prob, 0.72);
+    assert.equal(jevCalls, 2);
+    console.log(JSON.stringify({ ok: true, jevCalls }));
+  `;
+
+  const { stdout, stderr } = await execFileAsync(
+    process.execPath,
+    ['--input-type=module', '-e', childCode],
+    {
+      env: { ...process.env, TEST_CFG_PATH: cfgPath, TEST_STATE_ROOT: state },
+      timeout: 15_000,
+    },
+  );
+  assert.equal(stderr, '');
+  const summary = JSON.parse(stdout.trim());
+  assert.deepEqual(summary, { ok: true, jevCalls: 2 });
 });
