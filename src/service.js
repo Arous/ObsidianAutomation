@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { cp, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { runCommand, stateRoot } from './config.js';
+import { loadConfig, runCommand, stateRoot } from './config.js';
 import { runDoctor } from './doctor.js';
 
 export const SERVICE_LABEL = 'com.obsidianautomation.worker';
@@ -17,8 +17,20 @@ class ServiceError extends Error {
   }
 }
 
-export function launchAgentPath({ home = homedir() } = {}) {
-  return path.join(home, 'Library', 'LaunchAgents', `${SERVICE_LABEL}.plist`);
+export async function workerServiceLabel({ config, stateRoot: root, home = homedir() } = {}) {
+  const resolveRoot = async (value) => realpath(path.resolve(value)).catch((error) => {
+    if (error.code === 'ENOENT') return path.resolve(value);
+    throw error;
+  });
+  if (!root || await resolveRoot(root) === await resolveRoot(stateRoot({ home }))) return SERVICE_LABEL;
+  const vault = await realpath(path.resolve(config.vault_path));
+  const hash = createHash('sha256').update(vault).digest('hex').slice(0, 8);
+  const slug = (config.vault_name ?? '').toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 24).replace(/-+$/u, '') || 'vault';
+  return `${SERVICE_LABEL}.${slug}-${hash}`;
+}
+
+export function launchAgentPath({ home = homedir(), serviceLabel = SERVICE_LABEL } = {}) {
+  return path.join(home, 'Library', 'LaunchAgents', `${serviceLabel}.plist`);
 }
 
 function xml(value) {
@@ -33,18 +45,31 @@ function serviceNotLoaded(error) {
   return /could not find service|service not found|no such process/iu.test(error?.stderr ?? '');
 }
 
-export function launchAgentPlist({ nodePath, cliPath, projectRoot, home = homedir() }) {
+async function assertAgentRoot({ home, serviceLabel, root }) {
+  if (serviceLabel === SERVICE_LABEL) return;
+  let content;
+  try {
+    content = await readFile(launchAgentPath({ home, serviceLabel }), 'utf8');
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw error;
+  }
+  const rootArgument = `<string>--config-root</string>\n    <string>${xml(path.resolve(root))}</string>`;
+  if (!content.includes(rootArgument)) throw new ServiceError('duplicate_vault_worker');
+}
+
+export function launchAgentPlist({ nodePath, cliPath, projectRoot, home = homedir(), serviceLabel = SERVICE_LABEL, stateRoot: root, vaultHash }) {
   // projectRoot doubles as the job's working directory; a runtime snapshot passes its own copy.
   return `<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
   <key>Label</key>
-  <string>${SERVICE_LABEL}</string>
+  <string>${serviceLabel}</string>${vaultHash ? `\n  <!-- vault-sha256:${vaultHash} -->` : ''}
   <key>ProgramArguments</key>
   <array>
     <string>${xml(nodePath)}</string>
-    <string>${xml(cliPath)}</string>
+    <string>${xml(cliPath)}</string>${root ? `\n    <string>--config-root</string>\n    <string>${xml(root)}</string>` : ''}
     <string>worker</string>
   </array>
   <key>WorkingDirectory</key>
@@ -157,6 +182,7 @@ export async function pruneRuntimes({ home = homedir(), keep = RUNTIME_KEEP, act
 export async function installService({
   config,
   home = homedir(),
+  stateRoot: root,
   nodePath = process.execPath,
   cliPath = null,
   projectRoot = fileURLToPath(new URL('..', import.meta.url)),
@@ -170,11 +196,37 @@ export async function installService({
   if (!diagnosis.ok) throw new ServiceError('doctor_failed', diagnosis);
   if (!config.activation_approved_at) throw new ServiceError('activation_not_approved');
 
+  const serviceLabel = await workerServiceLabel({ config, stateRoot: root, home });
+  const override = serviceLabel !== SERVICE_LABEL;
+  const plistPath = launchAgentPath({ home, serviceLabel });
+  const agentsDir = path.dirname(plistPath);
+  const existing = await readdir(agentsDir).catch((error) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  const otherAgents = existing.filter((name) => /^com\.obsidianautomation\.worker(?:\..+)?\.plist$/u.test(name) && name !== path.basename(plistPath));
+  let vaultHash;
+  if (override) {
+    const vault = await realpath(path.resolve(config.vault_path));
+    vaultHash = createHash('sha256').update(vault).digest('hex');
+    await assertAgentRoot({ home, serviceLabel, root });
+    for (const name of otherAgents) {
+      const content = await readFile(path.join(agentsDir, name), 'utf8');
+      if (content.includes(`<!-- vault-sha256:${vaultHash} -->`)) throw new ServiceError('duplicate_vault_worker');
+      if (name === `${SERVICE_LABEL}.plist`) {
+        const defaultConfig = await loadConfig({ home });
+        const defaultVault = await realpath(path.resolve(defaultConfig.vault_path)).catch((error) => {
+          if (error.code === 'ENOENT') return null;
+          throw error;
+        });
+        if (defaultVault === vault) throw new ServiceError('duplicate_vault_worker');
+      }
+    }
+  }
   const runtime = cliPath ? { cliPath, projectRoot } : await snapshot({ projectRoot, home });
-  const plistPath = launchAgentPath({ home });
-  await mkdir(path.dirname(plistPath), { recursive: true });
-  await mkdir(path.join(stateRoot({ home }), 'logs'), { recursive: true, mode: 0o700 });
-  await atomicWrite(plistPath, launchAgentPlist({ nodePath, cliPath: runtime.cliPath, projectRoot: runtime.projectRoot, home }));
+  await mkdir(agentsDir, { recursive: true });
+  await mkdir(path.join(stateRoot({ home, stateRoot: root }), 'logs'), { recursive: true, mode: 0o700 });
+  await atomicWrite(plistPath, launchAgentPlist({ nodePath, cliPath: runtime.cliPath, projectRoot: runtime.projectRoot, home, serviceLabel, stateRoot: override ? path.resolve(root) : undefined, vaultHash }));
   const target = `gui/${uid}`;
   // bootout can fail for reasons other than "not loaded" (macOS returns odd errno values),
   // and a half-torn-down job then refuses the first bootstrap. Retry the pair once so the
@@ -182,7 +234,7 @@ export async function installService({
   const load = async () => {
     // Keep going on any bootout failure: bootstrap below either replaces the job or
     // reports the real reason the new plist could not be loaded.
-    try { await run('launchctl', ['bootout', `${target}/${SERVICE_LABEL}`]); } catch { /* see above */ }
+    try { await run('launchctl', ['bootout', `${target}/${serviceLabel}`]); } catch { /* see above */ }
     await run('launchctl', ['bootstrap', target, plistPath]);
   };
   // launchd reports "Bootstrap failed: 5" both when the job failed to load and when it already
@@ -190,7 +242,7 @@ export async function installService({
   // the exit status alone.
   const registered = async () => {
     try {
-      const { stdout } = await run('launchctl', ['print', `gui/${uid}/${SERVICE_LABEL}`]);
+      const { stdout } = await run('launchctl', ['print', `gui/${uid}/${serviceLabel}`]);
       // A teardown can still report the previous job, so require the new program path as well.
       return typeof stdout === 'string' && stdout.includes(plistPath) && stdout.includes(runtime.cliPath);
     } catch { return false; }
@@ -202,7 +254,7 @@ export async function installService({
     try { await load(); } catch (error) { lastError = error; }
     await sleep(300 * 2 ** attempt);
     if (await registered()) {
-      await pruneRuntimes({ home, active: runtime.projectRoot }).catch(() => {});
+      if (!otherAgents.length) await pruneRuntimes({ home, active: runtime.projectRoot }).catch(() => {});
       return plistPath;
     }
   }
@@ -211,23 +263,29 @@ export async function installService({
 
 export async function uninstallService({
   home = homedir(),
+  config,
+  stateRoot: root,
   uid = process.getuid(),
   run = runCommand,
 } = {}) {
+  const serviceLabel = await workerServiceLabel({ config, stateRoot: root, home });
+  await assertAgentRoot({ home, serviceLabel, root });
   try {
-    await run('launchctl', ['bootout', `gui/${uid}/${SERVICE_LABEL}`]);
+    await run('launchctl', ['bootout', `gui/${uid}/${serviceLabel}`]);
   } catch (error) {
     if (!serviceNotLoaded(error)) throw error;
   }
-  await rm(launchAgentPath({ home }), { force: true });
+  await rm(launchAgentPath({ home, serviceLabel }), { force: true });
 }
 
-export async function serviceStatus({ uid = process.getuid(), run = runCommand } = {}) {
+export async function serviceStatus({ config, stateRoot: root, home = homedir(), uid = process.getuid(), run = runCommand } = {}) {
+  const serviceLabel = await workerServiceLabel({ config, stateRoot: root, home });
+  await assertAgentRoot({ home, serviceLabel, root });
   try {
-    await run('launchctl', ['print', `gui/${uid}/${SERVICE_LABEL}`]);
-    return { running: true, label: SERVICE_LABEL };
+    await run('launchctl', ['print', `gui/${uid}/${serviceLabel}`]);
+    return { running: true, label: serviceLabel };
   } catch (error) {
     if (!serviceNotLoaded(error)) throw error;
-    return { running: false, label: SERVICE_LABEL };
+    return { running: false, label: serviceLabel };
   }
 }

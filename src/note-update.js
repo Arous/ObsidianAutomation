@@ -18,7 +18,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { runCommand } from './config.js';
 import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
 import { resolveSafeVaultPath } from './paths.js';
-import { SERVICE_LABEL } from './service.js';
+import { SERVICE_LABEL, workerServiceLabel } from './service.js';
 import { applyTransaction } from './vault.js';
 import { isQueueablePublicSource, readPublicInput } from './public-input.js';
 import { defaultLockRoot, withQueueLedgerLock, withVaultLock } from './vault-lock.js';
@@ -312,9 +312,9 @@ export async function clearWorkerParticipant({
   }
 }
 
-export async function readWorkerService({ uid = process.getuid?.(), run = runCommand } = {}) {
+export async function readWorkerService({ uid = process.getuid?.(), run = runCommand, serviceLabel = SERVICE_LABEL } = {}) {
   try {
-    const { stdout } = await run('launchctl', ['print', `gui/${uid}/${SERVICE_LABEL}`], { timeoutMs: 10_000 });
+    const { stdout } = await run('launchctl', ['print', `gui/${uid}/${serviceLabel}`], { timeoutMs: 10_000 });
     const pid = /^\s*pid = (\d+)\s*$/mu.exec(stdout)?.[1];
     return { loaded: true, pid: pid ? Number(pid) : null };
   } catch (error) {
@@ -327,6 +327,10 @@ export async function readWorkerService({ uid = process.getuid?.(), run = runCom
 
 export async function checkWorkerActivation({
   vaultRoot,
+  config,
+  stateRoot,
+  home,
+  serviceLabel,
   service = readWorkerService,
   participant = readWorkerParticipant,
   now = Date.now(),
@@ -336,7 +340,8 @@ export async function checkWorkerActivation({
   maxTimeoutRetries = PROOF_TIMEOUT_RETRIES,
 }) {
   const canonical = await canonicalVaultRoot(vaultRoot);
-  const state = await service();
+  const label = serviceLabel ?? await workerServiceLabel({ config, stateRoot, home });
+  const state = await service({ serviceLabel: label });
   if (!state.loaded) return { active: false, canonical, pid: null };
   if (!Number.isInteger(state.pid) || state.pid <= 0) {
     fail('worker_state_unknown', 'launchd runs the worker without a readable pid');
@@ -995,13 +1000,14 @@ export async function runNoteUpdate({
   walk = walkNotes,
   apply = applyTransaction,
   activation = checkWorkerActivation,
+  home,
   lockRoot,
 }) {
   if (localOnly) {
     if (source !== undefined) fail('source_local_only_conflict');
     assertManagedPath(config, relativePath, { roots: [config.paths.inbox, config.paths.notes, config.paths.review, 'LORE'] });
     const planned = planUpdate({ originalText: expectedText, replacementText, relativePath, source, config, localOnly: true });
-    await activation({ vaultRoot: config.vault_path });
+    await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
     const validate = async () => {
       const current = (await noteText(config.vault_path, relativePath)).text;
       if (current !== expectedText) fail('stale_transaction', relativePath);
@@ -1013,7 +1019,7 @@ export async function runNoteUpdate({
   assertCanonicalSource(source);
   assertManagedPath(config, relativePath);
   const planned = planUpdate({ originalText: expectedText, replacementText, relativePath, source, config });
-  await activation({ vaultRoot: config.vault_path });
+  await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
 
   const text = await currentNoteText({ config, relativePath, source, walk });
   const priorCandidate = await readPublicInput({ config, stateRoot, relativePath });
@@ -1108,6 +1114,7 @@ export async function runNotePublish({
   walk = walkNotes,
   apply = applyTransaction,
   activation = checkWorkerActivation,
+  home,
   lockRoot,
 }) {
   if (localOnly) {
@@ -1118,7 +1125,7 @@ export async function runNotePublish({
     if (!allowLocalOnlyAuthorFrontmatter(config)) {
       for (const key of Object.keys(note.data)) if (automationField(key)) fail('automation_field_added', key);
     }
-    await activation({ vaultRoot: config.vault_path });
+    await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
     const { filePath } = await noteText(config.vault_path, relativePath).catch((error) => {
       if (error.code === 'target_missing') return { filePath: null };
       throw error;
@@ -1131,7 +1138,7 @@ export async function runNotePublish({
   assertCanonicalSource(source);
   assertManagedPath(config, relativePath, { roots: [config.paths.inbox] });
   planPublish({ replacementText, relativePath, source, config });
-  await activation({ vaultRoot: config.vault_path });
+  await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
 
   const { filePath } = await noteText(config.vault_path, relativePath).catch((error) => {
     if (error.code === 'target_missing') return { filePath: null };
@@ -1824,14 +1831,18 @@ export async function runNoteRequeue({
 
 export async function runNoteReviewRetry({
   config,
+  stateRoot,
+  home,
   relativePath,
   source,
   expectedText,
   walk = walkNotes,
+  activation = checkWorkerActivation,
 }) {
   assertCanonicalSource(source);
   assertManagedPath(config, relativePath);
   planReviewRetry({ text: expectedText, relativePath, source, config });
+  await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
   const text = await currentNoteText({ config, relativePath, source, walk });
   if (text !== expectedText) fail('stale_transaction', 'expected file does not match the note on disk');
   return { status: 'held', reason: 'review_retry_not_authorized', path: relativePath, source };

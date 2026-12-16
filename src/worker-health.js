@@ -473,6 +473,7 @@ async function aggregateLogsWindow(stateRoot, nowMs) {
 export async function inspectWorkerHealth({
   config,
   stateRoot,
+  home,
   lockRoot,
   now = () => new Date(),
   serviceCheck = checkWorkerActivation,
@@ -487,7 +488,7 @@ export async function inspectWorkerHealth({
   const activationApproved = Boolean(config.activation_approved_at);
   let service;
   try {
-    const activation = await serviceCheck({ vaultRoot: config.vault_path, now: nowMs });
+    const activation = await serviceCheck({ vaultRoot: config.vault_path, config, stateRoot, home, now: nowMs });
     if (activation?.active) {
       service = {
         activation_approved: activationApproved,

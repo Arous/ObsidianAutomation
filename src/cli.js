@@ -77,7 +77,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation inbox promote-plan --approve-draft <draft.json> --output <approved.json> [--json]
   obsidian-automation github-token <token>
   obsidian-automation run-once --dry-run [vault-relative-note.md]
-  obsidian-automation service install|uninstall|status
+  obsidian-automation service install|uninstall|status [--config-root <dir>]
   obsidian-automation restore list|<transaction-id>
   obsidian-automation subject apply --manifest <private-json> --sha256 <digest>
   obsidian-automation subject snapshot
@@ -418,9 +418,9 @@ export async function runCli(argv, {
     doctor: runDoctor,
     process: processNote,
     scan: scanPaths,
-    install: (config) => installService({ config, home }),
-    uninstall: () => uninstallService({ home }),
-    status: serviceStatus,
+    install: (config) => installService({ config, home, stateRoot: rootOverride }),
+    uninstall: async () => uninstallService({ home, stateRoot: rootOverride, config: rootOverride === undefined ? undefined : await d.load() }),
+    status: async () => serviceStatus({ home, stateRoot: rootOverride, config: rootOverride === undefined ? undefined : await d.load() }),
     listTransactions,
     restore: restoreTransaction,
     createWorker,
@@ -757,6 +757,7 @@ export async function runCli(argv, {
       const shared = {
         config,
         stateRoot,
+        home,
         relativePath: options['--path'],
         source: options['--source'],
         localOnly: options['--local-only'] === true,
@@ -844,10 +845,6 @@ export async function runCli(argv, {
       return result.status === 'applied' ? 0 : 1;
     }
     if (command === 'service') {
-      if (rootOverride !== undefined && ['install', 'uninstall'].includes(subcommand)) {
-        writeError('service install/uninstall refuses LaunchAgent mutation with --config-root');
-        return 2;
-      }
       if (subcommand === 'install') {
         const plistPath = await d.install(await d.loadRuntime());
         write(plistPath);
@@ -960,7 +957,7 @@ export async function runCli(argv, {
           return 2;
         }
         const config = await d.load();
-        const result = await d.inspectWorkerHealth({ config, stateRoot: d.stateRoot() });
+        const result = await d.inspectWorkerHealth({ config, stateRoot: d.stateRoot(), home });
         if (json) {
           write(JSON.stringify(result, null, 2));
         } else {
