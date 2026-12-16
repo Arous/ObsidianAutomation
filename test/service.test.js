@@ -38,12 +38,14 @@ test('override service install writes a scoped plist and refuses duplicate vault
   await mkdir(vault);
   const stateRoot = path.join(home, 'alternate state');
   const cfg = { ...config(), vault_name: 'Game Dev', vault_path: vault };
+  await mkdir(stateRoot);
+  await writeFile(path.join(stateRoot, 'config.json'), JSON.stringify(cfg));
   const label = await service.workerServiceLabel({ home, stateRoot, config: cfg });
   const expected = path.join(home, 'Library', 'LaunchAgents', `${label}.plist`);
   const calls = [];
   const run = async (command, args) => {
     calls.push(args);
-    return { stdout: `${expected}\n/cli`, stderr: '' };
+    return { stdout: args.at(-1) === `gui/${process.getuid()}` ? 'services = {\n}\n' : `${expected}\n/cli`, stderr: '' };
   };
   const plistPath = await service.installService({ config: cfg, home, stateRoot, cliPath: '/cli', projectRoot: '/project', doctor: async () => ({ ok: true }), sleep: async () => {}, run });
   assert.equal(plistPath, expected);
@@ -70,11 +72,12 @@ test('installs reject duplicate vaults in either direction and serialize competi
       await mkdir(vault);
       await mkdir(root);
       const cfg = { ...config(), vault_name: 'Vault', vault_path: vault };
+      await writeFile(path.join(root, 'config.json'), JSON.stringify(cfg));
       const defaultRoot = path.join(home, 'Library/Application Support/ObsidianAutomation');
       await mkdir(defaultRoot, { recursive: true });
       await writeFile(path.join(defaultRoot, 'config.json'), JSON.stringify(cfg));
       const opts = { config: cfg, home, cliPath: '/cli', projectRoot: '/project', doctor: async () => ({ ok: true }), sleep: async () => {} };
-      const run = async (_command, args) => ({ stdout: `${args.at(-1)}\n/cli`, stderr: '' });
+      const run = async (_command, args) => ({ stdout: args.at(-1) === `gui/${process.getuid()}` ? 'services = {\n}\n' : `${args.at(-1)}\n/cli`, stderr: '' });
       const install = (stateRoot) => service.installService({ ...opts, stateRoot, run: async (command, args) => {
         if (args[0] === 'print') {
           const label = args.at(-1).split('/').at(-1);
@@ -110,9 +113,10 @@ test('renamed vault and root aliases resolve the installed label for activation,
   await mkdir(root);
   await symlink(root, alias);
   const cfg = { ...config(), vault_name: 'Old', vault_path: vault };
+  await writeFile(path.join(root, 'config.json'), JSON.stringify(cfg));
   const label = await service.workerServiceLabel({ home, stateRoot: root, config: cfg });
   const plistPath = service.launchAgentPath({ home, serviceLabel: label });
-  const run = async (_command, args) => ({ stdout: `${plistPath}\n/cli`, stderr: '' });
+  const run = async (_command, args) => ({ stdout: args.at(-1) === `gui/${process.getuid()}` ? 'services = {\n}\n' : `${plistPath}\n/cli`, stderr: '' });
   await service.installService({ config: cfg, home, stateRoot: alias, cliPath: '/cli', projectRoot: '/project', doctor: async () => ({ ok: true }), sleep: async () => {}, run });
   const canonicalRoot = await import('node:fs/promises').then((fs) => fs.realpath(root));
   assert.ok((await readFile(plistPath, 'utf8')).includes(`<string>${canonicalRoot}</string>`));
@@ -169,16 +173,56 @@ test('orphaned loaded managed labels recover their vault identity or fail closed
   await writeFile(path.join(root, 'config.json'), JSON.stringify({ vault_path: vault }));
   const cfg = { vault_path: vault, vault_name: 'old' };
   const label = await service.workerServiceLabel({ home, stateRoot: root, config: cfg });
-  const run = async (_command, args) => ({ stdout: args.at(-1).endsWith(`/${label}`) ? `arguments = {\n\t--config-root\n\t${root}\n}` : `services = {\n\t${label} = {\n\t}\n}` });
+  const run = async (_command, args) => ({ stdout: args.at(-1).endsWith(`/${label}`) ? `arguments = {\n\t--config-root\n\t${root}\n}` : `services = {\n  0  0 \t${label}\n  70803 (jt) \tcom.apple.syncdefaultsd\n  0 - \tcom.apple.unmountassistant.useragent\n  0 (pe) \tcom.apple.contacts.donation-agent\n}\n` });
   await assert.rejects(service.serviceStatus({ home, stateRoot: root, config: cfg, run }), { code: 'worker_identity_unknown' });
   await assert.rejects(service.uninstallService({ home, stateRoot: root, config: cfg, run }), { code: 'worker_identity_unknown' });
   await assert.rejects(checkWorkerActivation({ vaultRoot: vault, home, stateRoot: root, config: cfg, run, service: async () => ({ loaded: false }) }), { code: 'worker_identity_unknown' });
   const unrelated = await service.serviceStatus({ home, stateRoot: path.join(home, 'other-state'), config: { ...cfg, vault_path: other }, run });
   assert.equal(unrelated.running, true);
-  const broken = async (_command, args) => ({ stdout: args.at(-1).endsWith(`/${label}`) ? 'arguments = {}' : `${label} = {` });
+  const broken = async (_command, args) => ({ stdout: args.at(-1).endsWith(`/${label}`) ? 'arguments = {}' : `services = {\n  0 0 \t${label}\n}\n` });
   await assert.rejects(service.serviceStatus({ home, stateRoot: root, config: cfg, run: broken }), (error) =>
     error.code === 'worker_identity_unknown' && error.message.includes(label) && /config-root/u.test(error.message)
       && error.message.includes(service.launchAgentPath({ home, serviceLabel: label })) && /launchctl bootout/u.test(error.message));
+});
+
+test('launchctl services table must be complete and parseable', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'service-table-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const vault = path.join(home, 'vault');
+  await mkdir(vault);
+  const config = { vault_path: vault };
+  await service.assertNoOrphanWorkers({ home, config, run: async () => ({ stdout: 'services = {\n}\n' }) });
+  for (const stdout of ['', 'services = {\n  0 0\tcom.example.job\n', 'services = {\n malformed row\n}\n', 'unknown format']) {
+    await assert.rejects(service.assertNoOrphanWorkers({ home, config, run: async () => ({ stdout }) }), { code: 'worker_identity_unknown' });
+  }
+});
+
+test('installed override identity must match its own config even for another vault', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'service-identity-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const vault = path.join(home, 'vault');
+  const other = path.join(home, 'other');
+  const root = path.join(home, 'state');
+  await mkdir(vault);
+  await mkdir(other);
+  await mkdir(root);
+  const cfg = { vault_name: 'Vault', vault_path: vault };
+  const label = await service.workerServiceLabel({ home, stateRoot: root, config: cfg });
+  const { createHash } = await import('node:crypto');
+  const hash = createHash('sha256').update(await import('node:fs/promises').then((fs) => fs.realpath(vault))).digest('hex');
+  const file = service.launchAgentPath({ home, serviceLabel: label });
+  await mkdir(path.dirname(file), { recursive: true });
+  const valid = service.launchAgentPlist({ nodePath: '/node', cliPath: '/cli', projectRoot: '/', serviceLabel: label, stateRoot: root, vaultHash: hash });
+  for (const [saved, content] of [
+    [{ vault_name: 'Other', vault_path: other }, valid],
+    [cfg, valid.replace(hash, `${hash.slice(0, 8)}${'f'.repeat(56)}`)],
+    [{ vault_name: 'Vault' }, valid],
+    [{ vault_path: vault }, valid],
+  ]) {
+    await writeFile(path.join(root, 'config.json'), JSON.stringify(saved));
+    await writeFile(file, content);
+    await assert.rejects(service.workerServiceLabel({ home, stateRoot: path.join(home, 'elsewhere'), config: { vault_name: 'Other', vault_path: other } }), { code: 'worker_identity_unknown' });
+  }
 });
 
 test('service installation is blocked when doctor has any failure', async () => {

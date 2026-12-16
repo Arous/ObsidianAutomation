@@ -58,7 +58,17 @@ export async function workerServiceLabel({ config, stateRoot: root, home = homed
     const metadata = /<!-- vault-sha256:([a-f0-9]{64}) -->/u.exec(content)?.[1];
     const declaredLabel = /<key>Label<\/key>\s*<string>([^<]+)<\/string>/u.exec(content)?.[1];
     if (!installedRoot || !metadata || !metadata.startsWith(labelHash) || declaredLabel !== name.slice(0, -6)) throw new ServiceError('worker_identity_unknown', `invalid managed plist ${name}`);
-    const matchesVault = metadata === hash;
+    let installedHash;
+    try {
+      const saved = JSON.parse(await readFile(path.join(installedRoot, 'config.json'), 'utf8'));
+      if (typeof saved.vault_name !== 'string' || !saved.vault_name.trim()
+        || typeof saved.vault_path !== 'string' || !path.isAbsolute(saved.vault_path)) throw new Error('missing vault identity');
+      installedHash = createHash('sha256').update(await realpath(saved.vault_path)).digest('hex');
+    } catch (error) {
+      throw new ServiceError('worker_identity_unknown', `invalid managed plist ${name}: ${error.message}`);
+    }
+    if (metadata !== installedHash) throw new ServiceError('worker_identity_unknown', `invalid managed plist ${name}: vault hash mismatch`);
+    const matchesVault = installedHash === hash;
     if (!isDefault && installedRoot === canonical) {
       if (!matchesVault) throw new ServiceError('worker_identity_unknown');
       matches.push(name.slice(0, -6));
@@ -78,7 +88,15 @@ export async function assertNoOrphanWorkers({ config, home = homedir(), uid = pr
   const vault = await realpath(path.resolve(config.vault_path));
   const files = new Set((await agentFiles(home)).map((name) => name.slice(0, -6)));
   const { stdout } = await run('launchctl', ['print', `gui/${uid}`], { timeoutMs: 10_000 });
-  const labels = new Set((stdout ?? '').match(/com\.obsidianautomation\.worker\.[a-z0-9]+(?:-[a-z0-9]+)*-[a-f0-9]{8}(?=\s*=)/gu) ?? []);
+  const table = typeof stdout === 'string' && /^[ \t]*services = \{[ \t]*\r?\n([\s\S]*?)^[ \t]*\}[ \t]*$/mu.exec(stdout);
+  if (!table) throw new ServiceError('worker_identity_unknown', 'cannot parse launchctl services table');
+  const labels = new Set();
+  for (const line of table[1].split('\n')) {
+    if (!line.trim()) continue;
+    const row = /^\s*\d+\s+(?:\d+|-|\([a-z]+\))\s+([^\s]+)\s*$/u.exec(line);
+    if (!row) throw new ServiceError('worker_identity_unknown', 'cannot parse launchctl services table row');
+    if (/^com\.obsidianautomation\.worker\.[a-z0-9]+(?:-[a-z0-9]+)*-[a-f0-9]{8}$/u.test(row[1])) labels.add(row[1]);
+  }
   for (const label of labels) {
     if (files.has(label)) continue;
     const recovery = `restore ${launchAgentPath({ home, serviceLabel: label })} or, after verifying the job, run launchctl bootout gui/${uid}/${label}`;

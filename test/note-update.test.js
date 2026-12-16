@@ -28,7 +28,7 @@ import { applyTransaction, listTransactions } from '../src/vault.js';
 import { scanPaths } from '../src/worker.js';
 
 const socketRoot = path.join(tmpdir(), 'participant-sockets');
-const checkWorkerActivation = (options) => checkWorkerActivationRaw({ run: async () => ({ stdout: '' }), ...options, socketRoot });
+const checkWorkerActivation = (options) => checkWorkerActivationRaw({ run: async () => ({ stdout: 'services = {\n}\n' }), ...options, socketRoot });
 const clearWorkerParticipant = (options) => clearWorkerParticipantRaw({ ...options, socketRoot });
 const participantSocketPath = (root, options) => participantSocketPathRaw(root, { ...options, socketRoot });
 const writeWorkerParticipant = (options) => writeWorkerParticipantRaw({ ...options, socketRoot });
