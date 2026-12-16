@@ -54,7 +54,7 @@ setup
 doctor
 worker --once
 run-once --dry-run [vault-relative-note.md]
-service install|uninstall|status
+service install|uninstall|status [--config-root <dir>]
 restore list|<transaction-id>
 subject snapshot
 subject stage-bases --directory <private-directory>
@@ -73,7 +73,7 @@ lock status [--vault <path>]
 lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
 ```
 
-모든 명령에서 `--config-root <dir>`를 지정하면 설정, 로그, 백업 및 transaction 상태를 해당 디렉터리에 둡니다. vault 잠금과 Keychain은 별도로 공유됩니다. `worker --once`는 인가된 후보를 한 번 순차 처리하고 종료합니다.
+`--config-root <dir>`를 지정하면 설정, 로그, 백업 및 transaction 상태를 해당 디렉터리에 둡니다. `service install`, `uninstall`, `status`도 해당 설정의 워커만 관리합니다. `setup`은 이 옵션을 허용하지 않습니다. vault 잠금과 Keychain은 별도로 공유됩니다. `worker --once`는 인가된 후보를 한 번 순차 처리하고 종료합니다.
 
 `service uninstall`은 LaunchAgent만 중지·삭제합니다. vault, 설정, Keychain, 로그와 백업은 보존합니다.
 
@@ -156,7 +156,7 @@ note review-retry --path "90 검토/기술.md" --source https://example.com/tech
 - `publish`는 `paths.inbox`에만 쓰고, 대상이 없을 때만 생성하며, 잠금 안에서 같은 `source` 노트가 없는지 다시 확인합니다. `created`가 필요하고 automation 소유 필드를 미리 채운 노트는 거부합니다. 첨부 파일 생성은 이 명령의 범위가 아니며, 기존 파일을 덮어쓰지 않는 생성 규칙을 따로 지켜야 합니다.
 - 게시·갱신 결과의 `classification_input`은 `queued`, `held`, `queue_failed` 중 하나입니다. `queued`는 공개 근거 검증 전의 후보 상태일 뿐 분류 완료가 아닙니다. 기존 수동 주제 필드가 있는 노트는 자동 덮어쓰지 않습니다.
 - `review-retry`는 적격성 및 기대 바이트를 확인한 뒤 `held`와 `review_retry_not_authorized`를 반환합니다. `classification_status`나 retry 횟수를 변경하지 않으며 기존 개인 본문을 공개 입력으로 승격하지 않습니다.
-- `--local-only` 게시와 갱신에는 `local_only: true`가 필요하며 공개 입력 후보를 생성하지 않습니다. 게시 경로는 수집함 또는 `LORE/`, 갱신 경로는 관리 폴더 또는 `LORE/`입니다. `note classify`는 잠긴 노트를 거부하고 taxonomy에 맞는 주제 필드만 변경합니다.
+- `--local-only` 게시와 갱신에는 `local_only: true`가 필요하며 공개 입력 후보를 생성하지 않습니다. 게시 경로는 수집함 또는 `LORE/`, 갱신 경로는 관리 폴더 또는 `LORE/`입니다. config에 `local_only_author_frontmatter: true`를 opt-in으로 설정하면 `--local-only` 게시·갱신에 한해 작성자 소유 frontmatter(`title`, `updated`, `tags`, 사용자 필드 등)의 사전 입력과 변경·추가·삭제를 허용합니다(`local_only: true`, `source`·`created` 불변, `diagrams`/임베드·BOM·크기 보호와 비-local-only 예약 필드 차단은 유지). `note classify`는 잠긴 노트를 거부하고 taxonomy에 맞는 주제 필드만 변경합니다.
 - 실패 코드에는 `stale_transaction`, `source_missing`, `source_ambiguous`, `source_moved`, `source_unverifiable`, `duplicate_source`, `destination_exists`, `automation_field_removed|changed|added`, `attachment_removed`, `attachment_unverifiable`, `bom_mismatch`, `retry_not_eligible`, `invalid_path`, `symlink_not_supported`, `lock_busy`, `lock_guard_busy`, `unprotected_writer`가 있습니다. 기존 노트의 BOM과 준비한 파일의 BOM이 다르면 갱신을 거부합니다.
 
 출처 검색은 관리 폴더 안의 심볼릭 링크를 따라가지 않고 작업을 중단합니다. YAML이 잘못된 노트는 단순한 한 줄짜리 최상위 속성에서 출처를 확실히 읽을 수 있을 때만 검색에 포함합니다. 복잡하거나 모호한 frontmatter는 `source_unverifiable`로 중단합니다. 기존 파일명은 검색할 수 있지만, 변경 대상 경로는 `resolveSafeVaultPath`의 제한을 통과해야 합니다.
@@ -181,7 +181,9 @@ obsidian-automation lock release [--vault <path>] --owner-none --confirm-process
 
 ### 워커 활성화 확인
 
-잠금은 새 코드를 로드한 프로세스만 참여시킵니다. note 명령은 `launchctl`에서 워커 pid를 읽고 `<lockRoot>/participants/<vault-hash>/<pid>.json`의 protocol 2 스탬프와 해당 프로세스의 로컬 Unix 소켓 challenge 응답을 확인합니다. 스탬프만 남은 종료 프로세스나 이전 프로토콜의 워커는 `unprotected_writer`로 거부합니다. 소켓은 같은 사용자만 접근하는 `/tmp/obsidian-automation-<uid>/` 아래에 생성됩니다. 실행 중인 워커를 재시작할 때는 진행 중인 작업이 끝나도록 정상 종료를 사용합니다. note 명령과 스킬은 서비스를 자동으로 재시작하지 않습니다. 서비스가 로드되지 않았을 때 별도로 실행 중인 구버전 프로세스는 탐지하지 못하므로 업그레이드할 때 중지해야 합니다.
+기본 설정의 LaunchAgent 라벨은 기존 `com.obsidianautomation.worker`를 유지합니다. 다른 `--config-root`는 vault 이름과 canonical vault 경로의 hash로 별도 라벨을 사용하므로 기본 워커가 다른 vault의 쓰기를 막지 않습니다. 같은 vault에 별도 워커가 중복 설치되면 거부합니다.
+
+잠금은 새 코드를 로드한 프로세스만 참여시킵니다. note 명령은 해당 설정의 `launchctl` 워커 pid를 읽고 `<lockRoot>/participants/<vault-hash>/<pid>.json`의 protocol 2 스탬프와 해당 프로세스의 로컬 Unix 소켓 challenge 응답을 확인합니다. 스탬프만 남은 종료 프로세스나 이전 프로토콜의 워커는 `unprotected_writer`로 거부합니다. 소켓은 같은 사용자만 접근하는 `/tmp/obsidian-automation-<uid>/` 아래에 생성됩니다. 실행 중인 워커를 재시작할 때는 진행 중인 작업이 끝나도록 정상 종료를 사용합니다. note 명령과 스킬은 서비스를 자동으로 재시작하지 않습니다. 서비스가 로드되지 않았을 때 별도로 실행 중인 구버전 프로세스는 탐지하지 못하므로 업그레이드할 때 중지해야 합니다.
 
 이 게이트는 게시·갱신과 review-retry에 적용됩니다. `note classify`, `subject apply`, `linked-notes apply`, `restore`는 같은 잠금에 참여하지만 워커 스탬프를 확인하지 않습니다.
 

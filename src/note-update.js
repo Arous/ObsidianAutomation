@@ -11,14 +11,14 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import net from 'node:net';
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { runCommand } from './config.js';
 import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
 import { resolveSafeVaultPath } from './paths.js';
-import { SERVICE_LABEL } from './service.js';
+import { assertNoOrphanWorkers, SERVICE_LABEL, workerServiceLabel } from './service.js';
 import { applyTransaction } from './vault.js';
 import { isQueueablePublicSource, readPublicInput } from './public-input.js';
 import { defaultLockRoot, withQueueLedgerLock, withVaultLock } from './vault-lock.js';
@@ -74,6 +74,7 @@ const fail = (code, detail) => {
 };
 
 const automationField = (key) => AUTOMATION_FIELDS.has(key) || key.startsWith('classification_');
+const allowLocalOnlyAuthorFrontmatter = (config) => config?.local_only_author_frontmatter === true;
 const has = (data, key) => Object.hasOwn(data, key);
 const within = (relativePath, root) => relativePath === root || relativePath.startsWith(`${root}/`);
 
@@ -311,9 +312,9 @@ export async function clearWorkerParticipant({
   }
 }
 
-export async function readWorkerService({ uid = process.getuid?.(), run = runCommand } = {}) {
+export async function readWorkerService({ uid = process.getuid?.(), run = runCommand, serviceLabel = SERVICE_LABEL } = {}) {
   try {
-    const { stdout } = await run('launchctl', ['print', `gui/${uid}/${SERVICE_LABEL}`], { timeoutMs: 10_000 });
+    const { stdout } = await run('launchctl', ['print', `gui/${uid}/${serviceLabel}`], { timeoutMs: 10_000 });
     const pid = /^\s*pid = (\d+)\s*$/mu.exec(stdout)?.[1];
     return { loaded: true, pid: pid ? Number(pid) : null };
   } catch (error) {
@@ -326,7 +327,12 @@ export async function readWorkerService({ uid = process.getuid?.(), run = runCom
 
 export async function checkWorkerActivation({
   vaultRoot,
+  config,
+  stateRoot,
+  home = homedir(),
+  serviceLabel,
   service = readWorkerService,
+  run = runCommand,
   participant = readWorkerParticipant,
   now = Date.now(),
   socketRoot,
@@ -335,25 +341,39 @@ export async function checkWorkerActivation({
   maxTimeoutRetries = PROOF_TIMEOUT_RETRIES,
 }) {
   const canonical = await canonicalVaultRoot(vaultRoot);
-  const state = await service();
-  if (!state.loaded) return { active: false, canonical, pid: null };
-  if (!Number.isInteger(state.pid) || state.pid <= 0) {
-    fail('worker_state_unknown', 'launchd runs the worker without a readable pid');
+  const label = serviceLabel ?? await workerServiceLabel({ config, stateRoot, home });
+  await assertNoOrphanWorkers({ config, home, run });
+  const labels = label === SERVICE_LABEL ? [label] : [label, SERVICE_LABEL];
+  let active = null;
+  for (const candidate of labels) {
+    const state = await service({ serviceLabel: candidate, run });
+    if (!state.loaded) continue;
+    let workerVault = canonical;
+    if (candidate === SERVICE_LABEL && label !== SERVICE_LABEL) {
+      try {
+        const saved = JSON.parse(await readFile(path.join(home, 'Library', 'Application Support', 'ObsidianAutomation', 'config.json'), 'utf8'));
+        if (typeof saved.vault_path === 'string' && path.isAbsolute(saved.vault_path)) workerVault = await realpath(saved.vault_path);
+      } catch { /* Unknown default identity must still pass proof for this vault. */ }
+    }
+    if (!Number.isInteger(state.pid) || state.pid <= 0) {
+      fail('worker_state_unknown', 'launchd runs the worker without a readable pid');
+    }
+    const stamp = await participant(workerVault, { pid: state.pid });
+    if (!stamp) fail('unprotected_writer', `worker pid ${state.pid} has no participation stamp`);
+    if (stamp.protocol !== PARTICIPANT_PROTOCOL) fail('unprotected_writer', `worker pid ${state.pid} uses protocol ${stamp.protocol}`);
+    if (stamp.pid !== state.pid) fail('unprotected_writer', `participation stamp names pid ${stamp.pid}, launchd runs ${state.pid}`);
+    if (stamp.vault !== workerVault) fail('unprotected_writer', `participation stamp names ${stamp.vault}, not ${workerVault}`);
+    const started = Date.parse(stamp.started_at);
+    if (!Number.isFinite(started)) fail('unprotected_writer', 'participation stamp has no valid start time');
+    if (started > now + 300_000) fail('unprotected_writer', 'participation stamp is in the future');
+    const proof = await verifyParticipationProof(workerVault, stamp, state.pid, socketRoot, {
+      probeTimeoutMs,
+      retryDelayMs,
+      maxTimeoutRetries,
+    });
+    if (workerVault === canonical) active = { active: true, canonical, pid: state.pid, proof };
   }
-  const stamp = await participant(canonical, { pid: state.pid });
-  if (!stamp) fail('unprotected_writer', `worker pid ${state.pid} has no participation stamp`);
-  if (stamp.protocol !== PARTICIPANT_PROTOCOL) fail('unprotected_writer', `worker pid ${state.pid} uses protocol ${stamp.protocol}`);
-  if (stamp.pid !== state.pid) fail('unprotected_writer', `participation stamp names pid ${stamp.pid}, launchd runs ${state.pid}`);
-  if (stamp.vault !== canonical) fail('unprotected_writer', `participation stamp names ${stamp.vault}, not ${canonical}`);
-  const started = Date.parse(stamp.started_at);
-  if (!Number.isFinite(started)) fail('unprotected_writer', 'participation stamp has no valid start time');
-  if (started > now + 300_000) fail('unprotected_writer', 'participation stamp is in the future');
-  const proof = await verifyParticipationProof(canonical, stamp, state.pid, socketRoot, {
-    probeTimeoutMs,
-    retryDelayMs,
-    maxTimeoutRetries,
-  });
-  return { active: true, canonical, pid: state.pid, proof };
+  return active ?? { active: false, canonical, pid: null };
 }
 
 // A stamp alone cannot prove the pid still runs the worker, because pids are reused.
@@ -895,15 +915,17 @@ export function planUpdate({ originalText, replacementText, relativePath, source
     fail('created_changed', relativePath);
   }
 
-  for (const [key, value] of Object.entries(original.data)) {
-    if (AROUS_RESEARCH_FIELDS.has(key)) continue;
-    if (!has(replacement.data, key)) fail(automationField(key) ? 'automation_field_removed' : 'field_removed', key);
-    if (!isDeepStrictEqual(replacement.data[key], value)) {
-      fail(automationField(key) ? 'automation_field_changed' : 'field_changed', key);
+  if (!(localOnly && allowLocalOnlyAuthorFrontmatter(config))) {
+    for (const [key, value] of Object.entries(original.data)) {
+      if (AROUS_RESEARCH_FIELDS.has(key)) continue;
+      if (!has(replacement.data, key)) fail(automationField(key) ? 'automation_field_removed' : 'field_removed', key);
+      if (!isDeepStrictEqual(replacement.data[key], value)) {
+        fail(automationField(key) ? 'automation_field_changed' : 'field_changed', key);
+      }
     }
-  }
-  for (const key of Object.keys(replacement.data)) {
-    if (!has(original.data, key) && automationField(key)) fail('automation_field_added', key);
+    for (const key of Object.keys(replacement.data)) {
+      if (!has(original.data, key) && automationField(key)) fail('automation_field_added', key);
+    }
   }
 
   checkDiagramSubset(original.data.diagrams, replacement.data.diagrams);
@@ -992,13 +1014,14 @@ export async function runNoteUpdate({
   walk = walkNotes,
   apply = applyTransaction,
   activation = checkWorkerActivation,
+  home,
   lockRoot,
 }) {
   if (localOnly) {
     if (source !== undefined) fail('source_local_only_conflict');
     assertManagedPath(config, relativePath, { roots: [config.paths.inbox, config.paths.notes, config.paths.review, 'LORE'] });
     const planned = planUpdate({ originalText: expectedText, replacementText, relativePath, source, config, localOnly: true });
-    await activation({ vaultRoot: config.vault_path });
+    await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
     const validate = async () => {
       const current = (await noteText(config.vault_path, relativePath)).text;
       if (current !== expectedText) fail('stale_transaction', relativePath);
@@ -1010,7 +1033,7 @@ export async function runNoteUpdate({
   assertCanonicalSource(source);
   assertManagedPath(config, relativePath);
   const planned = planUpdate({ originalText: expectedText, replacementText, relativePath, source, config });
-  await activation({ vaultRoot: config.vault_path });
+  await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
 
   const text = await currentNoteText({ config, relativePath, source, walk });
   const priorCandidate = await readPublicInput({ config, stateRoot, relativePath });
@@ -1105,6 +1128,7 @@ export async function runNotePublish({
   walk = walkNotes,
   apply = applyTransaction,
   activation = checkWorkerActivation,
+  home,
   lockRoot,
 }) {
   if (localOnly) {
@@ -1112,8 +1136,10 @@ export async function runNotePublish({
     assertManagedPath(config, relativePath, { roots: [config.paths.inbox, 'LORE'] });
     const note = validateNote(replacementText, { maxBytes: config.max_note_bytes });
     if (note.data.local_only !== true) fail('local_only_required', relativePath);
-    for (const key of Object.keys(note.data)) if (automationField(key)) fail('automation_field_added', key);
-    await activation({ vaultRoot: config.vault_path });
+    if (!allowLocalOnlyAuthorFrontmatter(config)) {
+      for (const key of Object.keys(note.data)) if (automationField(key)) fail('automation_field_added', key);
+    }
+    await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
     const { filePath } = await noteText(config.vault_path, relativePath).catch((error) => {
       if (error.code === 'target_missing') return { filePath: null };
       throw error;
@@ -1126,7 +1152,7 @@ export async function runNotePublish({
   assertCanonicalSource(source);
   assertManagedPath(config, relativePath, { roots: [config.paths.inbox] });
   planPublish({ replacementText, relativePath, source, config });
-  await activation({ vaultRoot: config.vault_path });
+  await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
 
   const { filePath } = await noteText(config.vault_path, relativePath).catch((error) => {
     if (error.code === 'target_missing') return { filePath: null };
@@ -1819,14 +1845,18 @@ export async function runNoteRequeue({
 
 export async function runNoteReviewRetry({
   config,
+  stateRoot,
+  home,
   relativePath,
   source,
   expectedText,
   walk = walkNotes,
+  activation = checkWorkerActivation,
 }) {
   assertCanonicalSource(source);
   assertManagedPath(config, relativePath);
   planReviewRetry({ text: expectedText, relativePath, source, config });
+  await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
   const text = await currentNoteText({ config, relativePath, source, walk });
   if (text !== expectedText) fail('stale_transaction', 'expected file does not match the note on disk');
   return { status: 'held', reason: 'review_retry_not_authorized', path: relativePath, source };

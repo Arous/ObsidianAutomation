@@ -21,6 +21,7 @@ test('config is private, merges defaults, and never persists provider keys', asy
   const loaded = await configModule.loadConfig({ home });
   assert.equal(loaded.scan_interval_minutes, 30);
   assert.equal(loaded.stability_seconds, 2);
+  assert.equal(loaded.local_only_author_frontmatter, false);
 });
 
 test('long OpenAI keys reach the native Keychain writer whole and never enter argv', async () => {

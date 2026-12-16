@@ -4,6 +4,24 @@ import assert from 'node:assert/strict';
 import { defaultConfig } from '../src/config.js';
 import * as cli from '../src/cli.js';
 
+test('service subcommands accept config-root while setup still refuses it', async () => {
+  for (const subcommand of ['install', 'status', 'uninstall']) {
+    const calls = [];
+    const code = await cli.runCli(['service', subcommand, '--config-root', '/tmp/alternate'], {
+      home: '/tmp/home', write: () => {}, writeError: () => {},
+      deps: {
+        loadRuntime: async () => ({}), load: async () => ({}),
+        install: async () => { calls.push('install'); return '/plist'; },
+        uninstall: async () => { calls.push('uninstall'); },
+        status: async () => { calls.push('status'); return {}; },
+      },
+    });
+    assert.equal(code, 0, subcommand);
+    assert.deepEqual(calls, [subcommand]);
+  }
+  assert.equal(await cli.runCli(['setup', '--config-root', '/tmp/alternate'], { writeError: () => {} }), 2);
+});
+
 
 test('setup enforces doctor, selected-note dry-run, approval, then service installation', async () => {
   const home = '/Users/test';
