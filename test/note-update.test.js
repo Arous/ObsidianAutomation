@@ -17,6 +17,7 @@ import {
   participantSocketPath as participantSocketPathRaw,
   readNoteFile,
   readWorkerParticipant,
+  runNoteClassify,
   runNotePublish,
   runNoteRequeue,
   runNoteReviewRetry,
@@ -134,6 +135,39 @@ const errorCode = async (promise) => {
   }
   return null;
 };
+
+test('classify accepts local LORE concepts and keeps path protections', async (t) => {
+  const space = await workspace(t);
+  const relativePath = 'LORE/concepts/기술.md';
+  const body = '## 개념\n본문 ![[diagram.svg]]\n';
+  const original = `---\nlocal_only: true\ngenerated_by: arous-obsidian\nconcept_kind: principle\ndiagrams:\n  - diagram.svg\n---\n${body}`;
+  await space.write(relativePath, original);
+  const options = {
+    config: space.config, stateRoot: space.stateRoot, apply: space.apply,
+    primaryTopic: '개발 워크플로', secondaryTopics: ['에이전트 실행·관리'], resourceForm: null,
+  };
+  const result = await runNoteClassify({ ...options, relativePath });
+  assert.equal(result.status, 'classified');
+  const note = parseNote(await readFile(space.file(relativePath), 'utf8'));
+  assert.equal(note.body, body);
+  assert.deepEqual(note.data, {
+    local_only: true,
+    generated_by: 'arous-obsidian',
+    concept_kind: 'principle',
+    diagrams: ['diagram.svg'],
+    primary_topic: '개발 워크플로',
+    secondary_topics: ['에이전트 실행·관리'],
+    resource_form: null,
+    taxonomy_version: 'subject-v2',
+  });
+
+  await assert.rejects(runNoteClassify({ ...options, relativePath: 'scratch/기술.md' }), { code: 'path_outside_managed_roots' });
+  for (const invalid of ['LORE/../scratch/기술.md', '/LORE/기술.md', 'LORE/기술.txt']) {
+    await assert.rejects(runNoteClassify({ ...options, relativePath: invalid }), { code: 'invalid_path' });
+  }
+  await symlink(space.file('LORE/concepts'), space.file('LORE/link'));
+  await assert.rejects(runNoteClassify({ ...options, relativePath: 'LORE/link/기술.md' }), { code: 'symlink_not_supported' });
+});
 
 test('update writes the whole replacement when the source matches exactly one note', async (t) => {
   const space = await workspace(t);
@@ -1628,4 +1662,68 @@ test('CLI --config-root loads local_only_author_frontmatter from config.json', a
   assert.equal(updatedJson.local_only, true);
   assert.equal(updatedJson.classification_input, 'local_only');
   assert.equal(await readFile(space.file('00 수집함/design.md'), 'utf8'), next);
+});
+
+test('synapse_links and synapse_checked are protected automation fields', async (t) => {
+  const space = await workspace(t);
+  for (const extra of ['synapse_links: ["[[10 노트/대상]]"]\n', 'synapse_checked: 2026-12-16\n']) {
+    assert.equal(await errorCode(runNotePublish({
+      config: space.config,
+      stateRoot: space.stateRoot,
+      relativePath: '00 수집함/synapse-check.md',
+      source: SOURCE,
+      replacementText: noteText({ extra }),
+      apply: space.apply,
+      activation: space.activation,
+    })), 'automation_field_added');
+  }
+
+  const original = noteText({
+    extra: 'synapse_links:\n  - "[[10 노트/대상]]"\nsynapse_checked: 2026-12-16\n',
+  });
+  await space.write('10 노트/기술.md', original);
+
+  const preserved = noteText({
+    extra: 'synapse_links:\n  - "[[10 노트/대상]]"\nsynapse_checked: 2026-12-16\n',
+    body: '갱신 본문\n',
+  });
+  const okResult = await runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    source: SOURCE,
+    expectedText: original,
+    replacementText: preserved,
+    apply: space.apply,
+    activation: space.activation,
+  });
+  assert.equal(okResult.status, 'updated');
+
+  const changedLinks = noteText({
+    extra: 'synapse_links:\n  - "[[10 노트/다른]]"\nsynapse_checked: 2026-12-16\n',
+  });
+  assert.equal(await errorCode(runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    source: SOURCE,
+    expectedText: preserved,
+    replacementText: changedLinks,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'automation_field_changed');
+
+  const removedChecked = noteText({
+    extra: 'synapse_links:\n  - "[[10 노트/대상]]"\n',
+  });
+  assert.equal(await errorCode(runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    source: SOURCE,
+    expectedText: preserved,
+    replacementText: removedChecked,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'automation_field_removed');
 });

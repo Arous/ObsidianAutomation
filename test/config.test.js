@@ -71,3 +71,20 @@ test('non-interactive commands are killed after their timeout', async () => {
     { timeoutMs: 20 },
   ), { code: 'command_timeout' });
 });
+
+test('synapse defaults fail closed at L0 and merging L1 preserves sibling settings', async () => {
+  const home = await mkdtemp(path.join(tmpdir(), 'obsidian-synapse-cfg-'));
+  const defaults = configModule.defaultConfig({ home });
+  assert.equal(defaults.synapse.external_judge.local_only_tier, 'L0');
+  assert.deepEqual(defaults.synapse.external_judge.deny_paths, ['LORE/', '90 검토/', 'Second Brain/']);
+  assert.equal(defaults.synapse.external_judge.max_summary_chars, 420);
+
+  await configModule.saveConfig({
+    synapse: { external_judge: { local_only_tier: 'L1' } },
+  }, { home });
+  const loaded = await configModule.loadConfig({ home });
+  assert.equal(loaded.synapse.external_judge.local_only_tier, 'L1');
+  assert.deepEqual(loaded.synapse.external_judge.deny_paths, ['LORE/', '90 검토/', 'Second Brain/']);
+  assert.equal(loaded.synapse.external_judge.max_summary_chars, 420);
+  assert.equal(loaded.synapse.embedder.dim, 768);
+});

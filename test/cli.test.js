@@ -202,3 +202,62 @@ test('retired legacy migration commands cannot access configuration or modify th
   }
   assert.equal(loads, 0);
 });
+
+test('synapse subcommands route arguments and reject invalid flags', async () => {
+  const calls = [];
+  const out = [];
+  const deps = {
+    load: async () => defaultConfig({ home: '/Users/test' }),
+    stateRoot: () => '/state',
+    synapseIndex: async (req) => {
+      calls.push(['index', req.full, req.noEmbed]);
+      return { scanned: 3, indexed: 2, skipped: 1, removed: 0, chunks_total: 6, chunks_embedded: 4, embed_mode: 'none', duration_ms: 5, db_bytes: 4096 };
+    },
+    synapseRelated: (req) => {
+      calls.push(['related', req.notePath, req.k, req.explain]);
+      return {
+        note: { path: req.notePath },
+        mode: 'hybrid_vector',
+        candidates: [{ path: '10 노트/b.md', score: 0.72, cos: 0.72, external_policy: { tier: 'public', allowed: true, reason: 'both_public' } }],
+        duplicates: [],
+      };
+    },
+    synapseSearch: async (req) => {
+      calls.push(['search', req.query, req.k, req.noEmbed]);
+      return { query: req.query, mode: 'fts5', results: [{ score: 0.016, path: '10 노트/a.md', section: '개요' }] };
+    },
+    synapseStatus: () => {
+      calls.push(['status']);
+      return { db_exists: true, counts: { notes_total: 3, chunks_total: 6 }, external_judge: { local_only_tier: 'L0' } };
+    },
+  };
+
+  assert.equal(await cli.runCli(['synapse', 'index', '--full', '--no-embed', '--json'], { deps, write: (s) => out.push(s), writeError: () => {} }), 0);
+  assert.equal(await cli.runCli(['synapse', 'related', '10 노트/a.md', '--k', '5', '--explain', '--json'], { deps, write: (s) => out.push(s), writeError: () => {} }), 0);
+  assert.equal(await cli.runCli(['synapse', 'search', '--query', '과신 탐지', '--k', '3', '--no-embed', '--json'], { deps, write: (s) => out.push(s), writeError: () => {} }), 0);
+  assert.equal(await cli.runCli(['synapse', 'status'], { deps, write: (s) => out.push(s), writeError: () => {} }), 0);
+
+  assert.deepEqual(calls, [
+    ['index', true, true],
+    ['related', '10 노트/a.md', 5, true],
+    ['search', '과신 탐지', 3, true],
+    ['status'],
+  ]);
+  assert.equal(JSON.parse(out[0]).scanned, 3);
+  assert.equal(JSON.parse(out[1]).candidates[0].path, '10 노트/b.md');
+  assert.equal(JSON.parse(out[2]).results[0].path, '10 노트/a.md');
+  assert.match(out[3], /synapse_status db_exists=true/u);
+
+  for (const bad of [
+    ['synapse'],
+    ['synapse', 'unknown'],
+    ['synapse', 'index', '--bad'],
+    ['synapse', 'related'],
+    ['synapse', 'related', 'a.md', '--k', '0'],
+    ['synapse', 'search'],
+    ['synapse', 'search', '--query', ''],
+    ['synapse', 'status', '--bogus'],
+  ]) {
+    assert.equal(await cli.runCli(bad, { deps, write: () => {}, writeError: () => {} }), 2, bad.join(' '));
+  }
+});

@@ -56,7 +56,8 @@ const AROUS_RESEARCH_FIELDS = new Set([
 const AUTOMATION_FIELDS = new Set([
   'title', 'summary', 'note_type', 'primary_domain', 'domains', 'topics', 'tags', 'entities',
   'primary_topic', 'secondary_topics', 'resource_form', 'taxonomy_version',
-  'platforms', 'deployment', 'license', 'maturity', 'verdict', 'related_notes', 'updated',
+  'platforms', 'deployment', 'license', 'maturity', 'verdict', 'related_notes',
+  'synapse_links', 'synapse_checked', 'updated',
   'classified_at', 'content_hash',
 ]);
 
@@ -1233,7 +1234,7 @@ export async function runNotePublish({
 }
 
 export async function runNoteClassify({ config, stateRoot, relativePath, primaryTopic, secondaryTopics = [], resourceForm = null, apply = applyTransaction }) {
-  assertManagedPath(config, relativePath);
+  assertManagedPath(config, relativePath, { roots: [config.paths.inbox, config.paths.notes, config.paths.review, 'LORE'] });
   const taxonomy = await loadTaxonomy();
   const { summary, ...classification } = normalizeClassification({
     primary_topic: primaryTopic, secondary_topics: secondaryTopics, resource_form: resourceForm,
