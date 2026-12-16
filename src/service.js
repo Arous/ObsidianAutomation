@@ -17,16 +17,55 @@ class ServiceError extends Error {
   }
 }
 
-export async function workerServiceLabel({ config, stateRoot: root, home = homedir() } = {}) {
-  const resolveRoot = async (value) => realpath(path.resolve(value)).catch((error) => {
+async function canonicalRoot(value) {
+  return realpath(path.resolve(value)).catch((error) => {
     if (error.code === 'ENOENT') return path.resolve(value);
     throw error;
   });
-  if (!root || await resolveRoot(root) === await resolveRoot(stateRoot({ home }))) return SERVICE_LABEL;
+}
+
+async function agentFiles(home) {
+  const dir = path.dirname(launchAgentPath({ home }));
+  const names = await readdir(dir).catch((error) => {
+    if (error.code === 'ENOENT') return [];
+    throw error;
+  });
+  return names.filter((name) => /^com\.obsidianautomation\.worker(?:\..+)?\.plist$/u.test(name));
+}
+
+function unxml(value) {
+  return value.replaceAll('&quot;', '"').replaceAll('&gt;', '>').replaceAll('&lt;', '<').replaceAll('&amp;', '&');
+}
+
+async function plistRoot(content) {
+  const match = /<string>--config-root<\/string>\s*<string>([^<]*)<\/string>/u.exec(content);
+  return match ? canonicalRoot(unxml(match[1])) : null;
+}
+
+export async function workerServiceLabel({ config, stateRoot: root, home = homedir() } = {}) {
+  const isDefault = !root || await canonicalRoot(root) === await canonicalRoot(stateRoot({ home }));
+  if (isDefault && !config?.vault_path) return SERVICE_LABEL;
   const vault = await realpath(path.resolve(config.vault_path));
-  const hash = createHash('sha256').update(vault).digest('hex').slice(0, 8);
+  const hash = createHash('sha256').update(vault).digest('hex');
+  const canonical = isDefault ? await canonicalRoot(stateRoot({ home })) : await canonicalRoot(root);
+  const matches = [];
+  for (const name of await agentFiles(home)) {
+    if (name === `${SERVICE_LABEL}.plist`) continue;
+    const content = await readFile(path.join(home, 'Library', 'LaunchAgents', name), 'utf8');
+    const installedRoot = await plistRoot(content);
+    const matchesVault = content.includes(`<!-- vault-sha256:${hash} -->`) || name.endsWith(`-${hash.slice(0, 8)}.plist`);
+    if (!isDefault && installedRoot === canonical) {
+      if (!matchesVault) throw new ServiceError('worker_identity_unknown');
+      matches.push(name.slice(0, -6));
+    } else if (matchesVault) {
+      throw new ServiceError('duplicate_vault_worker');
+    }
+  }
+  if (isDefault) return SERVICE_LABEL;
+  if (matches.length > 1) throw new ServiceError('worker_identity_unknown');
+  if (matches.length === 1) return matches[0];
   const slug = (config.vault_name ?? '').toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 24).replace(/-+$/u, '') || 'vault';
-  return `${SERVICE_LABEL}.${slug}-${hash}`;
+  return `${SERVICE_LABEL}.${slug}-${hash.slice(0, 8)}`;
 }
 
 export function launchAgentPath({ home = homedir(), serviceLabel = SERVICE_LABEL } = {}) {
@@ -54,8 +93,7 @@ async function assertAgentRoot({ home, serviceLabel, root }) {
     if (error.code === 'ENOENT') return;
     throw error;
   }
-  const rootArgument = `<string>--config-root</string>\n    <string>${xml(path.resolve(root))}</string>`;
-  if (!content.includes(rootArgument)) throw new ServiceError('duplicate_vault_worker');
+  if (await plistRoot(content) !== await canonicalRoot(root)) throw new ServiceError('duplicate_vault_worker');
 }
 
 export function launchAgentPlist({ nodePath, cliPath, projectRoot, home = homedir(), serviceLabel = SERVICE_LABEL, stateRoot: root, vaultHash }) {
@@ -196,37 +234,42 @@ export async function installService({
   if (!diagnosis.ok) throw new ServiceError('doctor_failed', diagnosis);
   if (!config.activation_approved_at) throw new ServiceError('activation_not_approved');
 
+  const agentsDir = path.dirname(launchAgentPath({ home }));
+  await mkdir(agentsDir, { recursive: true });
+  const lock = path.join(agentsDir, '.obsidianautomation-install.lock');
+  let locked = false;
+  for (let attempt = 0; attempt < 500; attempt += 1) {
+    try { await mkdir(lock); locked = true; break; }
+    catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  }
+  if (!locked) throw new ServiceError('service_install_locked');
+  try {
   const serviceLabel = await workerServiceLabel({ config, stateRoot: root, home });
   const override = serviceLabel !== SERVICE_LABEL;
   const plistPath = launchAgentPath({ home, serviceLabel });
-  const agentsDir = path.dirname(plistPath);
-  const existing = await readdir(agentsDir).catch((error) => {
-    if (error.code === 'ENOENT') return [];
-    throw error;
-  });
-  const otherAgents = existing.filter((name) => /^com\.obsidianautomation\.worker(?:\..+)?\.plist$/u.test(name) && name !== path.basename(plistPath));
-  let vaultHash;
-  if (override) {
-    const vault = await realpath(path.resolve(config.vault_path));
-    vaultHash = createHash('sha256').update(vault).digest('hex');
-    await assertAgentRoot({ home, serviceLabel, root });
-    for (const name of otherAgents) {
-      const content = await readFile(path.join(agentsDir, name), 'utf8');
-      if (content.includes(`<!-- vault-sha256:${vaultHash} -->`)) throw new ServiceError('duplicate_vault_worker');
-      if (name === `${SERVICE_LABEL}.plist`) {
-        const defaultConfig = await loadConfig({ home });
-        const defaultVault = await realpath(path.resolve(defaultConfig.vault_path)).catch((error) => {
-          if (error.code === 'ENOENT') return null;
-          throw error;
-        });
-        if (defaultVault === vault) throw new ServiceError('duplicate_vault_worker');
-      }
+  const otherAgents = (await agentFiles(home)).filter((name) => name !== path.basename(plistPath));
+  const vault = config.vault_path ? await realpath(path.resolve(config.vault_path)) : null;
+  const vaultHash = vault ? createHash('sha256').update(vault).digest('hex') : undefined;
+  if (override) await assertAgentRoot({ home, serviceLabel, root });
+  for (const name of otherAgents) {
+    const content = await readFile(path.join(agentsDir, name), 'utf8');
+    if (vaultHash && (content.includes(`<!-- vault-sha256:${vaultHash} -->`) || name.endsWith(`-${vaultHash.slice(0, 8)}.plist`))) throw new ServiceError('duplicate_vault_worker');
+    if (override && name === `${SERVICE_LABEL}.plist`) {
+      const defaultConfig = await loadConfig({ home });
+      const defaultVault = await realpath(path.resolve(defaultConfig.vault_path)).catch((error) => {
+        if (error.code === 'ENOENT') return null;
+        throw error;
+      });
+      if (defaultVault === vault) throw new ServiceError('duplicate_vault_worker');
     }
   }
   const runtime = cliPath ? { cliPath, projectRoot } : await snapshot({ projectRoot, home });
   await mkdir(agentsDir, { recursive: true });
   await mkdir(path.join(stateRoot({ home, stateRoot: root }), 'logs'), { recursive: true, mode: 0o700 });
-  await atomicWrite(plistPath, launchAgentPlist({ nodePath, cliPath: runtime.cliPath, projectRoot: runtime.projectRoot, home, serviceLabel, stateRoot: override ? path.resolve(root) : undefined, vaultHash }));
+  await atomicWrite(plistPath, launchAgentPlist({ nodePath, cliPath: runtime.cliPath, projectRoot: runtime.projectRoot, home, serviceLabel, stateRoot: override ? await canonicalRoot(root) : undefined, vaultHash }));
   const target = `gui/${uid}`;
   // bootout can fail for reasons other than "not loaded" (macOS returns odd errno values),
   // and a half-torn-down job then refuses the first bootstrap. Retry the pair once so the
@@ -259,6 +302,9 @@ export async function installService({
     }
   }
   throw lastError ?? new ServiceError('service_not_registered');
+  } finally {
+    await rm(lock, { recursive: true, force: true });
+  }
 }
 
 export async function uninstallService({

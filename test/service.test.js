@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import * as service from '../src/service.js';
+import { checkWorkerActivation } from '../src/note-update.js';
 
 function config() {
   return { activation_approved_at: '2026-08-21T00:00:00.000Z' };
@@ -56,6 +57,73 @@ test('override service install writes a scoped plist and refuses duplicate vault
   await assert.rejects(service.installService({ config: { ...cfg, vault_name: 'Other' }, home, stateRoot: path.join(home, 'other-state'), cliPath: '/cli', doctor: async () => ({ ok: true }), run }), { code: 'duplicate_vault_worker' });
   assert.equal((await service.serviceStatus({ config: cfg, home, stateRoot, run })).label, label);
   await service.uninstallService({ config: cfg, home, stateRoot, run });
+  await assert.rejects(access(plistPath), { code: 'ENOENT' });
+});
+
+test('installs reject duplicate vaults in either direction and serialize competing installs', async (t) => {
+  for (const order of ['default-first', 'override-first', 'concurrent']) {
+    await t.test(order, async (t) => {
+      const home = await mkdtemp(path.join(tmpdir(), 'service-duplicate-'));
+      t.after(() => rm(home, { recursive: true, force: true }));
+      const vault = path.join(home, 'vault');
+      const root = path.join(home, 'alternate');
+      await mkdir(vault);
+      await mkdir(root);
+      const cfg = { ...config(), vault_name: 'Vault', vault_path: vault };
+      const defaultRoot = path.join(home, 'Library/Application Support/ObsidianAutomation');
+      await mkdir(defaultRoot, { recursive: true });
+      await writeFile(path.join(defaultRoot, 'config.json'), JSON.stringify(cfg));
+      const opts = { config: cfg, home, cliPath: '/cli', projectRoot: '/project', doctor: async () => ({ ok: true }), sleep: async () => {} };
+      const run = async (_command, args) => ({ stdout: `${args.at(-1)}\n/cli`, stderr: '' });
+      const install = (stateRoot) => service.installService({ ...opts, stateRoot, run: async (command, args) => {
+        if (args[0] === 'print') {
+          const label = args.at(-1).split('/').at(-1);
+          return { stdout: `${service.launchAgentPath({ home, serviceLabel: label })}\n/cli` };
+        }
+        return run(command, args);
+      } });
+      if (order === 'override-first') {
+        await install(root);
+        await assert.rejects(checkWorkerActivation({ vaultRoot: vault, config: cfg, home, service: async () => ({ loaded: false }) }), { code: 'duplicate_vault_worker' });
+        await assert.rejects(install(undefined), { code: 'duplicate_vault_worker' });
+        return;
+      }
+      if (order === 'concurrent') {
+        const results = await Promise.allSettled([install(undefined), install(root)]);
+        assert.equal(results.filter((result) => result.status === 'fulfilled').length, 1);
+        assert.equal(results.find((result) => result.status === 'rejected').reason.code, 'duplicate_vault_worker');
+      } else {
+        await install(order === 'default-first' ? undefined : root);
+        await assert.rejects(install(order === 'default-first' ? root : undefined), { code: 'duplicate_vault_worker' });
+      }
+    });
+  }
+});
+
+test('renamed vault and root aliases resolve the installed label for activation, status and uninstall', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'service-binding-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const vault = path.join(home, 'vault');
+  const root = path.join(home, 'state');
+  const alias = path.join(home, 'state-alias');
+  await mkdir(vault);
+  await mkdir(root);
+  await symlink(root, alias);
+  const cfg = { ...config(), vault_name: 'Old', vault_path: vault };
+  const label = await service.workerServiceLabel({ home, stateRoot: root, config: cfg });
+  const plistPath = service.launchAgentPath({ home, serviceLabel: label });
+  const run = async (_command, args) => ({ stdout: `${plistPath}\n/cli`, stderr: '' });
+  await service.installService({ config: cfg, home, stateRoot: alias, cliPath: '/cli', projectRoot: '/project', doctor: async () => ({ ok: true }), sleep: async () => {}, run });
+  const canonicalRoot = await import('node:fs/promises').then((fs) => fs.realpath(root));
+  assert.ok((await readFile(plistPath, 'utf8')).includes(`<string>${canonicalRoot}</string>`));
+  const renamed = { ...cfg, vault_name: 'New' };
+  assert.equal((await service.serviceStatus({ home, stateRoot: alias, config: renamed, run })).label, label);
+  await assert.rejects(checkWorkerActivation({
+    vaultRoot: vault, config: renamed, stateRoot: alias, home,
+    service: async ({ serviceLabel }) => ({ loaded: serviceLabel === label, pid: 123 }),
+    participant: async () => null,
+  }), { code: 'unprotected_writer' });
+  await service.uninstallService({ home, stateRoot: alias, config: renamed, run });
   await assert.rejects(access(plistPath), { code: 'ENOENT' });
 });
 
