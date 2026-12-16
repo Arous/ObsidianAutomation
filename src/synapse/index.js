@@ -2,6 +2,7 @@ import path from 'node:path';
 
 import { getDailyAppliedNoteCount, getSynapseActivity, recordSynapseRun } from './activity.js';
 import { createEmbedClient, formatDocumentInput, formatQueryInput } from './embed-client.js';
+import { IDEA_SIGNALS, discoverIdeas, listSynapseIdeas } from './ideas.js';
 import { indexVault, resolveSynapseRoots } from './indexer.js';
 import {
   DEFAULT_JEV_CONCURRENCY,
@@ -17,6 +18,18 @@ import {
   judgePairsBatch,
 } from './jev.js';
 import { formatWikilinkTarget, isSkipLinkNote, linkVault } from './linker.js';
+import {
+  DEFAULT_ARXIV_API_URL,
+  DEFAULT_ARXIV_TIMEOUT_MS,
+  PAPER_AXES,
+  PAPER_STATUSES,
+  buildArxivQueryUrl,
+  listPapers,
+  normalizePaperId,
+  parseArxivAtom,
+  triagePaper,
+  watchPapers,
+} from './papers.js';
 import { normalizeTermCandidates, parseVaultNote, sectionRole } from './parser.js';
 import { buildL1Payload, evaluateExternalPolicy, hasSensitiveText, isDenyPath } from './policy.js';
 import { findRelatedNotes, resolveNoteRow, searchSynapse, synapseStatus } from './query.js';
@@ -38,20 +51,27 @@ export function synapseRuntimeDir(config, stateRoot) {
 }
 
 export {
+  DEFAULT_ARXIV_API_URL,
+  DEFAULT_ARXIV_TIMEOUT_MS,
   DEFAULT_JEV_CONCURRENCY,
   DEFAULT_JEV_TIMEOUT_MS,
+  IDEA_SIGNALS,
   JEV_FALLBACK_COST_PER_M_INPUT_USD,
   JEV_PROMPT_VERSION,
   JEV_RELATIONS,
   JEV_V2_PREDICATE,
+  PAPER_AXES,
+  PAPER_STATUSES,
   SYNAPSE_SCHEMA_VERSION,
   bufferToInt8,
+  buildArxivQueryUrl,
   buildJevPairInput,
   buildL1Payload,
   computeJevCacheKey,
   computePairAuditHash,
   cosineInt8,
   createEmbedClient,
+  discoverIdeas,
   evaluateExternalPolicy,
   findRelatedNotes,
   formatDocumentInput,
@@ -68,9 +88,13 @@ export {
   judgePairsBatch,
   l2Normalize,
   linkVault,
+  listPapers,
+  listSynapseIdeas,
   meanNoteVector,
+  normalizePaperId,
   normalizeTermCandidates,
   openSynapseDb,
+  parseArxivAtom,
   parseVaultNote,
   quantizeInt8,
   recordSynapseRun,
@@ -79,4 +103,6 @@ export {
   searchSynapse,
   sectionRole,
   synapseStatus,
+  triagePaper,
+  watchPapers,
 };

@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SYNAPSE_SCHEMA_VERSION = 2;
+export const SYNAPSE_SCHEMA_VERSION = 3;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -125,6 +125,34 @@ CREATE TABLE IF NOT EXISTS idea (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS idea_card (
+  idea_id INTEGER PRIMARY KEY REFERENCES idea(id) ON DELETE CASCADE,
+  title TEXT NOT NULL,
+  thesis TEXT NOT NULL,
+  evidence_json TEXT NOT NULL,
+  local_only INTEGER NOT NULL DEFAULT 0,
+  synthesis_mode TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS paper_watch (
+  paper_id TEXT PRIMARY KEY,
+  source TEXT NOT NULL,
+  axis TEXT NOT NULL,
+  title TEXT NOT NULL,
+  authors TEXT,
+  published_at TEXT,
+  abstract TEXT NOT NULL,
+  url TEXT NOT NULL,
+  code_url TEXT,
+  score REAL NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'candidate',
+  matched_note_ids TEXT,
+  note_path TEXT,
+  first_seen_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS synapse_run_log (
   id INTEGER PRIMARY KEY,
   ts TEXT NOT NULL,
@@ -163,6 +191,9 @@ CREATE INDEX IF NOT EXISTS idx_note_kind ON note(kind);
 CREATE INDEX IF NOT EXISTS idx_run_log_ts ON synapse_run_log(ts);
 CREATE INDEX IF NOT EXISTS idx_run_log_kst_date ON synapse_run_log(kst_date, command, mode);
 CREATE INDEX IF NOT EXISTS idx_external_audit_ts ON external_audit(ts);
+CREATE INDEX IF NOT EXISTS idx_idea_status ON idea(status, score DESC);
+CREATE INDEX IF NOT EXISTS idx_paper_watch_status ON paper_watch(status, score DESC);
+CREATE INDEX IF NOT EXISTS idx_paper_watch_axis ON paper_watch(axis, status);
 `;
 
 export function openSynapseDb(dbPath, { readOnly = false } = {}) {

@@ -28,6 +28,15 @@ const UNSAFE_SUMMARY_KEYS = new Set([
   'relative_path',
   'relativepath',
   'changes',
+  'thesis',
+  'evidence',
+  'evidence_json',
+  'excerpt',
+  'excerpts',
+  'abstract',
+  'authors',
+  'a_title',
+  'b_title',
 ]);
 
 const PRIVATE_VAULT_PATH_RE = /^(?:LORE|90 검토|Second Brain)\/.+/iu;
@@ -286,6 +295,8 @@ export function getSynapseActivity({ db, days = 7, now = new Date() } = {}) {
     index: 0,
     link_dry_run: 0,
     link_apply: 0,
+    ideas: 0,
+    papers: 0,
   };
   const l1Breakdown = {
     allowed: 0,
@@ -327,6 +338,10 @@ export function getSynapseActivity({ db, days = 7, now = new Date() } = {}) {
         byCommand.link_dry_run += 1;
       } else if (row.command === 'link' && row.mode === 'apply') {
         byCommand.link_apply += 1;
+      } else if (row.command === 'ideas') {
+        byCommand.ideas += 1;
+      } else if (row.command === 'papers') {
+        byCommand.papers += 1;
       }
 
       l1Breakdown.allowed += toNonNegInt(row.l1_allowed);
@@ -419,6 +434,10 @@ export function getSynapseActivity({ db, days = 7, now = new Date() } = {}) {
     notes_linked: 0,
     synapse_links_total: 0,
     jev_cached_pairs: 0,
+    ideas_total: 0,
+    ideas_new: 0,
+    papers_candidate: 0,
+    papers_triaged: 0,
   };
   if (hasTable(db, 'note')) {
     vaultSnapshot.notes_total = toNonNegInt(db.prepare('SELECT COUNT(*) AS c FROM note').get()?.c);
@@ -433,6 +452,20 @@ export function getSynapseActivity({ db, days = 7, now = new Date() } = {}) {
     );
     vaultSnapshot.jev_cached_pairs = toNonNegInt(
       db.prepare(`SELECT COUNT(*) AS c FROM edge WHERE kind = 'jev_judge'`).get()?.c,
+    );
+  }
+  if (hasTable(db, 'idea')) {
+    vaultSnapshot.ideas_total = toNonNegInt(db.prepare('SELECT COUNT(*) AS c FROM idea').get()?.c);
+    vaultSnapshot.ideas_new = toNonNegInt(
+      db.prepare(`SELECT COUNT(*) AS c FROM idea WHERE status = 'new'`).get()?.c,
+    );
+  }
+  if (hasTable(db, 'paper_watch')) {
+    vaultSnapshot.papers_candidate = toNonNegInt(
+      db.prepare(`SELECT COUNT(*) AS c FROM paper_watch WHERE status = 'candidate'`).get()?.c,
+    );
+    vaultSnapshot.papers_triaged = toNonNegInt(
+      db.prepare(`SELECT COUNT(*) AS c FROM paper_watch WHERE status = 'triaged'`).get()?.c,
     );
   }
 
