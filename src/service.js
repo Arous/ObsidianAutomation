@@ -93,7 +93,7 @@ export async function assertNoOrphanWorkers({ config, home = homedir(), uid = pr
   const labels = new Set();
   for (const line of table[1].split('\n')) {
     if (!line.trim()) continue;
-    const row = /^\s*\d+\s+(?:\d+|-|\([a-z]+\))\s+([^\s]+)\s*$/u.exec(line);
+    const row = /^\s*\d+\s+(?:-?\d+|-|\([a-z]+\))\s+([^\s]+)\s*$/u.exec(line);
     if (!row) throw new ServiceError('worker_identity_unknown', 'cannot parse launchctl services table row');
     if (/^com\.obsidianautomation\.worker\.[a-z0-9]+(?:-[a-z0-9]+)*-[a-f0-9]{8}$/u.test(row[1])) labels.add(row[1]);
   }

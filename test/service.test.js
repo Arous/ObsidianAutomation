@@ -192,7 +192,14 @@ test('launchctl services table must be complete and parseable', async (t) => {
   await mkdir(vault);
   const config = { vault_path: vault };
   await service.assertNoOrphanWorkers({ home, config, run: async () => ({ stdout: 'services = {\n}\n' }) });
-  for (const stdout of ['', 'services = {\n  0 0\tcom.example.job\n', 'services = {\n malformed row\n}\n', 'unknown format']) {
+  const capturedRows = '\t\t    3856    -15 \tcom.hyunhankim.obsidian-add\n\t\t   15919    -15 \tcom.yeobaek.asset-studio-backend\n';
+  await service.assertNoOrphanWorkers({ home, config, run: async () => ({ stdout: `services = {\n${capturedRows}}\n` }) });
+  const label = 'com.obsidianautomation.worker.example-12345678';
+  await assert.rejects(service.assertNoOrphanWorkers({
+    home, config,
+    run: async (_command, args) => ({ stdout: args.at(-1).endsWith(`/${label}`) ? 'arguments = {}' : `services = {\n${capturedRows}  42 -15\t${label}\n}\n` }),
+  }), (error) => error.code === 'worker_identity_unknown' && error.message.includes(label) && error.message.includes('config-root'));
+  for (const stdout of ['', 'services = {\n  0 0\tcom.example.job\n', 'services = {\n malformed row\n}\n', 'services = {\n  42 -15x\tcom.example.job\n}\n', 'unknown format']) {
     await assert.rejects(service.assertNoOrphanWorkers({ home, config, run: async () => ({ stdout }) }), { code: 'worker_identity_unknown' });
   }
 });
