@@ -180,7 +180,7 @@ test('published YouTube input is queued and classified in place', async (t) => {
   assert.equal(note.data.primary_topic, '개발 워크플로');
 });
 
-test('isolated config root refuses service install and uninstall', async (t) => {
+test('isolated config root refuses setup but routes service commands', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'phase1-service-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   for (const args of [['--config-root', root, 'setup'], ['setup', '--config-root', root]]) {
@@ -188,13 +188,18 @@ test('isolated config root refuses service install and uninstall', async (t) => 
     assert.equal(await runCli(args, { home: root, write: assert.fail, writeError: (value) => errors.push(value), deps: { ask: assert.fail, install: assert.fail } }), 2);
     assert.match(errors[0], /LaunchAgent.*--config-root/u);
   }
-  for (const command of ['install', 'uninstall']) {
-    const errors = [];
+  for (const command of ['install', 'uninstall', 'status']) {
+    const calls = [];
     const result = await runCli(['--config-root', root, 'service', command], {
-      home: root, write: assert.fail, writeError: (value) => errors.push(value),
-      deps: { install: assert.fail, uninstall: assert.fail },
+      home: root, write: () => {}, writeError: assert.fail,
+      deps: {
+        loadRuntime: async () => ({}),
+        install: async () => { calls.push('install'); return 'plist'; },
+        uninstall: async () => { calls.push('uninstall'); },
+        status: async () => { calls.push('status'); return {}; },
+      },
     });
-    assert.equal(result, 2);
-    assert.match(errors[0], /LaunchAgent.*--config-root/u);
+    assert.equal(result, 0);
+    assert.deepEqual(calls, [command]);
   }
 });

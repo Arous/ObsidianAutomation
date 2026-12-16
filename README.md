@@ -54,7 +54,7 @@ setup
 doctor
 worker --once
 run-once --dry-run [vault-relative-note.md]
-service install|uninstall|status
+service install|uninstall|status [--config-root <dir>]
 restore list|<transaction-id>
 subject snapshot
 subject stage-bases --directory <private-directory>
@@ -73,7 +73,7 @@ lock status [--vault <path>]
 lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
 ```
 
-모든 명령에서 `--config-root <dir>`를 지정하면 설정, 로그, 백업 및 transaction 상태를 해당 디렉터리에 둡니다. vault 잠금과 Keychain은 별도로 공유됩니다. `worker --once`는 인가된 후보를 한 번 순차 처리하고 종료합니다.
+`--config-root <dir>`를 지정하면 설정, 로그, 백업 및 transaction 상태를 해당 디렉터리에 둡니다. `service install`, `uninstall`, `status`도 해당 설정의 워커만 관리합니다. `setup`은 이 옵션을 허용하지 않습니다. vault 잠금과 Keychain은 별도로 공유됩니다. `worker --once`는 인가된 후보를 한 번 순차 처리하고 종료합니다.
 
 `service uninstall`은 LaunchAgent만 중지·삭제합니다. vault, 설정, Keychain, 로그와 백업은 보존합니다.
 
@@ -181,7 +181,9 @@ obsidian-automation lock release [--vault <path>] --owner-none --confirm-process
 
 ### 워커 활성화 확인
 
-잠금은 새 코드를 로드한 프로세스만 참여시킵니다. note 명령은 `launchctl`에서 워커 pid를 읽고 `<lockRoot>/participants/<vault-hash>/<pid>.json`의 protocol 2 스탬프와 해당 프로세스의 로컬 Unix 소켓 challenge 응답을 확인합니다. 스탬프만 남은 종료 프로세스나 이전 프로토콜의 워커는 `unprotected_writer`로 거부합니다. 소켓은 같은 사용자만 접근하는 `/tmp/obsidian-automation-<uid>/` 아래에 생성됩니다. 실행 중인 워커를 재시작할 때는 진행 중인 작업이 끝나도록 정상 종료를 사용합니다. note 명령과 스킬은 서비스를 자동으로 재시작하지 않습니다. 서비스가 로드되지 않았을 때 별도로 실행 중인 구버전 프로세스는 탐지하지 못하므로 업그레이드할 때 중지해야 합니다.
+기본 설정의 LaunchAgent 라벨은 기존 `com.obsidianautomation.worker`를 유지합니다. 다른 `--config-root`는 vault 이름과 canonical vault 경로의 hash로 별도 라벨을 사용하므로 기본 워커가 다른 vault의 쓰기를 막지 않습니다. 같은 vault에 별도 워커가 중복 설치되면 거부합니다.
+
+잠금은 새 코드를 로드한 프로세스만 참여시킵니다. note 명령은 해당 설정의 `launchctl` 워커 pid를 읽고 `<lockRoot>/participants/<vault-hash>/<pid>.json`의 protocol 2 스탬프와 해당 프로세스의 로컬 Unix 소켓 challenge 응답을 확인합니다. 스탬프만 남은 종료 프로세스나 이전 프로토콜의 워커는 `unprotected_writer`로 거부합니다. 소켓은 같은 사용자만 접근하는 `/tmp/obsidian-automation-<uid>/` 아래에 생성됩니다. 실행 중인 워커를 재시작할 때는 진행 중인 작업이 끝나도록 정상 종료를 사용합니다. note 명령과 스킬은 서비스를 자동으로 재시작하지 않습니다. 서비스가 로드되지 않았을 때 별도로 실행 중인 구버전 프로세스는 탐지하지 못하므로 업그레이드할 때 중지해야 합니다.
 
 이 게이트는 게시·갱신과 review-retry에 적용됩니다. `note classify`, `subject apply`, `linked-notes apply`, `restore`는 같은 잠금에 참여하지만 워커 스탬프를 확인하지 않습니다.
 

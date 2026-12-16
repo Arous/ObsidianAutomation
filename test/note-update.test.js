@@ -36,6 +36,23 @@ const writeWorkerParticipant = (options) => writeWorkerParticipantRaw({ ...optio
 const SOURCE = 'https://example.com/technology';
 const CREATED = '2026-08-01T00:00:00+09:00';
 
+test('activation checks the label for the selected state root', async (t) => {
+  const space = await workspace(t);
+  const seen = [];
+  const service = async ({ serviceLabel }) => {
+    seen.push(serviceLabel);
+    return { loaded: serviceLabel === 'com.obsidianautomation.worker', pid: 4242 };
+  };
+  const result = await checkWorkerActivation({ vaultRoot: space.vault, config: space.config, stateRoot: space.stateRoot, home: space.root, service });
+  assert.equal(result.active, false);
+  assert.match(seen[0], /^com\.obsidianautomation\.worker\.dev-[0-9a-f]{8}$/u);
+  await assert.rejects(checkWorkerActivation({
+    vaultRoot: space.vault, config: space.config, stateRoot: space.stateRoot, home: space.root,
+    service: async () => ({ loaded: true, pid: 4242 }),
+    participant: async () => ({ protocol: 2, pid: 4242, vault: '/wrong-vault' }),
+  }), { code: 'unprotected_writer' });
+});
+
 async function workspace(t) {
   const root = await mkdtemp(path.join(tmpdir(), 'obsidian-note-'));
   const cleanups = [];
@@ -485,6 +502,7 @@ test('review retry refuses every ineligible state', async (t) => {
   await space.write('90 검토/복제.md', eligible);
   const held = await runNoteReviewRetry({
     config: space.config,
+    activation: space.activation,
     relativePath: '90 검토/기술.md',
     source: SOURCE,
     expectedText: eligible,
