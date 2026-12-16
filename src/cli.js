@@ -75,6 +75,7 @@ import {
   listSynapseIdeas,
   openSynapseDb,
   searchSynapse,
+  serveSynapseMcp,
   synapseDbPath,
   synapseStatus,
   triagePaper,
@@ -124,6 +125,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation synapse papers watch [--axis <all|harness|self_eval|memory_context|tool_boundary|overconfidence_calibration>] [--max-results <n>] [--daily-limit <n>] [--dry-run | --apply] [--json]
   obsidian-automation synapse papers list [--status <candidate|triaged|analyzed|dismissed>] [--axis <all|...>] [--limit <n>] [--json]
   obsidian-automation synapse papers triage <paper-id> --status <candidate|triaged|analyzed|dismissed> [--note-path <path>] [--json]
+  obsidian-automation synapse serve-mcp
   각 명령에서 --config-root <dir>을 지정할 수 있습니다.
 `;
 
@@ -560,6 +562,7 @@ export async function runCli(argv, {
       { readOnly: false },
       (db) => triagePaper({ db, paperId, status, notePath }),
     ),
+    synapseServeMcp: ({ config, stateRoot }) => serveSynapseMcp({ config, stateRoot }),
     ...deps,
   };
   const [command = 'help', subcommand, ...rest] = stripped;
@@ -1546,6 +1549,12 @@ export async function runCli(argv, {
           return 0;
         }
         return 2;
+      }
+      if (subcommand === 'serve-mcp') {
+        if (rest.length > 0) return 2;
+        const config = await d.load();
+        await d.synapseServeMcp({ config, stateRoot: d.stateRoot() });
+        return 0;
       }
       return 2;
     }

@@ -110,9 +110,10 @@ function cosineWithNorms(vecA, normA, vecB, normB) {
   return dot / (normA * normB);
 }
 
-function isExcludedNote(note, reviewRoot) {
+function isExcludedNote(note, reviewRoot, includeLocalOnly = true) {
   if (!note) return true;
   if (Boolean(note.classification_locked)) return true;
+  if (!includeLocalOnly && Boolean(note.local_only)) return true;
   const notePathNfc = normalizeNoteRel(note.path);
   if (reviewRoot && (notePathNfc === reviewRoot || notePathNfc.startsWith(`${reviewRoot}/`))) {
     return true;
@@ -138,7 +139,7 @@ function computeSharedIds(setA, setB) {
   return out;
 }
 
-function loadDiscoveryGraph(db, config, signal) {
+function loadDiscoveryGraph(db, config, signal, { includeLocalOnly = true } = {}) {
   const reviewRoot = normalizeFolderRel(config?.paths?.review ?? '90 검토');
 
   const allNotes = db.prepare(`
@@ -156,9 +157,10 @@ function loadDiscoveryGraph(db, config, signal) {
     };
   });
 
-  const notesById = new Map(allNotes.map((n) => [n.id, n]));
-  const eligibleNotes = allNotes
-    .filter((n) => !isExcludedNote(n, reviewRoot))
+  const visibleNotes = includeLocalOnly ? allNotes : allNotes.filter((n) => !Boolean(n.local_only));
+  const notesById = new Map(visibleNotes.map((n) => [n.id, n]));
+  const eligibleNotes = visibleNotes
+    .filter((n) => !isExcludedNote(n, reviewRoot, includeLocalOnly))
     .sort((a, b) => a.id - b.id);
 
   const linkedPairs = new Set();
@@ -172,6 +174,7 @@ function loadDiscoveryGraph(db, config, signal) {
     WHERE kind IN ('wikilink', 'synapse_link', 'legacy_related', 'paper_code', 'jev_judge')
   `).all()) {
     if (edge.src_id === edge.dst_id) continue;
+    if (!includeLocalOnly && (!notesById.has(edge.src_id) || !notesById.has(edge.dst_id))) continue;
     const key = pairKey(edge.src_id, edge.dst_id);
     if (edge.kind === 'wikilink' || edge.kind === 'synapse_link') {
       linkedPairs.add(key);
@@ -262,6 +265,7 @@ function loadDiscoveryGraph(db, config, signal) {
 
   return {
     allNotes,
+    visibleNotes,
     notesById,
     eligibleNotes,
     linkedPairs,
@@ -894,6 +898,123 @@ function buildIdeaNoteMarkdown(idea, todayKst, maxBytes) {
   return minimal;
 }
 
+function resolveNowDate(now) {
+  const raw = typeof now === 'function' ? now() : now;
+  const date = raw instanceof Date ? raw : new Date(raw);
+  return Number.isFinite(date.getTime()) ? date : new Date();
+}
+
+function prepareDiscoveryCandidates(db, {
+  config = null,
+  limit = 20,
+  signal = 'all',
+  includeLocalOnly = true,
+} = {}) {
+  const validSignal = validateSignal(signal);
+  const validLimit = parseBoundedInt(limit, 1, 100, 20, 'invalid_limit');
+  const graph = loadDiscoveryGraph(db, config, validSignal, { includeLocalOnly });
+  const { candidatesConsidered, ranked } = scoreCandidates(graph, config, validSignal);
+  const topCandidates = ranked.slice(0, validLimit);
+
+  const neededNoteIds = [];
+  const seenNoteIds = new Set();
+  for (const cand of topCandidates) {
+    for (const id of [cand.a.id, cand.b.id]) {
+      if (!seenNoteIds.has(id)) {
+        seenNoteIds.add(id);
+        neededNoteIds.push(id);
+      }
+    }
+  }
+  const chunksByNote = loadChunksForNotes(db, neededNoteIds);
+  const findExistingIdeaStmt = hasTable(db, 'idea')
+    ? db.prepare('SELECT id, status, note_path, created_at FROM idea WHERE a_id = ? AND b_id = ? AND signal = ?')
+    : null;
+
+  return {
+    validSignal,
+    validLimit,
+    graph,
+    candidatesConsidered,
+    topCandidates,
+    chunksByNote,
+    findExistingIdeaStmt,
+  };
+}
+
+function assembleIdeaRecord(cand, evidence, synthesis, existing, nowIso) {
+  return {
+    id: existing?.id ?? `${cand.a.id}:${cand.b.id}:${cand.signal}`,
+    a_id: cand.a.id,
+    b_id: cand.b.id,
+    a_path: cand.a.path,
+    b_path: cand.b.path,
+    a_title: cand.a.title,
+    b_title: cand.b.title,
+    a_kind: cand.a.kind,
+    b_kind: cand.b.kind,
+    a_topic: cand.a.primary_topic ?? null,
+    b_topic: cand.b.primary_topic ?? null,
+    signal: cand.signal,
+    score: Number(cand.score.toFixed(4)),
+    cos: Number(cand.cos.toFixed(4)),
+    status: existing?.status ?? 'new',
+    local_only: Boolean(cand.a.local_only || cand.b.local_only),
+    title: synthesis.title,
+    thesis: synthesis.thesis,
+    synthesis_mode: synthesis.synthesis_mode,
+    evidence,
+    note_path: existing?.note_path ?? null,
+    created_at: existing?.created_at ?? nowIso,
+    updated_at: nowIso,
+  };
+}
+
+/**
+ * Run 4-signal idea discovery and grounded offline synthesis on an already-opened
+ * database handle without writing to the database or vault.
+ */
+export function discoverIdeasReadOnly(db, {
+  config = null,
+  limit = 20,
+  signal = 'all',
+  includeLocalOnly = true,
+  now = () => new Date(),
+} = {}) {
+  if (!db) throw codedError('synapse_db_missing', 'db handle required');
+  const t0 = performance.now();
+  const validNow = resolveNowDate(now);
+  const nowIso = validNow.toISOString();
+
+  const {
+    validSignal,
+    graph,
+    candidatesConsidered,
+    topCandidates,
+    chunksByNote,
+    findExistingIdeaStmt,
+  } = prepareDiscoveryCandidates(db, { config, limit, signal, includeLocalOnly });
+
+  const ideas = topCandidates.map((cand) => {
+    const evidence = buildEvidence(cand, chunksByNote, graph);
+    const synthesis = synthesizeGroundedOffline(cand, evidence);
+    const existing = findExistingIdeaStmt ? findExistingIdeaStmt.get(cand.a.id, cand.b.id, cand.signal) : null;
+    return assembleIdeaRecord(cand, evidence, synthesis, existing, nowIso);
+  });
+
+  return {
+    mode: 'read_only',
+    signal: validSignal,
+    scanned_notes: graph.visibleNotes.length,
+    candidates_considered: candidatesConsidered,
+    ideas_count: ideas.length,
+    written_notes_count: 0,
+    ideas,
+    errors: [],
+    duration_ms: Math.round(performance.now() - t0),
+  };
+}
+
 export async function discoverIdeas({
   config = null,
   stateRoot = null,
@@ -921,9 +1042,7 @@ export async function discoverIdeas({
     throw codedError('vault_path_missing', 'config.vault_path is required when writeNotes=true');
   }
 
-  const rawNow = typeof now === 'function' ? now() : now;
-  const nowDate = rawNow instanceof Date ? rawNow : new Date(rawNow);
-  const validNow = Number.isFinite(nowDate.getTime()) ? nowDate : new Date();
+  const validNow = resolveNowDate(now);
   const nowIso = validNow.toISOString();
   const todayKst = kstDateString(validNow);
 
@@ -932,58 +1051,25 @@ export async function discoverIdeas({
 
   const db = openSynapseDb(targetDbPath);
   try {
-    const graph = loadDiscoveryGraph(db, config, validSignal);
-    const { candidatesConsidered, ranked } = scoreCandidates(graph, config, validSignal);
-    const topCandidates = ranked.slice(0, validLimit);
-
-    const neededNoteIds = [];
-    const seenNoteIds = new Set();
-    for (const cand of topCandidates) {
-      for (const id of [cand.a.id, cand.b.id]) {
-        if (!seenNoteIds.has(id)) {
-          seenNoteIds.add(id);
-          neededNoteIds.push(id);
-        }
-      }
-    }
-    const chunksByNote = loadChunksForNotes(db, neededNoteIds);
-
-    const findExistingIdeaStmt = db.prepare(
-      'SELECT id, status, note_path, created_at FROM idea WHERE a_id = ? AND b_id = ? AND signal = ?',
-    );
+    const {
+      graph,
+      candidatesConsidered,
+      topCandidates,
+      chunksByNote,
+      findExistingIdeaStmt,
+    } = prepareDiscoveryCandidates(db, {
+      config,
+      limit: validLimit,
+      signal: validSignal,
+      includeLocalOnly: true,
+    });
 
     const preparedIdeas = [];
     for (const cand of topCandidates) {
       const evidence = buildEvidence(cand, chunksByNote, graph);
       const synthesis = await resolveSynthesis(cand, evidence, synthesizeIdea);
-      const existing = findExistingIdeaStmt.get(cand.a.id, cand.b.id, cand.signal);
-      const localOnly = Boolean(cand.a.local_only || cand.b.local_only);
-
-      preparedIdeas.push({
-        id: existing?.id ?? `${cand.a.id}:${cand.b.id}:${cand.signal}`,
-        a_id: cand.a.id,
-        b_id: cand.b.id,
-        a_path: cand.a.path,
-        b_path: cand.b.path,
-        a_title: cand.a.title,
-        b_title: cand.b.title,
-        a_kind: cand.a.kind,
-        b_kind: cand.b.kind,
-        a_topic: cand.a.primary_topic ?? null,
-        b_topic: cand.b.primary_topic ?? null,
-        signal: cand.signal,
-        score: Number(cand.score.toFixed(4)),
-        cos: Number(cand.cos.toFixed(4)),
-        status: existing?.status ?? 'new',
-        local_only: localOnly,
-        title: synthesis.title,
-        thesis: synthesis.thesis,
-        synthesis_mode: synthesis.synthesis_mode,
-        evidence,
-        note_path: existing?.note_path ?? null,
-        created_at: existing?.created_at ?? nowIso,
-        updated_at: nowIso,
-      });
+      const existing = findExistingIdeaStmt ? findExistingIdeaStmt.get(cand.a.id, cand.b.id, cand.signal) : null;
+      preparedIdeas.push(assembleIdeaRecord(cand, evidence, synthesis, existing, nowIso));
     }
 
     const errors = [];
