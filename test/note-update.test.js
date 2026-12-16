@@ -17,6 +17,7 @@ import {
   participantSocketPath as participantSocketPathRaw,
   readNoteFile,
   readWorkerParticipant,
+  runNoteClassify,
   runNotePublish,
   runNoteRequeue,
   runNoteReviewRetry,
@@ -134,6 +135,39 @@ const errorCode = async (promise) => {
   }
   return null;
 };
+
+test('classify accepts local LORE concepts and keeps path protections', async (t) => {
+  const space = await workspace(t);
+  const relativePath = 'LORE/concepts/기술.md';
+  const body = '## 개념\n본문 ![[diagram.svg]]\n';
+  const original = `---\nlocal_only: true\ngenerated_by: arous-obsidian\nconcept_kind: principle\ndiagrams:\n  - diagram.svg\n---\n${body}`;
+  await space.write(relativePath, original);
+  const options = {
+    config: space.config, stateRoot: space.stateRoot, apply: space.apply,
+    primaryTopic: '개발 워크플로', secondaryTopics: ['에이전트 실행·관리'], resourceForm: null,
+  };
+  const result = await runNoteClassify({ ...options, relativePath });
+  assert.equal(result.status, 'classified');
+  const note = parseNote(await readFile(space.file(relativePath), 'utf8'));
+  assert.equal(note.body, body);
+  assert.deepEqual(note.data, {
+    local_only: true,
+    generated_by: 'arous-obsidian',
+    concept_kind: 'principle',
+    diagrams: ['diagram.svg'],
+    primary_topic: '개발 워크플로',
+    secondary_topics: ['에이전트 실행·관리'],
+    resource_form: null,
+    taxonomy_version: 'subject-v2',
+  });
+
+  await assert.rejects(runNoteClassify({ ...options, relativePath: 'scratch/기술.md' }), { code: 'path_outside_managed_roots' });
+  for (const invalid of ['LORE/../scratch/기술.md', '/LORE/기술.md', 'LORE/기술.txt']) {
+    await assert.rejects(runNoteClassify({ ...options, relativePath: invalid }), { code: 'invalid_path' });
+  }
+  await symlink(space.file('LORE/concepts'), space.file('LORE/link'));
+  await assert.rejects(runNoteClassify({ ...options, relativePath: 'LORE/link/기술.md' }), { code: 'symlink_not_supported' });
+});
 
 test('update writes the whole replacement when the source matches exactly one note', async (t) => {
   const space = await workspace(t);

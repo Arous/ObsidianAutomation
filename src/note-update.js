@@ -1233,7 +1233,7 @@ export async function runNotePublish({
 }
 
 export async function runNoteClassify({ config, stateRoot, relativePath, primaryTopic, secondaryTopics = [], resourceForm = null, apply = applyTransaction }) {
-  assertManagedPath(config, relativePath);
+  assertManagedPath(config, relativePath, { roots: [config.paths.inbox, config.paths.notes, config.paths.review, 'LORE'] });
   const taxonomy = await loadTaxonomy();
   const { summary, ...classification } = normalizeClassification({
     primary_topic: primaryTopic, secondary_topics: secondaryTopics, resource_form: resourceForm,
