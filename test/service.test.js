@@ -84,7 +84,7 @@ test('installs reject duplicate vaults in either direction and serialize competi
       } });
       if (order === 'override-first') {
         await install(root);
-        await assert.rejects(checkWorkerActivation({ vaultRoot: vault, config: cfg, home, service: async () => ({ loaded: false }) }), { code: 'duplicate_vault_worker' });
+        await assert.rejects(checkWorkerActivation({ vaultRoot: vault, config: cfg, home, run, service: async () => ({ loaded: false }) }), { code: 'duplicate_vault_worker' });
         await assert.rejects(install(undefined), { code: 'duplicate_vault_worker' });
         return;
       }
@@ -119,12 +119,66 @@ test('renamed vault and root aliases resolve the installed label for activation,
   const renamed = { ...cfg, vault_name: 'New' };
   assert.equal((await service.serviceStatus({ home, stateRoot: alias, config: renamed, run })).label, label);
   await assert.rejects(checkWorkerActivation({
-    vaultRoot: vault, config: renamed, stateRoot: alias, home,
+    vaultRoot: vault, config: renamed, stateRoot: alias, home, run,
     service: async ({ serviceLabel }) => ({ loaded: serviceLabel === label, pid: 123 }),
     participant: async () => null,
   }), { code: 'unprotected_writer' });
   await service.uninstallService({ home, stateRoot: alias, config: renamed, run });
   await assert.rejects(access(plistPath), { code: 'ENOENT' });
+});
+
+test('malformed managed override plists block activation, status and uninstall', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'service-invalid-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const vault = path.join(home, 'vault');
+  const root = path.join(home, 'state');
+  await mkdir(vault);
+  const cfg = { vault_path: vault, vault_name: 'renamed' };
+  const dir = path.join(home, 'Library', 'LaunchAgents');
+  await mkdir(dir, { recursive: true });
+  const label = await service.workerServiceLabel({ home, stateRoot: root, config: cfg });
+  const file = service.launchAgentPath({ home, serviceLabel: label });
+  const { createHash } = await import('node:crypto');
+  const hash = createHash('sha256').update(await import('node:fs/promises').then((fs) => fs.realpath(vault))).digest('hex');
+  const valid = service.launchAgentPlist({ nodePath: '/node', cliPath: '/cli', projectRoot: '/', serviceLabel: label, stateRoot: root, vaultHash: hash });
+  const cases = [
+    valid.replace(`<!-- vault-sha256:${hash} -->`, ''),
+    valid.replace(`<string>--config-root</string>\n    <string>${root}</string>`, ''),
+    valid.replace(`<string>${root}</string>`, '<string>relative</string>'),
+    valid.replace(hash, 'f'.repeat(64)),
+    valid.replace(`<string>${label}</string>`, '<string>wrong-label</string>'),
+  ];
+  for (const content of cases) {
+    await writeFile(file, content);
+    const run = async () => ({ stdout: '' });
+    await assert.rejects(service.serviceStatus({ home, stateRoot: root, config: cfg, run }), { code: 'worker_identity_unknown' });
+    await assert.rejects(service.uninstallService({ home, stateRoot: root, config: cfg, run }), { code: 'worker_identity_unknown' });
+    await assert.rejects(checkWorkerActivation({ vaultRoot: vault, home, stateRoot: root, config: cfg, run, service: async () => ({ loaded: false }) }), { code: 'worker_identity_unknown' });
+  }
+});
+
+test('orphaned loaded managed labels recover their vault identity or fail closed with recovery details', async (t) => {
+  const home = await mkdtemp(path.join(tmpdir(), 'service-orphan-'));
+  t.after(() => rm(home, { recursive: true, force: true }));
+  const vault = path.join(home, 'vault');
+  const other = path.join(home, 'other');
+  const root = path.join(home, 'state');
+  await mkdir(vault);
+  await mkdir(other);
+  await mkdir(root);
+  await writeFile(path.join(root, 'config.json'), JSON.stringify({ vault_path: vault }));
+  const cfg = { vault_path: vault, vault_name: 'old' };
+  const label = await service.workerServiceLabel({ home, stateRoot: root, config: cfg });
+  const run = async (_command, args) => ({ stdout: args.at(-1).endsWith(`/${label}`) ? `arguments = {\n\t--config-root\n\t${root}\n}` : `services = {\n\t${label} = {\n\t}\n}` });
+  await assert.rejects(service.serviceStatus({ home, stateRoot: root, config: cfg, run }), { code: 'worker_identity_unknown' });
+  await assert.rejects(service.uninstallService({ home, stateRoot: root, config: cfg, run }), { code: 'worker_identity_unknown' });
+  await assert.rejects(checkWorkerActivation({ vaultRoot: vault, home, stateRoot: root, config: cfg, run, service: async () => ({ loaded: false }) }), { code: 'worker_identity_unknown' });
+  const unrelated = await service.serviceStatus({ home, stateRoot: path.join(home, 'other-state'), config: { ...cfg, vault_path: other }, run });
+  assert.equal(unrelated.running, true);
+  const broken = async (_command, args) => ({ stdout: args.at(-1).endsWith(`/${label}`) ? 'arguments = {}' : `${label} = {` });
+  await assert.rejects(service.serviceStatus({ home, stateRoot: root, config: cfg, run: broken }), (error) =>
+    error.code === 'worker_identity_unknown' && error.message.includes(label) && /config-root/u.test(error.message)
+      && error.message.includes(service.launchAgentPath({ home, serviceLabel: label })) && /launchctl bootout/u.test(error.message));
 });
 
 test('service installation is blocked when doctor has any failure', async () => {

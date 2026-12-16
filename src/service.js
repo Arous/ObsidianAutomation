@@ -11,7 +11,7 @@ export const SERVICE_LABEL = 'com.obsidianautomation.worker';
 
 class ServiceError extends Error {
   constructor(code, details) {
-    super(code);
+    super(details ? `${code}: ${details}` : code);
     this.code = code;
     this.details = details;
   }
@@ -39,7 +39,7 @@ function unxml(value) {
 
 async function plistRoot(content) {
   const match = /<string>--config-root<\/string>\s*<string>([^<]*)<\/string>/u.exec(content);
-  return match ? canonicalRoot(unxml(match[1])) : null;
+  return match && path.isAbsolute(unxml(match[1])) ? canonicalRoot(unxml(match[1])) : null;
 }
 
 export async function workerServiceLabel({ config, stateRoot: root, home = homedir() } = {}) {
@@ -53,7 +53,12 @@ export async function workerServiceLabel({ config, stateRoot: root, home = homed
     if (name === `${SERVICE_LABEL}.plist`) continue;
     const content = await readFile(path.join(home, 'Library', 'LaunchAgents', name), 'utf8');
     const installedRoot = await plistRoot(content);
-    const matchesVault = content.includes(`<!-- vault-sha256:${hash} -->`) || name.endsWith(`-${hash.slice(0, 8)}.plist`);
+    const labelHash = /-([a-f0-9]{8})\.plist$/u.exec(name)?.[1];
+    if (!labelHash || !/^com\.obsidianautomation\.worker\.[a-z0-9]+(?:-[a-z0-9]+)*-[a-f0-9]{8}\.plist$/u.test(name)) continue;
+    const metadata = /<!-- vault-sha256:([a-f0-9]{64}) -->/u.exec(content)?.[1];
+    const declaredLabel = /<key>Label<\/key>\s*<string>([^<]+)<\/string>/u.exec(content)?.[1];
+    if (!installedRoot || !metadata || !metadata.startsWith(labelHash) || declaredLabel !== name.slice(0, -6)) throw new ServiceError('worker_identity_unknown', `invalid managed plist ${name}`);
+    const matchesVault = metadata === hash;
     if (!isDefault && installedRoot === canonical) {
       if (!matchesVault) throw new ServiceError('worker_identity_unknown');
       matches.push(name.slice(0, -6));
@@ -66,6 +71,34 @@ export async function workerServiceLabel({ config, stateRoot: root, home = homed
   if (matches.length === 1) return matches[0];
   const slug = (config.vault_name ?? '').toLowerCase().replace(/[^a-z0-9]+/gu, '-').replace(/^-+|-+$/gu, '').slice(0, 24).replace(/-+$/u, '') || 'vault';
   return `${SERVICE_LABEL}.${slug}-${hash.slice(0, 8)}`;
+}
+
+export async function assertNoOrphanWorkers({ config, home = homedir(), uid = process.getuid(), run = runCommand } = {}) {
+  if (!config?.vault_path) return;
+  const vault = await realpath(path.resolve(config.vault_path));
+  const files = new Set((await agentFiles(home)).map((name) => name.slice(0, -6)));
+  const { stdout } = await run('launchctl', ['print', `gui/${uid}`], { timeoutMs: 10_000 });
+  const labels = new Set((stdout ?? '').match(/com\.obsidianautomation\.worker\.[a-z0-9]+(?:-[a-z0-9]+)*-[a-f0-9]{8}(?=\s*=)/gu) ?? []);
+  for (const label of labels) {
+    if (files.has(label)) continue;
+    const recovery = `restore ${launchAgentPath({ home, serviceLabel: label })} or, after verifying the job, run launchctl bootout gui/${uid}/${label}`;
+    const unknown = (reason) => new ServiceError('worker_identity_unknown', `${label}: ${reason}; ${recovery}`);
+    let root;
+    try {
+      const job = await run('launchctl', ['print', `gui/${uid}/${label}`], { timeoutMs: 10_000 });
+      root = /^\s*--config-root\s*\n\s*(.+?)\s*$/mu.exec(job.stdout ?? '')?.[1];
+      if (!root || !path.isAbsolute(root)) throw new Error('missing --config-root');
+      const saved = JSON.parse(await readFile(path.join(root, 'config.json'), 'utf8'));
+      if (typeof saved.vault_path !== 'string' || !path.isAbsolute(saved.vault_path)) throw new Error('missing vault_path');
+      const jobVault = await realpath(saved.vault_path);
+      const hash = createHash('sha256').update(jobVault).digest('hex');
+      if (!label.endsWith(`-${hash.slice(0, 8)}`)) throw new Error('vault hash mismatch');
+      if (jobVault !== vault) continue;
+    } catch (error) {
+      throw unknown(`cannot resolve --config-root and vault identity (${error.message})`);
+    }
+    throw unknown(`loaded job has no plist for this vault`);
+  }
 }
 
 export function launchAgentPath({ home = homedir(), serviceLabel = SERVICE_LABEL } = {}) {
@@ -315,6 +348,7 @@ export async function uninstallService({
   run = runCommand,
 } = {}) {
   const serviceLabel = await workerServiceLabel({ config, stateRoot: root, home });
+  await assertNoOrphanWorkers({ config, home, uid, run });
   await assertAgentRoot({ home, serviceLabel, root });
   try {
     await run('launchctl', ['bootout', `gui/${uid}/${serviceLabel}`]);
@@ -326,6 +360,7 @@ export async function uninstallService({
 
 export async function serviceStatus({ config, stateRoot: root, home = homedir(), uid = process.getuid(), run = runCommand } = {}) {
   const serviceLabel = await workerServiceLabel({ config, stateRoot: root, home });
+  await assertNoOrphanWorkers({ config, home, uid, run });
   await assertAgentRoot({ home, serviceLabel, root });
   try {
     await run('launchctl', ['print', `gui/${uid}/${serviceLabel}`]);

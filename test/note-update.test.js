@@ -28,7 +28,7 @@ import { applyTransaction, listTransactions } from '../src/vault.js';
 import { scanPaths } from '../src/worker.js';
 
 const socketRoot = path.join(tmpdir(), 'participant-sockets');
-const checkWorkerActivation = (options) => checkWorkerActivationRaw({ ...options, socketRoot });
+const checkWorkerActivation = (options) => checkWorkerActivationRaw({ run: async () => ({ stdout: '' }), ...options, socketRoot });
 const clearWorkerParticipant = (options) => clearWorkerParticipantRaw({ ...options, socketRoot });
 const participantSocketPath = (root, options) => participantSocketPathRaw(root, { ...options, socketRoot });
 const writeWorkerParticipant = (options) => writeWorkerParticipantRaw({ ...options, socketRoot });
@@ -43,14 +43,37 @@ test('activation checks the label for the selected state root', async (t) => {
     seen.push(serviceLabel);
     return { loaded: serviceLabel === 'com.obsidianautomation.worker', pid: 4242 };
   };
-  const result = await checkWorkerActivation({ vaultRoot: space.vault, config: space.config, stateRoot: space.stateRoot, home: space.root, service });
-  assert.equal(result.active, false);
-  assert.match(seen[0], /^com\.obsidianautomation\.worker\.dev-[0-9a-f]{8}$/u);
+  await assert.rejects(checkWorkerActivation({
+    vaultRoot: space.vault, config: space.config, stateRoot: space.stateRoot, home: space.root, service,
+    participant: async () => null,
+  }), { code: 'unprotected_writer' });
+  assert.ok(seen.includes('com.obsidianautomation.worker'));
+  assert.ok(seen.some((label) => /^com\.obsidianautomation\.worker\.dev-[0-9a-f]{8}$/u.test(label)));
   await assert.rejects(checkWorkerActivation({
     vaultRoot: space.vault, config: space.config, stateRoot: space.stateRoot, home: space.root,
     service: async () => ({ loaded: true, pid: 4242 }),
     participant: async () => ({ protocol: 2, pid: 4242, vault: '/wrong-vault' }),
   }), { code: 'unprotected_writer' });
+});
+
+test('override activation verifies a default worker and ignores a proven different default vault', async (t) => {
+  const space = await workspace(t);
+  const pid = 4242;
+  const service = async ({ serviceLabel }) => ({ loaded: serviceLabel === 'com.obsidianautomation.worker', pid });
+  const participant = (root, options) => readWorkerParticipant(root, { ...options, lockRoot: space.lockRoot });
+  await writeWorkerParticipant({ vaultRoot: space.vault, pid, lockRoot: space.lockRoot });
+  space.onCleanup(() => clearWorkerParticipant({ vaultRoot: space.vault, pid, lockRoot: space.lockRoot }));
+  const options = { vaultRoot: space.vault, config: space.config, stateRoot: space.stateRoot, home: space.root, service, participant };
+  assert.equal((await checkWorkerActivation(options)).proof, 'live');
+  const other = path.join(space.root, 'other');
+  await mkdir(other);
+  const defaultRoot = path.join(space.root, 'Library', 'Application Support', 'ObsidianAutomation');
+  await mkdir(defaultRoot, { recursive: true });
+  await writeFile(path.join(defaultRoot, 'config.json'), JSON.stringify({ vault_path: other }));
+  await assert.rejects(checkWorkerActivation(options), { code: 'unprotected_writer' });
+  await writeWorkerParticipant({ vaultRoot: other, pid, lockRoot: space.lockRoot });
+  space.onCleanup(() => clearWorkerParticipant({ vaultRoot: other, pid, lockRoot: space.lockRoot }));
+  assert.equal((await checkWorkerActivation(options)).active, false);
 });
 
 async function workspace(t) {

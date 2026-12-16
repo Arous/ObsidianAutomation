@@ -11,14 +11,14 @@ import {
   writeFile,
 } from 'node:fs/promises';
 import net from 'node:net';
-import { hostname } from 'node:os';
+import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
 import { runCommand } from './config.js';
 import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
 import { resolveSafeVaultPath } from './paths.js';
-import { SERVICE_LABEL, workerServiceLabel } from './service.js';
+import { assertNoOrphanWorkers, SERVICE_LABEL, workerServiceLabel } from './service.js';
 import { applyTransaction } from './vault.js';
 import { isQueueablePublicSource, readPublicInput } from './public-input.js';
 import { defaultLockRoot, withQueueLedgerLock, withVaultLock } from './vault-lock.js';
@@ -329,9 +329,10 @@ export async function checkWorkerActivation({
   vaultRoot,
   config,
   stateRoot,
-  home,
+  home = homedir(),
   serviceLabel,
   service = readWorkerService,
+  run = runCommand,
   participant = readWorkerParticipant,
   now = Date.now(),
   socketRoot,
@@ -341,25 +342,38 @@ export async function checkWorkerActivation({
 }) {
   const canonical = await canonicalVaultRoot(vaultRoot);
   const label = serviceLabel ?? await workerServiceLabel({ config, stateRoot, home });
-  const state = await service({ serviceLabel: label });
-  if (!state.loaded) return { active: false, canonical, pid: null };
-  if (!Number.isInteger(state.pid) || state.pid <= 0) {
-    fail('worker_state_unknown', 'launchd runs the worker without a readable pid');
+  await assertNoOrphanWorkers({ config, home, run });
+  const labels = label === SERVICE_LABEL ? [label] : [label, SERVICE_LABEL];
+  let active = null;
+  for (const candidate of labels) {
+    const state = await service({ serviceLabel: candidate, run });
+    if (!state.loaded) continue;
+    let workerVault = canonical;
+    if (candidate === SERVICE_LABEL && label !== SERVICE_LABEL) {
+      try {
+        const saved = JSON.parse(await readFile(path.join(home, 'Library', 'Application Support', 'ObsidianAutomation', 'config.json'), 'utf8'));
+        if (typeof saved.vault_path === 'string' && path.isAbsolute(saved.vault_path)) workerVault = await realpath(saved.vault_path);
+      } catch { /* Unknown default identity must still pass proof for this vault. */ }
+    }
+    if (!Number.isInteger(state.pid) || state.pid <= 0) {
+      fail('worker_state_unknown', 'launchd runs the worker without a readable pid');
+    }
+    const stamp = await participant(workerVault, { pid: state.pid });
+    if (!stamp) fail('unprotected_writer', `worker pid ${state.pid} has no participation stamp`);
+    if (stamp.protocol !== PARTICIPANT_PROTOCOL) fail('unprotected_writer', `worker pid ${state.pid} uses protocol ${stamp.protocol}`);
+    if (stamp.pid !== state.pid) fail('unprotected_writer', `participation stamp names pid ${stamp.pid}, launchd runs ${state.pid}`);
+    if (stamp.vault !== workerVault) fail('unprotected_writer', `participation stamp names ${stamp.vault}, not ${workerVault}`);
+    const started = Date.parse(stamp.started_at);
+    if (!Number.isFinite(started)) fail('unprotected_writer', 'participation stamp has no valid start time');
+    if (started > now + 300_000) fail('unprotected_writer', 'participation stamp is in the future');
+    const proof = await verifyParticipationProof(workerVault, stamp, state.pid, socketRoot, {
+      probeTimeoutMs,
+      retryDelayMs,
+      maxTimeoutRetries,
+    });
+    if (workerVault === canonical) active = { active: true, canonical, pid: state.pid, proof };
   }
-  const stamp = await participant(canonical, { pid: state.pid });
-  if (!stamp) fail('unprotected_writer', `worker pid ${state.pid} has no participation stamp`);
-  if (stamp.protocol !== PARTICIPANT_PROTOCOL) fail('unprotected_writer', `worker pid ${state.pid} uses protocol ${stamp.protocol}`);
-  if (stamp.pid !== state.pid) fail('unprotected_writer', `participation stamp names pid ${stamp.pid}, launchd runs ${state.pid}`);
-  if (stamp.vault !== canonical) fail('unprotected_writer', `participation stamp names ${stamp.vault}, not ${canonical}`);
-  const started = Date.parse(stamp.started_at);
-  if (!Number.isFinite(started)) fail('unprotected_writer', 'participation stamp has no valid start time');
-  if (started > now + 300_000) fail('unprotected_writer', 'participation stamp is in the future');
-  const proof = await verifyParticipationProof(canonical, stamp, state.pid, socketRoot, {
-    probeTimeoutMs,
-    retryDelayMs,
-    maxTimeoutRetries,
-  });
-  return { active: true, canonical, pid: state.pid, proof };
+  return active ?? { active: false, canonical, pid: null };
 }
 
 // A stamp alone cannot prove the pid still runs the worker, because pids are reused.
