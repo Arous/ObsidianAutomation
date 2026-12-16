@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs';
 import { mkdir, readFile, stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
@@ -61,6 +62,14 @@ import {
   inspectWorkerHealth,
   planInboxPromotion,
 } from './worker-health.js';
+import {
+  findRelatedNotes,
+  indexVault,
+  openSynapseDb,
+  searchSynapse,
+  synapseDbPath,
+  synapseStatus,
+} from './synapse/index.js';
 
 
 const HELP = `Obsidian AI 자동 분류 v1
@@ -95,6 +104,10 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation note search [--query <text>] [--all-terms] [--field key=value]... [--topic <topic>]... [--topic-any <topics>]... [--tag <tag>]... [--tag-any <tags>]... [--text <literal>] [--scope all|inbox|notes|review|lore|second-brain] [--sort relevance|updated] [--snippets <0..3>] [--fields a,b] [--limit <n>] [--json]
   obsidian-automation lock status [--vault <path>]
   obsidian-automation lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
+  obsidian-automation synapse index [--full] [--no-embed] [--json]
+  obsidian-automation synapse related <vault-relative.md> [--k <n>] [--explain] [--json]
+  obsidian-automation synapse search --query <text> [--k <n>] [--no-embed] [--json]
+  obsidian-automation synapse status [--json]
   각 명령에서 --config-root <dir>을 지정할 수 있습니다.
 `;
 
@@ -448,6 +461,42 @@ export async function runCli(argv, {
     downgradePublicInputsToV2,
     planInboxPromotion,
     approveInboxPromotionDraft,
+    synapseIndex: ({ config, stateRoot, full, noEmbed }) => indexVault({ config, stateRoot, full, noEmbed }),
+    synapseRelated: ({ config, stateRoot, notePath, k, explain }) => {
+      const dbPath = synapseDbPath(config, stateRoot);
+      if (!existsSync(dbPath)) {
+        throw Object.assign(new Error('synapse_db_missing'), {
+          code: 'synapse_db_missing',
+          detail: `Run "obsidian-automation synapse index" first (${dbPath})`,
+        });
+      }
+      const db = openSynapseDb(dbPath, { readOnly: true });
+      try {
+        return findRelatedNotes({ db, notePath, k, explain, config });
+      } finally {
+        db.close();
+      }
+    },
+    synapseSearch: async ({ config, stateRoot, query, k, noEmbed }) => {
+      const dbPath = synapseDbPath(config, stateRoot);
+      if (!existsSync(dbPath)) {
+        throw Object.assign(new Error('synapse_db_missing'), {
+          code: 'synapse_db_missing',
+          detail: `Run "obsidian-automation synapse index" first (${dbPath})`,
+        });
+      }
+      const db = openSynapseDb(dbPath, { readOnly: true });
+      try {
+        return await searchSynapse({ db, query, k, noEmbed, config, stateRoot });
+      } finally {
+        db.close();
+      }
+    },
+    synapseStatus: ({ config, stateRoot }) => synapseStatus({
+      dbPath: synapseDbPath(config, stateRoot),
+      config,
+      stateRoot,
+    }),
     ...deps,
   };
   const [command = 'help', subcommand, ...rest] = stripped;
@@ -1046,6 +1095,137 @@ export async function runCli(argv, {
       }
       await workerCommand(config, d.stateRoot(), d);
       return 0;
+    }
+    if (command === 'synapse') {
+      const parsePositiveK = (raw) => {
+        const num = Number(raw);
+        return Number.isInteger(num) && num >= 1 && num <= 100 ? num : null;
+      };
+      if (subcommand === 'index') {
+        const options = {};
+        for (const flag of rest) {
+          if (!['--full', '--no-embed', '--json'].includes(flag) || Object.hasOwn(options, flag)) return 2;
+          options[flag] = true;
+        }
+        const config = await d.load();
+        const result = await d.synapseIndex({
+          config,
+          stateRoot: d.stateRoot(),
+          full: options['--full'] === true,
+          noEmbed: options['--no-embed'] === true,
+        });
+        if (options['--json']) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(`synapse_index scanned=${result.scanned} indexed=${result.indexed} skipped=${result.skipped} removed=${result.removed} chunks=${result.chunks_total} embedded=${result.chunks_embedded} mode=${result.embed_mode} duration_ms=${result.duration_ms}`);
+        }
+        return 0;
+      }
+      if (subcommand === 'related') {
+        const options = {};
+        let notePath = null;
+        for (let index = 0; index < rest.length; index += 1) {
+          const arg = rest[index];
+          if (arg === '--explain' || arg === '--json') {
+            if (Object.hasOwn(options, arg)) return 2;
+            options[arg] = true;
+            continue;
+          }
+          if (arg === '--k') {
+            if (Object.hasOwn(options, arg)) return 2;
+            const value = rest[++index];
+            const kVal = parsePositiveK(value);
+            if (!kVal) return 2;
+            options[arg] = kVal;
+            continue;
+          }
+          if (arg.startsWith('--') || notePath !== null) return 2;
+          notePath = arg;
+        }
+        if (!notePath) return 2;
+        const config = await d.load();
+        const result = await d.synapseRelated({
+          config,
+          stateRoot: d.stateRoot(),
+          notePath,
+          k: options['--k'] ?? 8,
+          explain: options['--explain'] === true,
+        });
+        if (options['--json']) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(`# ${result.note.path} (${result.mode})`);
+          for (const c of result.candidates) {
+            const pol = `${c.external_policy.tier}:${c.external_policy.allowed ? 'allow' : c.external_policy.reason}`;
+            write(`${c.score}\t${c.cos ?? '-'}\t[${pol}]\t${c.path}`);
+          }
+        }
+        return 0;
+      }
+      if (subcommand === 'search') {
+        const options = {};
+        for (let index = 0; index < rest.length; index += 1) {
+          const flag = rest[index];
+          if (flag === '--no-embed' || flag === '--json') {
+            if (Object.hasOwn(options, flag)) return 2;
+            options[flag] = true;
+            continue;
+          }
+          if (flag === '--query') {
+            if (Object.hasOwn(options, flag)) return 2;
+            const value = rest[++index];
+            if (value === undefined || !value.trim() || value.startsWith('--')) return 2;
+            options[flag] = value;
+            continue;
+          }
+          if (flag === '--k') {
+            if (Object.hasOwn(options, flag)) return 2;
+            const value = rest[++index];
+            const kVal = parsePositiveK(value);
+            if (!kVal) return 2;
+            options[flag] = kVal;
+            continue;
+          }
+          return 2;
+        }
+        if (!options['--query']) return 2;
+        const config = await d.load();
+        const result = await d.synapseSearch({
+          config,
+          stateRoot: d.stateRoot(),
+          query: options['--query'],
+          k: options['--k'] ?? 10,
+          noEmbed: options['--no-embed'] === true,
+        });
+        if (options['--json']) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(`# ${result.query} (${result.mode}, ${result.results.length})`);
+          for (const r of result.results) {
+            write(`${r.score}\t${r.path}\t${r.section}`);
+          }
+        }
+        return 0;
+      }
+      if (subcommand === 'status') {
+        let json = false;
+        for (const flag of rest) {
+          if (flag === '--json' && !json) { json = true; continue; }
+          return 2;
+        }
+        const config = await d.load();
+        const result = await d.synapseStatus({
+          config,
+          stateRoot: d.stateRoot(),
+        });
+        if (json) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(`synapse_status db_exists=${result.db_exists} notes=${result.counts?.notes_total ?? 0} chunks=${result.counts?.chunks_total ?? 0} tier=${result.external_judge.local_only_tier}`);
+        }
+        return 0;
+      }
+      return 2;
     }
     writeError(HELP);
     return 2;

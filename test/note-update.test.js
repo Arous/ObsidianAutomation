@@ -1663,3 +1663,67 @@ test('CLI --config-root loads local_only_author_frontmatter from config.json', a
   assert.equal(updatedJson.classification_input, 'local_only');
   assert.equal(await readFile(space.file('00 수집함/design.md'), 'utf8'), next);
 });
+
+test('synapse_links and synapse_checked are protected automation fields', async (t) => {
+  const space = await workspace(t);
+  for (const extra of ['synapse_links: ["[[10 노트/대상]]"]\n', 'synapse_checked: 2026-12-16\n']) {
+    assert.equal(await errorCode(runNotePublish({
+      config: space.config,
+      stateRoot: space.stateRoot,
+      relativePath: '00 수집함/synapse-check.md',
+      source: SOURCE,
+      replacementText: noteText({ extra }),
+      apply: space.apply,
+      activation: space.activation,
+    })), 'automation_field_added');
+  }
+
+  const original = noteText({
+    extra: 'synapse_links:\n  - "[[10 노트/대상]]"\nsynapse_checked: 2026-12-16\n',
+  });
+  await space.write('10 노트/기술.md', original);
+
+  const preserved = noteText({
+    extra: 'synapse_links:\n  - "[[10 노트/대상]]"\nsynapse_checked: 2026-12-16\n',
+    body: '갱신 본문\n',
+  });
+  const okResult = await runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    source: SOURCE,
+    expectedText: original,
+    replacementText: preserved,
+    apply: space.apply,
+    activation: space.activation,
+  });
+  assert.equal(okResult.status, 'updated');
+
+  const changedLinks = noteText({
+    extra: 'synapse_links:\n  - "[[10 노트/다른]]"\nsynapse_checked: 2026-12-16\n',
+  });
+  assert.equal(await errorCode(runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    source: SOURCE,
+    expectedText: preserved,
+    replacementText: changedLinks,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'automation_field_changed');
+
+  const removedChecked = noteText({
+    extra: 'synapse_links:\n  - "[[10 노트/대상]]"\n',
+  });
+  assert.equal(await errorCode(runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/기술.md',
+    source: SOURCE,
+    expectedText: preserved,
+    replacementText: removedChecked,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'automation_field_removed');
+});
