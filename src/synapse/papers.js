@@ -5,7 +5,10 @@ import { kstDateString } from '../jev-shadow.js';
 import { tokenizeKoEn } from '../note-search.js';
 import { parseGithubUrl } from '../url-normalize.js';
 import { recordSynapseRun } from './activity.js';
+import { loadPaperAxes } from './paper-axes.js';
 import { openSynapseDb } from './schema.js';
+
+export const LAB_HANDOFF_SCHEMA = 'synapse-lab-handoff/v1';
 
 export const DEFAULT_ARXIV_API_URL = 'https://export.arxiv.org/api/query';
 export const DEFAULT_ARXIV_TIMEOUT_MS = 15_000;
@@ -279,7 +282,7 @@ function extractGithubRepoUrl(texts) {
   return null;
 }
 
-function validateAxis(axis, { allowAll = true } = {}) {
+function validateAxis(axis, { allowAll = true, axesMap = PAPER_AXES } = {}) {
   if (typeof axis !== 'string' || !axis.trim()) {
     throw codedError('invalid_axis', String(axis));
   }
@@ -288,7 +291,7 @@ function validateAxis(axis, { allowAll = true } = {}) {
     if (!allowAll) throw codedError('invalid_axis', clean);
     return 'all';
   }
-  if (!Object.hasOwn(PAPER_AXES, clean)) {
+  if (!axesMap || !Object.hasOwn(axesMap, clean)) {
     throw codedError('invalid_axis', clean);
   }
   return clean;
@@ -415,15 +418,19 @@ export function buildArxivQueryUrl(axis, {
   maxResults = 25,
   baseUrl = DEFAULT_ARXIV_API_URL,
   fetchImpl = globalThis.fetch,
+  axesMap = null,
 } = {}) {
-  const validAxis = validateAxis(axis, { allowAll: true });
+  const effectiveAxesMap = axesMap ?? PAPER_AXES;
+  const validAxis = validateAxis(axis, { allowAll: true, axesMap: effectiveAxesMap });
   const validMaxResults = validateBoundedInt(maxResults, 1, 100, 'invalid_max_results');
   const safeBase = validateArxivEndpoint(baseUrl, fetchImpl);
 
-  const axisKeys = validAxis === 'all' ? Object.keys(PAPER_AXES) : [validAxis];
+  const axisKeys = validAxis === 'all'
+    ? Object.keys(effectiveAxesMap).filter((k) => !axesMap || !effectiveAxesMap[k]?.status || effectiveAxesMap[k].status === 'active')
+    : [validAxis];
   const terms = [];
   for (const key of axisKeys) {
-    for (const term of PAPER_AXES[key].queryTerms) {
+    for (const term of effectiveAxesMap[key]?.queryTerms ?? []) {
       const clean = term.replaceAll('"', '').trim();
       if (clean) terms.push(`all:"${clean}"`);
     }
@@ -442,7 +449,7 @@ function escapeRegExp(value) {
   return value.replace(/[.*+?^${}()|[\]\\]/gu, '\\$&');
 }
 
-const COMPILED_KEYWORD_PATTERNS = (() => {
+const KEYWORD_PATTERN_CACHE = (() => {
   const cache = new Map();
   for (const axisSpec of Object.values(PAPER_AXES)) {
     for (const kw of axisSpec.keywords) {
@@ -456,15 +463,18 @@ const COMPILED_KEYWORD_PATTERNS = (() => {
 })();
 
 function matchesKeyword(textLower, keywordLower) {
-  const pattern = COMPILED_KEYWORD_PATTERNS.get(keywordLower);
-  return pattern ? pattern.test(textLower) : textLower.includes(keywordLower);
+  let pattern = KEYWORD_PATTERN_CACHE.get(keywordLower);
+  if (!pattern) {
+    pattern = new RegExp(`(?<![a-z0-9])${escapeRegExp(keywordLower)}(?![a-z0-9])`, 'iu');
+    KEYWORD_PATTERN_CACHE.set(keywordLower, pattern);
+  }
+  return pattern.test(textLower);
 }
 
-function computeAxisKeywordHits(titleLower, abstractLower, axisKey) {
-  const axisSpec = PAPER_AXES[axisKey];
-  const w = axisSpec.weights;
+function computeAxisKeywordHits(titleLower, abstractLower, axisSpec) {
+  const w = axisSpec?.weights ?? PAPER_AXES.harness.weights;
   let hits = 0;
-  for (const kw of axisSpec.keywords) {
+  for (const kw of axisSpec?.keywords ?? []) {
     const kwLower = kw.toLowerCase();
     if (matchesKeyword(titleLower, kwLower)) {
       hits += w.title_hit;
@@ -557,7 +567,7 @@ function scoreVaultTermOverlap(paper, termIndex, noteRows, weights) {
   };
 }
 
-function scorePaperEntry(entry, { requestedAxis, activeAxes, termIndex, noteRows }) {
+function scorePaperEntry(entry, { requestedAxis, activeAxes, axesById, termIndex, noteRows }) {
   const titleLower = entry.title.toLowerCase();
   const abstractLower = entry.abstract.toLowerCase();
 
@@ -567,10 +577,10 @@ function scorePaperEntry(entry, { requestedAxis, activeAxes, termIndex, noteRows
   let bestAxisHits = 0;
 
   if (requestedAxis !== 'all') {
-    bestAxisHits = computeAxisKeywordHits(titleLower, abstractLower, requestedAxis);
+    bestAxisHits = computeAxisKeywordHits(titleLower, abstractLower, axesById[requestedAxis]);
   } else {
     for (const ax of activeAxes) {
-      const hits = computeAxisKeywordHits(titleLower, abstractLower, ax);
+      const hits = computeAxisKeywordHits(titleLower, abstractLower, axesById[ax]);
       if (hits > bestAxisHits || (hits === bestAxisHits && hits > 0 && ax === entry.fetchedAxis)) {
         bestAxisHits = hits;
         bestAxis = ax;
@@ -578,7 +588,8 @@ function scorePaperEntry(entry, { requestedAxis, activeAxes, termIndex, noteRows
     }
   }
 
-  const weights = PAPER_AXES[bestAxis].weights;
+  const axisSpec = axesById[bestAxis] ?? PAPER_AXES[bestAxis] ?? PAPER_AXES.harness;
+  const weights = axisSpec.weights ?? PAPER_AXES.harness.weights;
   const { termOverlap, matchedNoteIds } = scoreVaultTermOverlap(entry, termIndex, noteRows, weights);
   const codeBonus = entry.code_url ? weights.code_bonus : 0;
   const totalScore = Number((bestAxisHits + termOverlap + codeBonus).toFixed(4));
@@ -587,7 +598,7 @@ function scorePaperEntry(entry, { requestedAxis, activeAxes, termIndex, noteRows
     paper_id: entry.paper_id,
     source: entry.source,
     axis: bestAxis,
-    axis_label: PAPER_AXES[bestAxis].label,
+    axis_label: axisSpec.label ?? bestAxis,
     title: entry.title,
     authors: entry.authors,
     published_at: entry.published_at,
@@ -605,13 +616,90 @@ function scorePaperEntry(entry, { requestedAxis, activeAxes, termIndex, noteRows
   };
 }
 
-function resolveActiveAxes(config) {
-  const configured = config?.synapse?.papers?.axes;
-  if (Array.isArray(configured) && configured.length > 0) {
-    const valid = configured.filter((ax) => typeof ax === 'string' && Object.hasOwn(PAPER_AXES, ax));
-    if (valid.length > 0) return valid;
+function comparePaperCandidates(a, b) {
+  return (
+    (b.score - a.score)
+    || String(b.published_at ?? '').localeCompare(String(a.published_at ?? ''))
+    || a.paper_id.localeCompare(b.paper_id)
+  );
+}
+
+function matchesAxisExcludeKeywords(title, abstract, excludeKeywords) {
+  if (!Array.isArray(excludeKeywords) || excludeKeywords.length === 0) return false;
+  const combinedLower = `${title ?? ''} ${abstract ?? ''}`.toLowerCase();
+  for (const rawKw of excludeKeywords) {
+    if (typeof rawKw !== 'string') continue;
+    const kwLower = rawKw.trim().toLowerCase();
+    if (kwLower && combinedLower.includes(kwLower)) return true;
   }
-  return Object.keys(PAPER_AXES);
+  return false;
+}
+
+function selectFairRoundRobinCandidates(eligible, scannedAxisSpecs, dailyLimit) {
+  if (eligible.length === 0 || dailyLimit <= 0 || scannedAxisSpecs.length === 0) return [];
+
+  const buckets = new Map();
+  const quotas = new Map();
+  for (const spec of scannedAxisSpecs) {
+    buckets.set(spec.id, []);
+    const q = Number.isInteger(spec.daily_quota) && spec.daily_quota >= 1 ? spec.daily_quota : 1;
+    quotas.set(spec.id, q);
+  }
+  for (const item of eligible) {
+    let bucket = buckets.get(item.axis);
+    if (!bucket) {
+      bucket = [];
+      buckets.set(item.axis, bucket);
+      quotas.set(item.axis, 1);
+    }
+    bucket.push(item);
+  }
+  for (const bucket of buckets.values()) {
+    bucket.sort(comparePaperCandidates);
+  }
+
+  const cursors = new Map([...buckets.keys()].map((id) => [id, 0]));
+  const selected = [];
+  const maxQuota = Math.max(0, ...quotas.values());
+
+  // Phase 1: Fair round-robin across axes within each axis's daily_quota.
+  for (let round = 0; round < maxQuota && selected.length < dailyLimit; round += 1) {
+    const roundOffers = [];
+    for (const [axisId, bucket] of buckets.entries()) {
+      const idx = cursors.get(axisId) ?? 0;
+      if (round < (quotas.get(axisId) ?? 1) && idx < bucket.length) {
+        roundOffers.push(bucket[idx]);
+      }
+    }
+    if (roundOffers.length === 0) break;
+    roundOffers.sort(comparePaperCandidates);
+    for (const cand of roundOffers) {
+      if (selected.length >= dailyLimit) break;
+      selected.push(cand);
+      cursors.set(cand.axis, (cursors.get(cand.axis) ?? 0) + 1);
+    }
+  }
+
+  // Phase 2: Fair round-robin spillover by score so one noisy axis cannot monopolize remaining slots.
+  while (selected.length < dailyLimit) {
+    const spillOffers = [];
+    for (const [axisId, bucket] of buckets.entries()) {
+      const idx = cursors.get(axisId) ?? 0;
+      if (idx < bucket.length) {
+        spillOffers.push(bucket[idx]);
+      }
+    }
+    if (spillOffers.length === 0) break;
+    spillOffers.sort(comparePaperCandidates);
+    for (const cand of spillOffers) {
+      if (selected.length >= dailyLimit) break;
+      selected.push(cand);
+      cursors.set(cand.axis, (cursors.get(cand.axis) ?? 0) + 1);
+    }
+  }
+
+  selected.sort(comparePaperCandidates);
+  return selected;
 }
 
 async function fetchAxisFeed(url, { axisKey, fetchImpl, timeoutMs }) {
@@ -672,12 +760,12 @@ function parseJsonArrayColumn(raw, fallbackCommaSplit = false) {
     : [];
 }
 
-function hydratePaperRow(row) {
+function hydratePaperRow(row, axesById = PAPER_AXES) {
   return {
     paper_id: row.paper_id,
     source: row.source,
     axis: row.axis,
-    axis_label: PAPER_AXES[row.axis]?.label ?? row.axis,
+    axis_label: axesById?.[row.axis]?.label ?? PAPER_AXES[row.axis]?.label ?? row.axis,
     title: row.title,
     authors: parseJsonArrayColumn(row.authors, true),
     published_at: row.published_at ?? null,
@@ -719,7 +807,9 @@ export async function watchPapers({
     );
   }
 
-  const validAxis = validateAxis(axis, { allowAll: true });
+  const loadedAxes = loadPaperAxes({ stateRoot, config });
+  const axesById = loadedAxes.by_id;
+  const validAxis = validateAxis(axis, { allowAll: true, axesMap: axesById });
   const rawMaxResults = maxResults !== null && maxResults !== undefined
     ? maxResults
     : (config?.synapse?.papers?.max_results_per_axis ?? 25);
@@ -741,8 +831,11 @@ export async function watchPapers({
   const effectiveBaseUrl = baseUrl ?? config?.synapse?.papers?.base_url ?? DEFAULT_ARXIV_API_URL;
   validateArxivEndpoint(effectiveBaseUrl, fetchImpl);
 
-  const activeAxes = resolveActiveAxes(config);
-  const axesToFetch = validAxis === 'all' ? activeAxes : [validAxis];
+  const scannedAxisSpecs = validAxis === 'all'
+    ? loadedAxes.axes.filter((ax) => ax.status === 'active')
+    : [axesById[validAxis]];
+  const activeAxes = scannedAxisSpecs.map((ax) => ax.id);
+  const axesToFetch = activeAxes;
   const isCustomFetch = fetchImpl !== globalThis.fetch;
 
   // Fetch all feeds strictly BEFORE opening any SQLite transaction.
@@ -757,6 +850,7 @@ export async function watchPapers({
       maxResults: effectiveMaxResults,
       baseUrl: effectiveBaseUrl,
       fetchImpl,
+      axesMap: axesById,
     });
     const { entries, error } = await fetchAxisFeed(queryUrl, {
       axisKey: ax,
@@ -811,20 +905,28 @@ export async function watchPapers({
     }
 
     const termIndex = buildVaultTermIndex(db);
-    const scored = unseenEntries.map((entry) => scorePaperEntry(entry, {
-      requestedAxis: validAxis,
-      activeAxes,
-      termIndex,
-      noteRows,
-    }));
+    const scoredAll = activeAxes.length > 0
+      ? unseenEntries.map((entry) => scorePaperEntry(entry, {
+        requestedAxis: validAxis,
+        activeAxes,
+        axesById,
+        termIndex,
+        noteRows,
+      }))
+      : [];
 
-    scored.sort((a, b) => (
-      (b.score - a.score)
-      || String(b.published_at ?? '').localeCompare(String(a.published_at ?? ''))
-      || a.paper_id.localeCompare(b.paper_id)
-    ));
+    let excludedByKeywordCount = 0;
+    const eligible = [];
+    for (const candidate of scoredAll) {
+      const axisExclude = axesById[candidate.axis]?.excludeKeywords ?? [];
+      if (matchesAxisExcludeKeywords(candidate.title, candidate.abstract, axisExclude)) {
+        excludedByKeywordCount += 1;
+        continue;
+      }
+      eligible.push(candidate);
+    }
 
-    const candidates = scored.slice(0, effectiveDailyLimit);
+    const candidates = selectFairRoundRobinCandidates(eligible, scannedAxisSpecs, effectiveDailyLimit);
     let savedCount = 0;
 
     if (apply && candidates.length > 0) {
@@ -894,6 +996,7 @@ export async function watchPapers({
         axis: validAxis,
         fetched: fetchedCount,
         deduplicated,
+        excluded_by_keyword_count: excludedByKeywordCount,
         candidates_count: candidates.length,
         saved_count: savedCount,
         error_codes: [...new Set(errors.map((e) => e.code))],
@@ -905,6 +1008,7 @@ export async function watchPapers({
       axis: validAxis,
       fetched: fetchedCount,
       deduplicated,
+      excluded_by_keyword_count: excludedByKeywordCount,
       candidates_count: candidates.length,
       saved_count: savedCount,
       papers: candidates,
@@ -924,10 +1028,21 @@ export function listPapers({
   status = null,
   axis = null,
   limit = 20,
+  stateRoot = null,
+  config = null,
 } = {}) {
   if (!db) throw codedError('synapse_db_missing', 'db handle required');
+  const loadedAxes = stateRoot ? loadPaperAxes({ stateRoot, config }) : null;
+  const knownAxesMap = {
+    ...PAPER_AXES,
+    ...(loadedAxes?.by_id ?? {}),
+  };
+  if (axis !== null && axis !== undefined && typeof axis === 'string' && axis.trim() !== 'all' && !Object.hasOwn(knownAxesMap, axis.trim()) && hasTable(db, 'paper_watch')) {
+    const existsInDb = db.prepare('SELECT 1 AS ok FROM paper_watch WHERE axis = ? LIMIT 1').get(axis.trim());
+    if (existsInDb) knownAxesMap[axis.trim()] = { id: axis.trim(), label: axis.trim() };
+  }
   const validStatus = status !== null && status !== undefined ? validatePaperStatus(status) : null;
-  const rawAxis = axis !== null && axis !== undefined ? validateAxis(axis, { allowAll: true }) : null;
+  const rawAxis = axis !== null && axis !== undefined ? validateAxis(axis, { allowAll: true, axesMap: knownAxesMap }) : null;
   const validAxis = rawAxis && rawAxis !== 'all' ? rawAxis : null;
   const validLimit = validateBoundedInt(limit, 1, 100, 'invalid_limit');
 
@@ -958,7 +1073,7 @@ export function listPapers({
 
   return {
     papers_total: Number(totalRow?.c ?? 0),
-    papers: rows.map(hydratePaperRow),
+    papers: rows.map((r) => hydratePaperRow(r, knownAxesMap)),
   };
 }
 
@@ -1005,4 +1120,198 @@ export function triagePaper({
   }
 
   return hydratePaperRow(updated);
+}
+
+/**
+ * Export qualified paper_watch rows under synapse-lab-handoff/v1 for Paper & Fusion Lab Bot.
+ */
+export function exportPapersForLab({
+  config = null,
+  stateRoot = null,
+  dbPath = null,
+  db = null,
+  limit = 20,
+  axis = 'all',
+  includeAlreadyExported = false,
+  apply = false,
+  now = () => new Date(),
+} = {}) {
+  const t0 = performance.now();
+  const validLimit = validateBoundedInt(limit, 1, 200, 'invalid_limit');
+  const loadedAxes = loadPaperAxes({ stateRoot, config });
+  const validAxis = validateAxis(axis ?? 'all', { allowAll: true, axesMap: loadedAxes.by_id });
+
+  const targetDbPath = dbPath ?? config?.synapse?.db_path ?? (stateRoot ? path.join(stateRoot, 'synapse.db') : null);
+  if (!db && (!targetDbPath || (targetDbPath !== ':memory:' && !existsSync(targetDbPath)))) {
+    throw codedError(
+      'synapse_db_missing',
+      targetDbPath ? `Run "obsidian-automation synapse index" first (${targetDbPath})` : 'synapse.db path is not configured',
+    );
+  }
+
+  const eligibleAxisSpecs = validAxis === 'all'
+    ? loadedAxes.axes.filter((ax) => ax.status === 'active')
+    : [loadedAxes.by_id[validAxis]];
+  const eligibleById = new Map(eligibleAxisSpecs.map((ax) => [ax.id, ax]));
+
+  const nowDate = resolveNowDate(now);
+  const nowIso = nowDate.toISOString();
+  const todayKst = kstDateString(nowDate);
+
+  const ownsDb = !db;
+  const activeDb = db ?? openSynapseDb(targetDbPath, { readOnly: !apply });
+  try {
+    if (!hasTable(activeDb, 'paper_watch') || eligibleById.size === 0) {
+      if (apply) {
+        recordSynapseRun(activeDb, {
+          ts: nowIso,
+          kst_date: todayKst,
+          command: 'papers_export_lab',
+          mode: 'apply',
+          ok: 1,
+          duration_ms: Math.round(performance.now() - t0),
+          notes_scanned: 0,
+          notes_changed: 0,
+          notes_skipped: 0,
+          errors_count: 0,
+          summary_json: {
+            axis: validAxis,
+            exported_count: 0,
+            include_already_exported: Boolean(includeAlreadyExported),
+          },
+        });
+      }
+      return {
+        schema: LAB_HANDOFF_SCHEMA,
+        exported_at: nowIso,
+        mode: apply ? 'apply' : 'dry_run',
+        exported_count: 0,
+        items: [],
+      };
+    }
+
+    const exportedIds = new Set();
+    if (!includeAlreadyExported && hasTable(activeDb, 'paper_handoff')) {
+      for (const row of activeDb.prepare('SELECT paper_id FROM paper_handoff').all()) {
+        exportedIds.add(row.paper_id);
+        const norm = normalizePaperId(row.paper_id);
+        if (norm) exportedIds.add(norm);
+      }
+    }
+
+    const rows = activeDb.prepare(`
+      SELECT *
+      FROM paper_watch
+      WHERE status != 'dismissed'
+      ORDER BY score DESC, COALESCE(published_at, first_seen_at) DESC, paper_id ASC
+    `).all();
+
+    const items = [];
+    for (const row of rows) {
+      const axisSpec = eligibleById.get(row.axis);
+      if (!axisSpec) continue;
+
+      const normId = normalizePaperId(row.paper_id) ?? String(row.paper_id).trim();
+      if (!includeAlreadyExported && (exportedIds.has(row.paper_id) || exportedIds.has(normId))) {
+        continue;
+      }
+
+      const score = Number(row.score ?? 0);
+      let handoffReason = null;
+      if (axisSpec.handoff_policy === 'always') {
+        handoffReason = 'always';
+      } else if (
+        axisSpec.handoff_policy === 'threshold'
+        && score >= Number(axisSpec.handoff_threshold ?? 8.0)
+      ) {
+        handoffReason = 'threshold';
+      }
+      if (!handoffReason) continue;
+
+      const publishedIso = row.published_at || row.first_seen_at || nowIso;
+      const updatedIso = row.updated_at || publishedIso;
+      const cleanTitle = String(row.title || `arXiv:${normId}`).trim();
+      const cleanSummary = String(row.abstract || cleanTitle).trim();
+      const cleanUrl = String(row.url || `https://arxiv.org/abs/${normId}`).trim();
+
+      items.push({
+        paper_id: normId,
+        lab_candidate_id: `arxiv:${normId}`,
+        axis: row.axis,
+        handoff_reason: handoffReason,
+        synapse_score: Number(score.toFixed(4)),
+        title: cleanTitle,
+        summary: cleanSummary,
+        url: cleanUrl,
+        published: publishedIso,
+        updated: updatedIso,
+        code_url: row.code_url ?? null,
+      });
+
+      if (items.length >= validLimit) break;
+    }
+
+    if (apply) {
+      if (items.length > 0) {
+        const upsertHandoff = activeDb.prepare(`
+          INSERT INTO paper_handoff (
+            paper_id, lab_candidate_id, axis, handoff_reason, handoff_status,
+            lab_score, lab_category, exported_at, synced_at
+          ) VALUES (?, ?, ?, ?, 'exported', NULL, NULL, ?, NULL)
+          ON CONFLICT(paper_id) DO UPDATE SET
+            lab_candidate_id = excluded.lab_candidate_id,
+            axis = excluded.axis,
+            handoff_reason = excluded.handoff_reason,
+            exported_at = excluded.exported_at
+        `);
+        activeDb.exec('BEGIN IMMEDIATE');
+        try {
+          for (const item of items) {
+            upsertHandoff.run(
+              item.paper_id,
+              item.lab_candidate_id,
+              item.axis,
+              item.handoff_reason,
+              nowIso,
+            );
+          }
+          activeDb.exec('COMMIT');
+        } catch (error) {
+          try { activeDb.exec('ROLLBACK'); } catch { /* ignore */ }
+          throw error;
+        }
+        if (targetDbPath && targetDbPath !== ':memory:') {
+          activeDb.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+        }
+      }
+
+      recordSynapseRun(activeDb, {
+        ts: nowIso,
+        kst_date: todayKst,
+        command: 'papers_export_lab',
+        mode: 'apply',
+        ok: 1,
+        duration_ms: Math.round(performance.now() - t0),
+        notes_scanned: rows.length,
+        notes_changed: items.length,
+        notes_skipped: Math.max(0, rows.length - items.length),
+        errors_count: 0,
+        summary_json: {
+          axis: validAxis,
+          exported_count: items.length,
+          include_already_exported: Boolean(includeAlreadyExported),
+        },
+      });
+    }
+
+    return {
+      schema: LAB_HANDOFF_SCHEMA,
+      exported_at: nowIso,
+      mode: apply ? 'apply' : 'dry_run',
+      exported_count: items.length,
+      items,
+    };
+  } finally {
+    if (ownsDb) activeDb.close();
+  }
 }

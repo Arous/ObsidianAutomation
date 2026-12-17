@@ -2,6 +2,7 @@ import path from 'node:path';
 
 import { getDailyAppliedNoteCount, getSynapseActivity, recordSynapseRun } from './activity.js';
 import { createEmbedClient, formatDocumentInput, formatQueryInput } from './embed-client.js';
+import { SYNAPSE_GUIDE_SCHEMA, buildSynapseGuide } from './guide.js';
 import { IDEA_SIGNALS, discoverIdeas, discoverIdeasReadOnly, listSynapseIdeas } from './ideas.js';
 import { indexVault, resolveSynapseRoots } from './indexer.js';
 import {
@@ -25,11 +26,27 @@ import {
 } from './jev.js';
 import { formatWikilinkTarget, isSkipLinkNote, linkVault } from './linker.js';
 import {
+  AXIS_STATUSES,
+  DEFAULT_PAPER_AXES,
+  HANDOFF_POLICIES,
+  PAPER_AXES_SCHEMA,
+  addPaperAxis,
+  listPaperAxes,
+  loadPaperAxes,
+  mutePaperAxis,
+  paperAxesFilePath,
+  setPaperAxisStatus,
+  validateAxisId,
+  validatePaperAxisRecord,
+} from './paper-axes.js';
+import {
   DEFAULT_ARXIV_API_URL,
   DEFAULT_ARXIV_TIMEOUT_MS,
+  LAB_HANDOFF_SCHEMA,
   PAPER_AXES,
   PAPER_STATUSES,
   buildArxivQueryUrl,
+  exportPapersForLab,
   listPapers,
   normalizePaperId,
   parseArxivAtom,
@@ -57,24 +74,32 @@ export function synapseRuntimeDir(config, stateRoot) {
 }
 
 export {
+  AXIS_STATUSES,
   DEFAULT_ARXIV_API_URL,
   DEFAULT_ARXIV_TIMEOUT_MS,
   DEFAULT_JEV_CONCURRENCY,
   DEFAULT_JEV_TIMEOUT_MS,
+  DEFAULT_PAPER_AXES,
+  HANDOFF_POLICIES,
   IDEA_SIGNALS,
   JEV_FALLBACK_COST_PER_M_INPUT_USD,
   JEV_PROMPT_VERSION,
   JEV_RELATIONS,
   JEV_V2_PREDICATE,
+  LAB_HANDOFF_SCHEMA,
   MCP_PROTOCOL_VERSIONS,
   PAPER_AXES,
+  PAPER_AXES_SCHEMA,
   PAPER_STATUSES,
+  SYNAPSE_GUIDE_SCHEMA,
   SYNAPSE_MCP_TOOLS,
   SYNAPSE_SCHEMA_VERSION,
+  addPaperAxis,
   bufferToInt8,
   buildArxivQueryUrl,
   buildJevPairInput,
   buildL1Payload,
+  buildSynapseGuide,
   computeJevCacheKey,
   computePairAuditHash,
   cosineInt8,
@@ -83,6 +108,7 @@ export {
   discoverIdeas,
   discoverIdeasReadOnly,
   evaluateExternalPolicy,
+  exportPapersForLab,
   findRelatedNotes,
   formatDocumentInput,
   formatQueryInput,
@@ -98,12 +124,16 @@ export {
   judgePairsBatch,
   l2Normalize,
   linkVault,
+  listPaperAxes,
   listPapers,
   listSynapseIdeas,
+  loadPaperAxes,
   meanNoteVector,
+  mutePaperAxis,
   normalizePaperId,
   normalizeTermCandidates,
   openSynapseDb,
+  paperAxesFilePath,
   parseArxivAtom,
   parseVaultNote,
   quantizeInt8,
@@ -113,7 +143,10 @@ export {
   searchSynapse,
   sectionRole,
   serveSynapseMcp,
+  setPaperAxisStatus,
   synapseStatus,
   triagePaper,
+  validateAxisId,
+  validatePaperAxisRecord,
   watchPapers,
 };
