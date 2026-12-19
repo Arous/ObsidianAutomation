@@ -159,8 +159,8 @@ function insertSampleNotes(db) {
   };
 }
 
-test('schema bumps to v3, migrates v1 DB idempotently, and keeps readOnly v1 DB untouched', async (t) => {
-  assert.equal(SYNAPSE_SCHEMA_VERSION, 3);
+test('schema bumps to v4, migrates v1 DB idempotently, and keeps readOnly v1 DB untouched', async (t) => {
+  assert.equal(SYNAPSE_SCHEMA_VERSION, 4);
   const dir = await mkdtemp(path.join(tmpdir(), 'synapse-schema-v2-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const dbPath = path.join(dir, 'synapse.db');
@@ -213,7 +213,7 @@ test('schema bumps to v3, migrates v1 DB idempotently, and keeps readOnly v1 DB 
     const rw1 = openSynapseDb(dbPath);
     try {
       const ver = rw1.prepare(`SELECT value FROM schema_meta WHERE key = 'version'`).get().value;
-      assert.equal(ver, '3');
+      assert.equal(ver, '4');
       const tables = rw1.prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'synapse_run_log'`).all();
       assert.equal(tables.length, 1);
       const indexes = rw1.prepare(`
@@ -230,7 +230,7 @@ test('schema bumps to v3, migrates v1 DB idempotently, and keeps readOnly v1 DB 
     // Re-opening read-write is idempotent.
     const rw2 = openSynapseDb(dbPath);
     try {
-      assert.equal(rw2.prepare(`SELECT value FROM schema_meta WHERE key = 'version'`).get().value, '3');
+      assert.equal(rw2.prepare(`SELECT value FROM schema_meta WHERE key = 'version'`).get().value, '4');
     } finally {
       rw2.close();
     }
@@ -353,7 +353,7 @@ test('activity records runs with KST boundary, sanitizes summary_json, counts da
     }
 
     const activity = getSynapseActivity({ db, days: 7, now: new Date('2026-12-16T12:00:00.000Z') });
-    assert.equal(activity.schema_version, 3);
+    assert.equal(activity.schema_version, 4);
     assert.equal(activity.period_days, 7);
     assert.deepEqual(activity.kst_range, { from: '2026-12-10', to: '2026-12-16' });
     // Function form of `now` (e.g. () => Date) also resolves KST range accurately.

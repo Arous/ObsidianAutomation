@@ -16,12 +16,16 @@ import { defaultConfig, loadConfig, saveConfig } from '../src/config.js';
 import {
   PAPER_AXES,
   PAPER_STATUSES,
+  addPaperAxis,
   buildArxivQueryUrl,
+  exportPapersForLab,
   judgePairWithJev,
   listPapers,
+  mutePaperAxis,
   normalizePaperId,
   openSynapseDb,
   parseArxivAtom,
+  setPaperAxisStatus,
   triagePaper,
   watchPapers,
 } from '../src/synapse/index.js';
@@ -792,4 +796,462 @@ test('standalone top-level await processes stay alive across sleep() in watchPap
   assert.equal(stderr, '');
   const summary = JSON.parse(stdout.trim());
   assert.deepEqual(summary, { ok: true, jevCalls: 2 });
+});
+
+test('watchPapers enforces dynamic active axes, excludeKeywords filtering, round-robin quota fairness, and score-fair spillover', async (t) => {
+  const { cfg, state, dbPath } = await createTempPapersEnv(t);
+  openSynapseDb(dbPath).close();
+
+  // Pause tool_boundary, exclude overconfidence_calibration, add custom axis, mute 'medical' on memory_context.
+  setPaperAxisStatus({ stateRoot: state, id: 'tool_boundary', status: 'paused', apply: true });
+  setPaperAxisStatus({ stateRoot: state, id: 'overconfidence_calibration', status: 'excluded', apply: true });
+  mutePaperAxis({ stateRoot: state, id: 'memory_context', excludeKeywords: ['medical', 'SURVEY'], apply: true });
+  addPaperAxis({
+    stateRoot: state,
+    id: 'kv_routing',
+    label: 'KV 라우팅',
+    handoff_policy: 'threshold',
+    handoff_threshold: 6.0,
+    daily_quota: 1,
+    queryTerms: ['cascade router'],
+    keywords: ['cascade router', 'token routing'],
+    apply: true,
+  });
+
+  // Build noisy feed: self_eval (quota=1) floods 6 ultra-high-scoring papers, memory_context (quota=2) has 2 valid + 2 muted,
+  // harness (quota=2) has 2 valid, kv_routing (quota=1) has 1 valid.
+  const entriesXml = [];
+  for (let i = 1; i <= 6; i += 1) {
+    entriesXml.push(`
+      <entry>
+        <id>http://arxiv.org/abs/2612.4000${i}v1</id>
+        <published>2026-12-16T1${i}:00:00Z</published>
+        <title>Self-Improvement Agent Evaluation Judge Reliability Rubric Calibration ${i}</title>
+        <summary>Verifier benchmark llm-as-a-judge self-correction self-reflection rubric. https://github.com/org/eval-${i}</summary>
+        <author><name>Eval Author</name></author>
+      </entry>`);
+  }
+  entriesXml.push(`
+    <entry>
+      <id>http://arxiv.org/abs/2612.50001v1</id>
+      <published>2026-12-16T08:00:00Z</published>
+      <title>Agent Memory and Retrieval Memory Architecture</title>
+      <summary>Working memory management for long-context agents.</summary>
+      <author><name>Mem Author</name></author>
+    </entry>
+    <entry>
+      <id>http://arxiv.org/abs/2612.50002v1</id>
+      <published>2026-12-16T07:00:00Z</published>
+      <title>Context Compression via Episodic Memory</title>
+      <summary>Compaction for agent memory context window.</summary>
+      <author><name>Mem Author 2</name></author>
+    </entry>
+    <entry>
+      <id>http://arxiv.org/abs/2612.50003v1</id>
+      <published>2026-12-16T09:00:00Z</published>
+      <title>Agent Memory for Medical Imaging</title>
+      <summary>Episodic memory context compression in hospitals.</summary>
+      <author><name>Muted Medical</name></author>
+    </entry>
+    <entry>
+      <id>http://arxiv.org/abs/2612.50004v1</id>
+      <published>2026-12-16T09:30:00Z</published>
+      <title>Comprehensive Literature Survey on Agent Memory</title>
+      <summary>Retrieval memory compaction review.</summary>
+      <author><name>Muted Survey</name></author>
+    </entry>
+    <entry>
+      <id>http://arxiv.org/abs/2612.60001v1</id>
+      <published>2026-12-16T06:00:00Z</published>
+      <title>Coding Agent Harness</title>
+      <summary>Multi-agent workflow orchestration.</summary>
+      <author><name>Harness 1</name></author>
+    </entry>
+    <entry>
+      <id>http://arxiv.org/abs/2612.60002v1</id>
+      <published>2026-12-16T05:00:00Z</published>
+      <title>Tool-Use Loop Subagent</title>
+      <summary>Agentic workflow code agent.</summary>
+      <author><name>Harness 2</name></author>
+    </entry>
+    <entry>
+      <id>http://arxiv.org/abs/2612.60003v1</id>
+      <published>2026-12-16T04:00:00Z</published>
+      <title>Extra Coding Agent Harness Spillover</title>
+      <summary>Multi-agent tool use orchestration.</summary>
+      <author><name>Harness 3</name></author>
+    </entry>
+    <entry>
+      <id>http://arxiv.org/abs/2612.70001v1</id>
+      <published>2026-12-16T03:00:00Z</published>
+      <title>Cascade Router for Token Routing</title>
+      <summary>Dynamic cascade router selection.</summary>
+      <author><name>Router 1</name></author>
+    </entry>`);
+
+  const xmlFeed = `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom">${entriesXml.join('\n')}</feed>`;
+  const fetchedQueries = [];
+  const customFetch = async (url) => {
+    fetchedQueries.push(url);
+    return { ok: true, status: 200, text: async () => xmlFeed };
+  };
+
+  // Active axes are: memory_context (quota 2), harness (quota 2), self_eval (quota 1), kv_routing (quota 1) -> 4 fetches!
+  // Paused tool_boundary and excluded overconfidence_calibration must NOT be fetched.
+  const quotaRes = await watchPapers({
+    config: cfg,
+    stateRoot: state,
+    axis: 'all',
+    dailyLimit: 6,
+    apply: false,
+    fetchImpl: customFetch,
+  });
+
+  assert.equal(fetchedQueries.length, 4);
+  assert.equal(quotaRes.excluded_by_keyword_count, 2); // Medical + Survey filtered out!
+  assert.equal(quotaRes.candidates_count, 6);
+
+  const byAxis = {};
+  for (const p of quotaRes.papers) {
+    byAxis[p.axis] = (byAxis[p.axis] ?? 0) + 1;
+  }
+  // Within sum(quotas)=6: memory_context=2, harness=2, self_eval=1 (capped despite 6 high-score papers!), kv_routing=1!
+  assert.deepEqual(byAxis, {
+    self_eval: 1,
+    memory_context: 2,
+    harness: 2,
+    kv_routing: 1,
+  });
+
+  // Spillover test: with dailyLimit=8, 2 extra slots spill fairly across axes with remaining candidates
+  // (1 to self_eval and 1 to harness — self_eval cannot monopolize both spillover slots!).
+  const spillRes = await watchPapers({
+    config: cfg,
+    stateRoot: state,
+    axis: 'all',
+    dailyLimit: 8,
+    apply: false,
+    fetchImpl: customFetch,
+  });
+  assert.equal(spillRes.candidates_count, 8);
+  const spillByAxis = {};
+  for (const p of spillRes.papers) {
+    spillByAxis[p.axis] = (spillByAxis[p.axis] ?? 0) + 1;
+  }
+  assert.deepEqual(spillByAxis, {
+    self_eval: 2,
+    memory_context: 2,
+    harness: 3,
+    kv_routing: 1,
+  });
+});
+
+test('exportPapersForLab enforces synapse-lab-handoff/v1 contract, dry-run safety, apply persistence, and idempotency', async (t) => {
+  const { cfg, state, dbPath } = await createTempPapersEnv(t);
+  const fixedNow = new Date('2026-12-17T03:40:00.000Z');
+
+  // Add radar_only axis and paused axis to verify filtering.
+  addPaperAxis({
+    stateRoot: state,
+    id: 'radar_experiment',
+    label: 'Radar Only Axis',
+    handoff_policy: 'radar_only',
+    daily_quota: 1,
+    queryTerms: ['radar test'],
+    keywords: ['radar test'],
+    apply: true,
+  });
+  setPaperAxisStatus({ stateRoot: state, id: 'tool_boundary', status: 'paused', apply: true });
+
+  const db = openSynapseDb(dbPath);
+  try {
+    const ins = db.prepare(`
+      INSERT INTO paper_watch(
+        paper_id, source, axis, title, authors, published_at,
+        abstract, url, code_url, score, status, first_seen_at, updated_at
+      ) VALUES (?, 'arxiv', ?, ?, '["Alice"]', ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    // 1. memory_context (policy: always) -> qualifies even with score 4.5 < 8.0!
+    ins.run(
+      '2612.25039',
+      'memory_context',
+      'Memory Compaction Always Handoff',
+      '2026-12-16T01:00:00.000Z',
+      'Always exported memory paper.',
+      'https://arxiv.org/abs/2612.25039',
+      'https://github.com/org/mem-compaction',
+      4.5,
+      'candidate',
+      '2026-12-16T02:00:00.000Z',
+      '2026-12-16T02:30:00.000Z',
+    );
+    // 2. harness (policy: threshold 8.0) with score 8.5 -> qualifies with reason 'threshold'!
+    ins.run(
+      '2612.25040',
+      'harness',
+      'High Score Harness Paper',
+      '2026-12-16T03:00:00.000Z',
+      'Exceeds 8.0 threshold.',
+      'https://arxiv.org/abs/2612.25040',
+      null,
+      8.5,
+      'triaged',
+      '2026-12-16T03:10:00.000Z',
+      '2026-12-16T03:20:00.000Z',
+    );
+    // 3. harness below threshold (score 7.9) -> skipped!
+    ins.run(
+      '2612.25041',
+      'harness',
+      'Below Threshold Harness',
+      '2026-12-16T03:00:00.000Z',
+      'Below 8.0.',
+      'https://arxiv.org/abs/2612.25041',
+      null,
+      7.9,
+      'candidate',
+      '2026-12-16T03:10:00.000Z',
+      '2026-12-16T03:20:00.000Z',
+    );
+    // 4. radar_only axis with score 12.0 -> skipped!
+    ins.run(
+      '2612.25042',
+      'radar_experiment',
+      'Radar Only Paper',
+      '2026-12-16T03:00:00.000Z',
+      'Never exported.',
+      'https://arxiv.org/abs/2612.25042',
+      null,
+      12.0,
+      'candidate',
+      '2026-12-16T03:10:00.000Z',
+      '2026-12-16T03:20:00.000Z',
+    );
+    // 5. paused axis tool_boundary with score 10.0 -> skipped under axis='all'!
+    ins.run(
+      '2612.25043',
+      'tool_boundary',
+      'Paused Axis Paper',
+      '2026-12-16T03:00:00.000Z',
+      'Paused.',
+      'https://arxiv.org/abs/2612.25043',
+      null,
+      10.0,
+      'candidate',
+      '2026-12-16T03:10:00.000Z',
+      '2026-12-16T03:20:00.000Z',
+    );
+    // 6. dismissed paper in memory_context -> skipped!
+    ins.run(
+      '2612.25044',
+      'memory_context',
+      'Dismissed Memory Paper',
+      '2026-12-16T03:00:00.000Z',
+      'Dismissed.',
+      'https://arxiv.org/abs/2612.25044',
+      null,
+      9.5,
+      'dismissed',
+      '2026-12-16T03:10:00.000Z',
+      '2026-12-16T03:20:00.000Z',
+    );
+  } finally {
+    db.close();
+  }
+
+  // Dry-run returns exact payload and leaves paper_handoff & synapse_run_log empty.
+  const dry = exportPapersForLab({
+    config: cfg,
+    stateRoot: state,
+    apply: false,
+    now: fixedNow,
+  });
+  assert.equal(dry.schema, 'synapse-lab-handoff/v1');
+  assert.equal(dry.exported_at, '2026-12-17T03:40:00.000Z');
+  assert.equal(dry.mode, 'dry_run');
+  assert.equal(dry.exported_count, 2);
+  assert.deepEqual(dry.items, [
+    {
+      paper_id: '2612.25040',
+      lab_candidate_id: 'arxiv:2612.25040',
+      axis: 'harness',
+      handoff_reason: 'threshold',
+      synapse_score: 8.5,
+      title: 'High Score Harness Paper',
+      summary: 'Exceeds 8.0 threshold.',
+      url: 'https://arxiv.org/abs/2612.25040',
+      published: '2026-12-16T03:00:00.000Z',
+      updated: '2026-12-16T03:20:00.000Z',
+      code_url: null,
+    },
+    {
+      paper_id: '2612.25039',
+      lab_candidate_id: 'arxiv:2612.25039',
+      axis: 'memory_context',
+      handoff_reason: 'always',
+      synapse_score: 4.5,
+      title: 'Memory Compaction Always Handoff',
+      summary: 'Always exported memory paper.',
+      url: 'https://arxiv.org/abs/2612.25039',
+      published: '2026-12-16T01:00:00.000Z',
+      updated: '2026-12-16T02:30:00.000Z',
+      code_url: 'https://github.com/org/mem-compaction',
+    },
+  ]);
+
+  {
+    const checkRo = openSynapseDb(dbPath, { readOnly: true });
+    try {
+      assert.equal(checkRo.prepare('SELECT COUNT(*) AS c FROM paper_handoff').get().c, 0);
+      assert.equal(checkRo.prepare(`SELECT COUNT(*) AS c FROM synapse_run_log WHERE command = 'papers_export_lab'`).get().c, 0);
+    } finally {
+      checkRo.close();
+    }
+  }
+
+  // Apply=true persists paper_handoff and logs synapse_run_log.
+  const applied = exportPapersForLab({
+    config: cfg,
+    stateRoot: state,
+    apply: true,
+    now: fixedNow,
+  });
+  assert.equal(applied.mode, 'apply');
+  assert.equal(applied.exported_count, 2);
+
+  // Second call without includeAlreadyExported is idempotent (0 new items).
+  const repeat = exportPapersForLab({
+    config: cfg,
+    stateRoot: state,
+    apply: true,
+    now: new Date('2026-12-17T04:00:00.000Z'),
+  });
+  assert.equal(repeat.exported_count, 0);
+  assert.deepEqual(repeat.items, []);
+
+  // includeAlreadyExported=true re-exports cleanly.
+  const reExport = exportPapersForLab({
+    config: cfg,
+    stateRoot: state,
+    axis: 'memory_context',
+    includeAlreadyExported: true,
+    apply: false,
+    now: new Date('2026-12-17T04:05:00.000Z'),
+  });
+  assert.equal(reExport.exported_count, 1);
+  assert.equal(reExport.items[0].paper_id, '2612.25039');
+
+  {
+    const checkRo = openSynapseDb(dbPath, { readOnly: true });
+    try {
+      assert.equal(checkRo.prepare('SELECT COUNT(*) AS c FROM paper_handoff').get().c, 2);
+      assert.equal(checkRo.prepare(`SELECT COUNT(*) AS c FROM synapse_run_log WHERE command = 'papers_export_lab'`).get().c, 2);
+    } finally {
+      checkRo.close();
+    }
+  }
+});
+
+test('standalone CLI subprocess executes synapse papers axis, export-lab, and guide end-to-end', async (t) => {
+  const { state, cfg, dbPath } = await createTempPapersEnv(t);
+  await saveConfig(cfg, { stateRoot: state });
+
+  const db = openSynapseDb(dbPath);
+  try {
+    db.prepare(`
+      INSERT INTO paper_watch(
+        paper_id, source, axis, title, abstract, url, score, status, first_seen_at, updated_at
+      ) VALUES (
+        '2612.88801', 'arxiv', 'memory_context', 'CLI Subprocess Memory Paper',
+        'Testing standalone CLI export.', 'https://arxiv.org/abs/2612.88801',
+        7.2, 'candidate', '2026-12-17T01:00:00.000Z', '2026-12-17T01:00:00.000Z'
+      )
+    `).run();
+  } finally {
+    db.close();
+  }
+
+  const binPath = path.resolve('bin/obsidian-automation.js');
+  const runBin = async (args) => {
+    const { stdout, stderr } = await execFileAsync(
+      process.execPath,
+      [binPath, '--config-root', state, ...args],
+      { timeout: 15_000 },
+    );
+    return { stdout: stdout.trim(), stderr: stderr.trim() };
+  };
+
+  // 1) axis add -> pause -> resume -> exclude -> mute -> list
+  const addOut = JSON.parse((await runBin([
+    'synapse', 'papers', 'axis', 'add', 'cli_custom',
+    '--label', 'CLI 커스텀 축',
+    '--queries', 'agent router,cascade llm',
+    '--keywords', 'agent router,cascade llm',
+    '--policy', 'threshold',
+    '--threshold', '7.5',
+    '--quota', '2',
+    '--apply', '--json',
+  ])).stdout);
+  assert.equal(addOut.mode, 'apply');
+  assert.equal(addOut.axis.id, 'cli_custom');
+
+  assert.equal(
+    JSON.parse((await runBin(['synapse', 'papers', 'axis', 'pause', 'cli_custom', '--apply', '--json'])).stdout).axis.status,
+    'paused',
+  );
+  assert.equal(
+    JSON.parse((await runBin(['synapse', 'papers', 'axis', 'resume', 'cli_custom', '--apply', '--json'])).stdout).axis.status,
+    'active',
+  );
+  assert.equal(
+    JSON.parse((await runBin(['synapse', 'papers', 'axis', 'exclude', 'self_eval', '--apply', '--json'])).stdout).axis.status,
+    'excluded',
+  );
+  assert.deepEqual(
+    JSON.parse((await runBin(['synapse', 'papers', 'axis', 'mute', 'cli_custom', '--exclude', 'survey,medical', '--apply', '--json'])).stdout).axis.excludeKeywords,
+    ['survey', 'medical'],
+  );
+
+  const axisList = JSON.parse((await runBin(['synapse', 'papers', 'axis', 'list', '--json'])).stdout);
+  assert.equal(axisList.counts.total, 6);
+  assert.equal(axisList.counts.excluded, 1);
+  assert.equal(axisList.axes.find((a) => a.id === 'memory_context').watched_14d, 1);
+
+  // 2) export-lab --apply --json
+  const exported = JSON.parse((await runBin(['synapse', 'papers', 'export-lab', '--apply', '--json'])).stdout);
+  assert.equal(exported.schema, 'synapse-lab-handoff/v1');
+  assert.equal(exported.exported_count, 1);
+  assert.equal(exported.items[0].lab_candidate_id, 'arxiv:2612.88801');
+
+  // 3) guide --json
+  const guide = JSON.parse((await runBin(['synapse', 'guide', '--json'])).stdout);
+  assert.equal(guide.schema, 'synapse-guide/v1');
+  assert.equal(guide.bot_name, 'Paper & Fusion Lab Bot');
+  assert.ok(guide.axes.active.some((a) => a.id === 'cli_custom'));
+  assert.deepEqual(guide.axes.excluded.map((a) => a.id), ['self_eval']);
+
+  // 4) CLI exit code 2 checks for invalid axis/export-lab/guide invocations
+  for (const bad of [
+    ['synapse', 'papers', 'axis'],
+    ['synapse', 'papers', 'axis', 'bogus'],
+    ['synapse', 'papers', 'axis', 'list', '--apply'],
+    ['synapse', 'papers', 'axis', 'add', 'all', '--label', 'x', '--queries', 'q', '--keywords', 'k'],
+    ['synapse', 'papers', 'axis', 'add', 'valid_slug', '--queries', 'q', '--keywords', 'k'],
+    ['synapse', 'papers', 'axis', 'add', 'valid_slug', '--label', 'x', '--queries', 'q', '--keywords', 'k', '--dry-run', '--apply'],
+    ['synapse', 'papers', 'axis', 'pause'],
+    ['synapse', 'papers', 'axis', 'mute', 'harness'],
+    ['synapse', 'papers', 'export-lab', '--limit', '0'],
+    ['synapse', 'papers', 'export-lab', '--dry-run', '--apply'],
+    ['synapse', 'papers', 'export-lab', '--axis', 'nonexistent_axis'],
+  ]) {
+    assert.equal(
+      await cli.runCli(bad, {
+        deps: { load: async () => cfg, stateRoot: () => state },
+        write: () => {},
+        writeError: () => {},
+      }),
+      2,
+      bad.join(' '),
+    );
+  }
 });

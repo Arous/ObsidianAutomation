@@ -165,8 +165,8 @@ function linkEntity(db, noteId, kind, value) {
   db.prepare('INSERT OR IGNORE INTO note_entity(note_id, entity_id) VALUES (?, ?)').run(noteId, ent.id);
 }
 
-test('schema bumps to v3, migrates v2 DB idempotently, and keeps readOnly v2 DB untouched', async (t) => {
-  assert.equal(SYNAPSE_SCHEMA_VERSION, 3);
+test('schema bumps to v4, migrates v2 DB idempotently, and keeps readOnly v2 DB untouched', async (t) => {
+  assert.equal(SYNAPSE_SCHEMA_VERSION, 4);
   const dir = await mkdtemp(path.join(tmpdir(), 'synapse-v3-mig-'));
   t.after(() => rm(dir, { recursive: true, force: true }));
   const dbPath = path.join(dir, 'synapse.db');
@@ -214,7 +214,7 @@ test('schema bumps to v3, migrates v2 DB idempotently, and keeps readOnly v2 DB 
   {
     const rw1 = openSynapseDb(dbPath);
     try {
-      assert.equal(rw1.prepare(`SELECT value FROM schema_meta WHERE key = 'version'`).get().value, '3');
+      assert.equal(rw1.prepare(`SELECT value FROM schema_meta WHERE key = 'version'`).get().value, '4');
       const tables = rw1.prepare(`
         SELECT name FROM sqlite_master
         WHERE type = 'table' AND name IN ('idea_card', 'paper_watch')
@@ -234,7 +234,7 @@ test('schema bumps to v3, migrates v2 DB idempotently, and keeps readOnly v2 DB 
 
     const rw2 = openSynapseDb(dbPath);
     try {
-      assert.equal(rw2.prepare(`SELECT value FROM schema_meta WHERE key = 'version'`).get().value, '3');
+      assert.equal(rw2.prepare(`SELECT value FROM schema_meta WHERE key = 'version'`).get().value, '4');
     } finally {
       rw2.close();
     }
@@ -729,7 +729,7 @@ test('discoverIdeas apply + writeNotes persists idea/idea_card, writes safe draf
     assert.equal(listedFiltered.ideas.length, 0);
 
     const activity = getSynapseActivity({ db: roDb, days: 7, now: fixedNow });
-    assert.equal(activity.schema_version, 3);
+    assert.equal(activity.schema_version, 4);
     assert.equal(activity.by_command.ideas, 4);
     assert.equal(activity.by_command.papers, 1);
     assert.equal(activity.vault_snapshot.ideas_total, 1);

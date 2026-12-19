@@ -63,19 +63,28 @@ import {
   planInboxPromotion,
 } from './worker-health.js';
 import {
+  AXIS_STATUSES,
+  HANDOFF_POLICIES,
   IDEA_SIGNALS,
   PAPER_AXES,
   PAPER_STATUSES,
+  addPaperAxis,
+  buildSynapseGuide,
   discoverIdeas,
+  exportPapersForLab,
   findRelatedNotes,
   getSynapseActivity,
   indexVault,
   linkVault,
+  listPaperAxes,
   listPapers,
   listSynapseIdeas,
+  loadPaperAxes,
+  mutePaperAxis,
   openSynapseDb,
   searchSynapse,
   serveSynapseMcp,
+  setPaperAxisStatus,
   synapseDbPath,
   synapseStatus,
   triagePaper,
@@ -122,9 +131,15 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation synapse link [--path <vault-relative.md>] [--dry-run | --apply] [--daily-cap <n>] [--no-jev] [--refresh-jev] [--json]
   obsidian-automation synapse activity [--days <n>] [--json]
   obsidian-automation synapse ideas [list] [--limit <n>] [--signal <all|cross_topic_bridge|concept_triangle|limitation_solution|paper_repo_gap>] [--status <status>] [--write-notes] [--dry-run | --apply] [--json]
-  obsidian-automation synapse papers watch [--axis <all|harness|self_eval|memory_context|tool_boundary|overconfidence_calibration>] [--max-results <n>] [--daily-limit <n>] [--dry-run | --apply] [--json]
+  obsidian-automation synapse papers watch [--axis <all|harness|self_eval|memory_context|tool_boundary|overconfidence_calibration|...>] [--max-results <n>] [--daily-limit <n>] [--dry-run | --apply] [--json]
   obsidian-automation synapse papers list [--status <candidate|triaged|analyzed|dismissed>] [--axis <all|...>] [--limit <n>] [--json]
   obsidian-automation synapse papers triage <paper-id> --status <candidate|triaged|analyzed|dismissed> [--note-path <path>] [--json]
+  obsidian-automation synapse papers axis list [--json]
+  obsidian-automation synapse papers axis add <slug> --label <text> --queries <q1,q2> --keywords <k1,k2> [--exclude <kw1,kw2>] [--policy <always|threshold|radar_only>] [--threshold <0..50>] [--quota <1..20>] [--status <active|paused|excluded>] [--dry-run | --apply] [--json]
+  obsidian-automation synapse papers axis pause|resume|exclude <slug> [--dry-run | --apply] [--json]
+  obsidian-automation synapse papers axis mute <slug> --exclude <kw1,kw2> [--replace] [--dry-run | --apply] [--json]
+  obsidian-automation synapse papers export-lab [--limit <n>] [--axis <all|id>] [--include-exported] [--dry-run | --apply] [--json]
+  obsidian-automation synapse guide [--json]
   obsidian-automation synapse serve-mcp
   각 명령에서 --config-root <dir>을 지정할 수 있습니다.
 `;
@@ -554,7 +569,7 @@ export async function runCli(argv, {
       config,
       stateRoot,
       { readOnly: true },
-      (db) => listPapers({ db, status, axis, limit }),
+      (db) => listPapers({ db, status, axis, limit, stateRoot, config }),
     ),
     synapsePapersTriage: ({ config, stateRoot, paperId, status, notePath }) => withSynapseDb(
       config,
@@ -562,6 +577,67 @@ export async function runCli(argv, {
       { readOnly: false },
       (db) => triagePaper({ db, paperId, status, notePath }),
     ),
+    synapsePapersAxisList: ({ config, stateRoot }) => listPaperAxes({
+      config,
+      stateRoot,
+      dbPath: synapseDbPath(config, stateRoot),
+    }),
+    synapsePapersAxisAdd: ({
+      config,
+      stateRoot,
+      id,
+      label,
+      status,
+      handoff_policy,
+      handoff_threshold,
+      daily_quota,
+      queryTerms,
+      keywords,
+      excludeKeywords,
+      apply,
+    }) => addPaperAxis({
+      config,
+      stateRoot,
+      id,
+      label,
+      status,
+      handoff_policy,
+      handoff_threshold,
+      daily_quota,
+      queryTerms,
+      keywords,
+      excludeKeywords,
+      apply,
+    }),
+    synapsePapersAxisStatus: ({ config, stateRoot, id, status, apply }) => setPaperAxisStatus({
+      config,
+      stateRoot,
+      id,
+      status,
+      apply,
+    }),
+    synapsePapersAxisMute: ({ config, stateRoot, id, excludeKeywords, replace, apply }) => mutePaperAxis({
+      config,
+      stateRoot,
+      id,
+      excludeKeywords,
+      replace,
+      apply,
+    }),
+    synapsePapersExportLab: ({ config, stateRoot, limit, axis, includeAlreadyExported, apply }) => exportPapersForLab({
+      config,
+      stateRoot,
+      dbPath: synapseDbPath(config, stateRoot),
+      limit,
+      axis,
+      includeAlreadyExported,
+      apply,
+    }),
+    synapseGuide: ({ config, stateRoot }) => buildSynapseGuide({
+      config,
+      stateRoot,
+      dbPath: synapseDbPath(config, stateRoot),
+    }),
     synapseServeMcp: ({ config, stateRoot }) => serveSynapseMcp({ config, stateRoot }),
     ...deps,
   };
@@ -1400,7 +1476,36 @@ export async function runCli(argv, {
         return { options, positional };
       };
       const parseNonFlagText = (v) => (v !== undefined && v.trim() && !v.startsWith('--') ? v.trim() : null);
-      const parseAxisFlag = (v) => (v !== undefined && (v === 'all' || Object.hasOwn(PAPER_AXES, v)) ? v : null);
+      const parseAxisSlug = (v) => (
+        typeof v === 'string'
+        && /^[a-z][a-z0-9_-]{1,39}$/u.test(v)
+        && !['all', '__proto__', 'constructor', 'prototype'].includes(v)
+          ? v
+          : null
+      );
+      const parseCsvTerms = (v, min, max) => {
+        if (typeof v !== 'string' || !v.trim() || v.startsWith('--')) return null;
+        const parts = v.split(',').map((item) => item.trim()).filter(Boolean);
+        return parts.length >= min && parts.length <= max ? parts : null;
+      };
+      const parseBoundedFloat = (v, min, max) => {
+        if (typeof v !== 'string' || !v.trim() || v.startsWith('--')) return null;
+        const num = Number(v);
+        return Number.isFinite(num) && num >= min && num <= max ? num : null;
+      };
+      const resolveKnownAxesMap = () => {
+        try {
+          return loadPaperAxes({ stateRoot: d.stateRoot() }).by_id;
+        } catch {
+          return PAPER_AXES;
+        }
+      };
+      const parseAxisFlag = (v) => {
+        if (v === undefined) return null;
+        if (v === 'all' || Object.hasOwn(PAPER_AXES, v)) return v;
+        const known = resolveKnownAxesMap();
+        return Object.hasOwn(known, v) ? v : null;
+      };
       const parsePaperStatusFlag = (v) => (v !== undefined && PAPER_STATUSES.includes(v) ? v : null);
 
       if (subcommand === 'ideas') {
@@ -1548,7 +1653,188 @@ export async function runCli(argv, {
           }
           return 0;
         }
+        if (action === 'axis') {
+          const [axisAction, ...axisRest] = actionRest;
+          if (axisAction === 'list') {
+            const parsed = parseSynapseFlags(axisRest, { bools: ['--json'] });
+            if (!parsed) return 2;
+            const config = await d.load();
+            const result = await d.synapsePapersAxisList({
+              config,
+              stateRoot: d.stateRoot(),
+            });
+            if (parsed.options['--json']) {
+              write(JSON.stringify(result, null, 2));
+            } else {
+              write(`synapse_papers_axes total=${result.counts?.total ?? 0} active=${result.counts?.active ?? 0} paused=${result.counts?.paused ?? 0} excluded=${result.counts?.excluded ?? 0} source=${result.source}`);
+              for (const ax of result.axes ?? []) {
+                write(`${ax.id}\t${ax.status}\t${ax.handoff_policy}\tquota=${ax.daily_quota}\twatched_14d=${ax.watched_14d ?? 0}\thandoff_14d=${ax.handoff_14d ?? 0}\t${ax.label}`);
+              }
+            }
+            return 0;
+          }
+          if (axisAction === 'add') {
+            const parsed = parseSynapseFlags(axisRest, {
+              bools: ['--dry-run', '--apply', '--json'],
+              values: {
+                '--label': parseNonFlagText,
+                '--queries': (v) => parseCsvTerms(v, 1, 10),
+                '--query-terms': (v) => parseCsvTerms(v, 1, 10),
+                '--keywords': (v) => parseCsvTerms(v, 1, 30),
+                '--exclude': (v) => parseCsvTerms(v, 1, 30),
+                '--exclude-keywords': (v) => parseCsvTerms(v, 1, 30),
+                '--policy': (v) => (v !== undefined && HANDOFF_POLICIES.includes(v) ? v : null),
+                '--handoff-policy': (v) => (v !== undefined && HANDOFF_POLICIES.includes(v) ? v : null),
+                '--threshold': (v) => parseBoundedFloat(v, 0, 50),
+                '--handoff-threshold': (v) => parseBoundedFloat(v, 0, 50),
+                '--quota': (v) => parseBoundedInt(v, 1, 20),
+                '--daily-quota': (v) => parseBoundedInt(v, 1, 20),
+                '--status': (v) => (v !== undefined && AXIS_STATUSES.includes(v) ? v : null),
+              },
+              allowPositional: true,
+            });
+            if (!parsed) return 2;
+            const { options, positional } = parsed;
+            const slug = parseAxisSlug(positional);
+            if (!slug) return 2;
+            if (options['--dry-run'] && options['--apply']) return 2;
+            if (options['--queries'] && options['--query-terms']) return 2;
+            if (options['--exclude'] && options['--exclude-keywords']) return 2;
+            if (options['--policy'] && options['--handoff-policy']) return 2;
+            if (options['--threshold'] !== undefined && options['--handoff-threshold'] !== undefined) return 2;
+            if (options['--quota'] !== undefined && options['--daily-quota'] !== undefined) return 2;
+
+            const queryTerms = options['--queries'] ?? options['--query-terms'] ?? null;
+            const keywords = options['--keywords'] ?? null;
+            if (!options['--label'] || !queryTerms || !keywords) return 2;
+
+            const config = await d.load();
+            const result = await d.synapsePapersAxisAdd({
+              config,
+              stateRoot: d.stateRoot(),
+              id: slug,
+              label: options['--label'],
+              status: options['--status'] ?? 'active',
+              handoff_policy: options['--policy'] ?? options['--handoff-policy'] ?? 'threshold',
+              handoff_threshold: options['--threshold'] ?? options['--handoff-threshold'] ?? 8.0,
+              daily_quota: options['--quota'] ?? options['--daily-quota'] ?? 1,
+              queryTerms,
+              keywords,
+              excludeKeywords: options['--exclude'] ?? options['--exclude-keywords'] ?? [],
+              apply: options['--apply'] === true,
+            });
+            if (options['--json']) {
+              write(JSON.stringify(result, null, 2));
+            } else {
+              write(`synapse_papers_axis_add mode=${result.mode} id=${result.axis.id} status=${result.axis.status} policy=${result.axis.handoff_policy} quota=${result.axis.daily_quota}`);
+            }
+            return 0;
+          }
+          if (axisAction === 'pause' || axisAction === 'resume' || axisAction === 'exclude') {
+            const parsed = parseSynapseFlags(axisRest, {
+              bools: ['--dry-run', '--apply', '--json'],
+              allowPositional: true,
+            });
+            if (!parsed) return 2;
+            const { options, positional } = parsed;
+            const slug = parseAxisSlug(positional);
+            if (!slug || (options['--dry-run'] && options['--apply'])) return 2;
+            const statusMap = { pause: 'paused', resume: 'active', exclude: 'excluded' };
+            const config = await d.load();
+            const result = await d.synapsePapersAxisStatus({
+              config,
+              stateRoot: d.stateRoot(),
+              id: slug,
+              status: statusMap[axisAction],
+              apply: options['--apply'] === true,
+            });
+            if (options['--json']) {
+              write(JSON.stringify(result, null, 2));
+            } else {
+              write(`synapse_papers_axis_status mode=${result.mode} id=${result.axis.id} previous=${result.previous_status} status=${result.axis.status}`);
+            }
+            return 0;
+          }
+          if (axisAction === 'mute') {
+            const parsed = parseSynapseFlags(axisRest, {
+              bools: ['--dry-run', '--apply', '--replace', '--json'],
+              values: {
+                '--exclude': (v) => parseCsvTerms(v, 1, 30),
+                '--exclude-keywords': (v) => parseCsvTerms(v, 1, 30),
+              },
+              allowPositional: true,
+            });
+            if (!parsed) return 2;
+            const { options, positional } = parsed;
+            const slug = parseAxisSlug(positional);
+            if (!slug || (options['--dry-run'] && options['--apply'])) return 2;
+            if (options['--exclude'] && options['--exclude-keywords']) return 2;
+            const excludeKeywords = options['--exclude'] ?? options['--exclude-keywords'] ?? null;
+            if (!excludeKeywords) return 2;
+            const config = await d.load();
+            const result = await d.synapsePapersAxisMute({
+              config,
+              stateRoot: d.stateRoot(),
+              id: slug,
+              excludeKeywords,
+              replace: options['--replace'] === true,
+              apply: options['--apply'] === true,
+            });
+            if (options['--json']) {
+              write(JSON.stringify(result, null, 2));
+            } else {
+              write(`synapse_papers_axis_mute mode=${result.mode} id=${result.axis.id} excluded_count=${result.axis.excludeKeywords.length}`);
+            }
+            return 0;
+          }
+          return 2;
+        }
+        if (action === 'export-lab') {
+          const parsed = parseSynapseFlags(actionRest, {
+            bools: ['--include-exported', '--dry-run', '--apply', '--json'],
+            values: {
+              '--limit': (v) => parseBoundedInt(v, 1, 200),
+              '--axis': parseAxisFlag,
+            },
+          });
+          if (!parsed) return 2;
+          const { options } = parsed;
+          if (options['--dry-run'] && options['--apply']) return 2;
+          const config = await d.load();
+          const result = await d.synapsePapersExportLab({
+            config,
+            stateRoot: d.stateRoot(),
+            limit: options['--limit'] ?? 20,
+            axis: options['--axis'] ?? 'all',
+            includeAlreadyExported: options['--include-exported'] === true,
+            apply: options['--apply'] === true,
+          });
+          if (options['--json']) {
+            write(JSON.stringify(result, null, 2));
+          } else {
+            write(`synapse_papers_export_lab mode=${result.mode} exported=${result.exported_count}`);
+            for (const item of result.items ?? []) {
+              write(`${item.paper_id}\t${item.axis}\t${item.handoff_reason}\t${item.synapse_score}\t${item.title}`);
+            }
+          }
+          return 0;
+        }
         return 2;
+      }
+      if (subcommand === 'guide') {
+        const parsed = parseSynapseFlags(rest, { bools: ['--json'] });
+        if (!parsed) return 2;
+        const config = await d.load();
+        const result = await d.synapseGuide({
+          config,
+          stateRoot: d.stateRoot(),
+        });
+        if (parsed.options['--json']) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(result.markdown);
+        }
+        return 0;
       }
       if (subcommand === 'serve-mcp') {
         if (rest.length > 0) return 2;

@@ -2,7 +2,7 @@ import { chmodSync, mkdirSync } from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 
-export const SYNAPSE_SCHEMA_VERSION = 3;
+export const SYNAPSE_SCHEMA_VERSION = 4;
 
 const SCHEMA_SQL = `
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -194,6 +194,60 @@ CREATE INDEX IF NOT EXISTS idx_external_audit_ts ON external_audit(ts);
 CREATE INDEX IF NOT EXISTS idx_idea_status ON idea(status, score DESC);
 CREATE INDEX IF NOT EXISTS idx_paper_watch_status ON paper_watch(status, score DESC);
 CREATE INDEX IF NOT EXISTS idx_paper_watch_axis ON paper_watch(axis, status);
+
+CREATE TABLE IF NOT EXISTS paper_handoff (
+  paper_id TEXT PRIMARY KEY,
+  lab_candidate_id TEXT NOT NULL,
+  axis TEXT NOT NULL,
+  handoff_reason TEXT NOT NULL,
+  handoff_status TEXT NOT NULL DEFAULT 'exported',
+  lab_score REAL,
+  lab_category TEXT,
+  exported_at TEXT NOT NULL,
+  synced_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS fusion (
+  id INTEGER PRIMARY KEY,
+  cluster_signature TEXT UNIQUE NOT NULL,
+  status TEXT NOT NULL DEFAULT 'draft',
+  signal TEXT NOT NULL,
+  member_count INTEGER NOT NULL,
+  score REAL NOT NULL,
+  freshness_score REAL NOT NULL DEFAULT 1.0,
+  half_life_days INTEGER NOT NULL,
+  centroid_vec BLOB,
+  note_path TEXT,
+  synthesizer TEXT,
+  created_at TEXT NOT NULL,
+  last_verified_at TEXT NOT NULL,
+  next_review_due TEXT
+);
+
+CREATE TABLE IF NOT EXISTS fusion_member (
+  fusion_id INTEGER NOT NULL REFERENCES fusion(id) ON DELETE CASCADE,
+  note_id INTEGER NOT NULL REFERENCES note(id) ON DELETE CASCADE,
+  role_label TEXT,
+  source_path TEXT NOT NULL,
+  source_body_hash TEXT NOT NULL,
+  source_vec_hash TEXT,
+  PRIMARY KEY(fusion_id, note_id)
+);
+
+CREATE TABLE IF NOT EXISTS fusion_event (
+  id INTEGER PRIMARY KEY,
+  fusion_id INTEGER NOT NULL REFERENCES fusion(id) ON DELETE CASCADE,
+  ts TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  detail_json TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_paper_handoff_axis_exported ON paper_handoff(axis, exported_at DESC);
+CREATE INDEX IF NOT EXISTS idx_paper_handoff_status ON paper_handoff(handoff_status, exported_at DESC);
+CREATE INDEX IF NOT EXISTS idx_fusion_status ON fusion(status, score DESC);
+CREATE INDEX IF NOT EXISTS idx_fusion_review_due ON fusion(next_review_due);
+CREATE INDEX IF NOT EXISTS idx_fusion_member_note ON fusion_member(note_id);
+CREATE INDEX IF NOT EXISTS idx_fusion_event_fusion_ts ON fusion_event(fusion_id, ts DESC);
 `;
 
 export function openSynapseDb(dbPath, { readOnly = false } = {}) {
@@ -214,10 +268,13 @@ export function openSynapseDb(dbPath, { readOnly = false } = {}) {
     PRAGMA busy_timeout = 5000;
   `);
   db.exec(SCHEMA_SQL);
-  db.prepare(`
-    INSERT INTO schema_meta(key, value) VALUES ('version', ?)
+  const versionValue = String(SYNAPSE_SCHEMA_VERSION);
+  const upsertMeta = db.prepare(`
+    INSERT INTO schema_meta(key, value) VALUES (?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value
-  `).run(String(SYNAPSE_SCHEMA_VERSION));
+  `);
+  upsertMeta.run('version', versionValue);
+  upsertMeta.run('schema_version', versionValue);
 
   if (!isMemory) {
     try {
