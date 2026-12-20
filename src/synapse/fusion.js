@@ -751,7 +751,7 @@ export function renderFusionNoteMarkdown({
     last_verified_at: todayKst,
     next_review_due: nextReviewDue,
     sources: sourcesMeta,
-  }).trimEnd();
+  }, { lineWidth: 0 }).trimEnd();
 
   const roleRows = cluster.members.map((m) => {
     const r = roleByPath.get(m.path);

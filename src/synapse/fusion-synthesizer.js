@@ -250,7 +250,7 @@ function ensureFusionSchemaFile(stateRoot) {
   return schemaPath;
 }
 
-function runSpawnWithStdin(bin, args, { prompt, timeoutMs, maxBuffer }) {
+function runSpawnWithStdin(bin, args, { timeoutMs, maxBuffer }) {
   return new Promise((resolve, reject) => {
     let settled = false;
     let timedOut = false;
@@ -260,7 +260,7 @@ function runSpawnWithStdin(bin, args, { prompt, timeoutMs, maxBuffer }) {
 
     const child = spawn(bin, args, {
       shell: false,
-      stdio: ['pipe', 'pipe', 'pipe'],
+      stdio: ['ignore', 'pipe', 'pipe'],
     });
 
     const timer = setTimeout(() => {
@@ -314,9 +314,6 @@ function runSpawnWithStdin(bin, args, { prompt, timeoutMs, maxBuffer }) {
       }
       finish(null, { stdout, stderr });
     });
-
-    child.stdin.on('error', () => { /* ignore EPIPE if child exited early */ });
-    child.stdin.end(prompt, 'utf8');
   });
 }
 
@@ -467,13 +464,13 @@ export async function synthesizeFusionWithAgy(cluster, evidence, {
   const schemaPath = ensureFusionSchemaFile(stateRoot);
   const prompt = buildGroundedPromptText(cluster, evidence);
   const args = [
-    '--print',
     '--model', model,
     '--effort', effort,
     '--output-format', 'json',
     '--json-schema', schemaPath,
     '--disable-slash-commands',
     '--print-timeout', `${timeoutSec}s`,
+    '--print', prompt,
   ];
   const promptBytes = Buffer.byteLength(prompt, 'utf8');
   const nowIso = (typeof now === 'function' ? now() : new Date(now)).toISOString();
@@ -499,7 +496,6 @@ export async function synthesizeFusionWithAgy(cluster, evidence, {
         shell: false,
       })
       : await runSpawnWithStdin(agyBin, args, {
-        prompt,
         timeoutMs,
         maxBuffer: MAX_AGY_STDOUT_BYTES,
       });
