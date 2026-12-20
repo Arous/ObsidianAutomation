@@ -857,7 +857,7 @@ function buildIdeaNoteMarkdown(idea, todayKst, maxBytes) {
       local_only: Boolean(idea.local_only),
       sources: [formatWikilinkTarget(idea.a_path), formatWikilinkTarget(idea.b_path)],
       created: todayKst,
-    }).trimEnd();
+    }, { lineWidth: 0 }).trimEnd();
 
     const lines = [
       `# ${title}`,

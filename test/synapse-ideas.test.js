@@ -744,3 +744,74 @@ test('discoverIdeas apply + writeNotes persists idea/idea_card, writes safe draf
     roDb.close();
   }
 });
+
+test('buildIdeaNoteMarkdown does not emit YAML line wraps for long Korean/English titles and wikilink paths', async (t) => {
+  const dir = await mkdtemp(path.join(tmpdir(), 'synapse-ideas-long-yaml-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const vault = path.join(dir, 'vault');
+  const state = path.join(dir, 'state');
+  await mkdir(path.join(vault, '10 노트'), { recursive: true });
+
+  const cfg = defaultConfig({ home: dir, stateRoot: state });
+  cfg.vault_path = vault;
+  const dbPath = path.join(state, 'synapse.db');
+
+  const longPathA = '10 노트/아주-긴-한국어-제목의-공개-참고-노트-agent-workflow와-자동-검증-파이프라인-구축-사례-정리-및-교차-주제-메타데이터-연결-구조-분석-문서-예시.md';
+  const longPathB = '10 노트/두번째-매우-긴-한국어-영어-혼합-노트-경로-knowledge-graph-retrieval-evaluation-pipeline-benchmark-summary-document-example.md';
+  const longTitleA = '에이전트 기반 웹 자동화 관측기와 코드 그래프 검증기를 결합한 Long-Running Agent Workflow Pipeline Architecture 및 메타데이터 연결 설계 분석';
+  const longTitleB = 'Knowledge Graph Retrieval Evaluation Pipeline Benchmark Summary 및 교차 주제 연결 구조 분석';
+  const longLinkA = `[[${longPathA.replace(/\.md$/u, '')}]]`;
+  const longLinkB = `[[${longPathB.replace(/\.md$/u, '')}]]`;
+  assert.ok(longLinkA.length > 80, 'test wikilink A must exceed 80 columns');
+  assert.ok(longLinkB.length > 80, 'test wikilink B must exceed 80 columns');
+  assert.ok(longTitleA.length > 80, 'test title A must exceed 80 columns');
+
+  const db = openSynapseDb(dbPath);
+  try {
+    const aId = insertNote(db, {
+      notePath: longPathA,
+      title: longTitleA,
+      primaryTopic: '주제1',
+      localOnly: 0,
+      vec: basisVec([[0, 1]]),
+    });
+    const bId = insertNote(db, {
+      notePath: longPathB,
+      title: longTitleB,
+      primaryTopic: '주제2',
+      localOnly: 0,
+      vec: pairVec(0.78, 1, 0),
+    });
+    insertChunk(db, { noteId: aId, section: '방법', role: 'mechanism', text: '장기 파이프라인 검증 방법론 청크입니다.' });
+    insertChunk(db, { noteId: bId, section: '결과', role: 'general', text: '지식 그래프 검색 평가 결과 청크입니다.' });
+    linkTerm(db, aId, 'agent-loop', 'Agent Loop', 2);
+    linkTerm(db, bId, 'agent-loop', 'Agent Loop', 2);
+  } finally {
+    db.close();
+  }
+
+  const res = await discoverIdeas({
+    config: cfg,
+    stateRoot: state,
+    dbPath,
+    signal: 'cross_topic_bridge',
+    writeNotes: true,
+    apply: true,
+    now: () => new Date('2026-12-20T02:00:00.000Z'),
+  });
+  assert.equal(res.written_notes_count, 1);
+  assert.equal(res.errors.length, 0);
+
+  const noteText = await readFile(path.join(vault, res.ideas[0].note_path), 'utf8');
+  const fmMatch = noteText.match(/^---\n([\s\S]*?)\n---\n/u);
+  assert.ok(fmMatch, 'idea note must have YAML frontmatter');
+  const frontmatter = fmMatch[1];
+  assert.equal(frontmatter.includes('\\\n'), false, 'buildIdeaNoteMarkdown must not emit YAML backslash line-wraps');
+  assert.ok(frontmatter.includes(longLinkA), 'long wikilink A must stay intact on a single line');
+  assert.ok(frontmatter.includes(longLinkB), 'long wikilink B must stay intact on a single line');
+
+  const parsed = parseNote(noteText);
+  assert.ok(parsed.data.title.length > 80, 'idea title must exceed 80 columns');
+  assert.ok(frontmatter.includes(parsed.data.title), 'long idea title must stay intact on a single line');
+  assert.deepEqual(parsed.data.sources, [longLinkA, longLinkB]);
+});
