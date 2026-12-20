@@ -35,7 +35,7 @@ export function validateNote(text, { maxBytes = 102_400 } = {}) {
 export function updateFrontmatter(text, patch) {
   const note = parseNote(text);
   for (const [key, value] of Object.entries(patch)) note.document.set(key, value);
-  return `${note.bom}---\n${String(note.document).trimEnd()}\n---\n${note.body}`;
+  return `${note.bom}---\n${note.document.toString({ lineWidth: 0 }).trimEnd()}\n---\n${note.body}`;
 }
 
 export function contentHash(text) {

@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { defaultConfig } from '../src/config.js';
-import { validateNote } from '../src/note.js';
+import { updateFrontmatter, validateNote } from '../src/note.js';
 import {
   DEFAULT_AGY_EFFORT,
   DEFAULT_AGY_MODEL,
@@ -17,7 +17,9 @@ import {
   listFusions,
   openSynapseDb,
   quantizeInt8,
+  renderFusionNoteMarkdown,
   runFusionDiscovery,
+  synthesizeFusionWithAgy,
 } from '../src/synapse/index.js';
 
 const DIM = 8;
@@ -197,7 +199,10 @@ test('runFusionDiscovery invokes agy with verified args, logs external_audit, wr
   assert.equal(res.errors.length, 0);
   assert.equal(calls.length, 1);
   assert.equal(calls[0].bin, 'agy');
-  assert.ok(calls[0].args.includes('--print'));
+  const printIdx = calls[0].args.indexOf('--print');
+  assert.ok(printIdx >= 0);
+  assert.notEqual(calls[0].args[printIdx + 1], '--model');
+  assert.ok(calls[0].args[printIdx + 1]?.includes('참여 노트 근거:'));
   assert.ok(calls[0].args.includes(DEFAULT_AGY_MODEL));
   assert.ok(calls[0].args.includes(DEFAULT_AGY_EFFORT));
   assert.ok(calls[0].args.includes('--json-schema'));
@@ -456,4 +461,139 @@ test('discoverFusionClusters collapses near-duplicate sibling notes into equival
   } finally {
     db.close();
   }
+});
+
+test('synthesizeFusionWithAgy passes --print immediately followed by the grounded prompt string', async (t) => {
+  const env = await createFusionFixture(t);
+  const cluster = {
+    cluster_signature: 'sha256:test-sig',
+    mean_cos: 0.72,
+    topics: ['웹 자동화·수집', '개발 워크플로'],
+    local_only: false,
+    members: [
+      { id: 1, path: '10 노트/alpha.md', title: 'Alpha 관측기', kind: 'repo', primary_topic: '웹 자동화·수집', summary: '브라우저 상태를 수집합니다.', local_only: 0 },
+      { id: 2, path: '10 노트/beta.md', title: 'Beta 검증기', kind: 'paper', primary_topic: '개발 워크플로', summary: '회귀 테스트를 검증합니다.', local_only: 0 },
+    ],
+  };
+  const evidence = {
+    shared_terms: ['관측', '검증'],
+    shared_entities: [],
+    members: [
+      { note_id: 1, section: '동작 방식', role: 'method', excerpt: '브라우저 트레이스를 기록합니다.' },
+      { note_id: 2, section: '한계', role: 'limitation', excerpt: '런타임 상태 누락을 확인합니다.' },
+    ],
+  };
+
+  let captured = null;
+  const fakeExec = async (bin, args, opts) => {
+    captured = { bin, args, opts };
+    return {
+      stdout: JSON.stringify({
+        structured_output: {
+          title: '관측-검증 통합 파이프라인',
+          thesis: 'Alpha 관측기와 Beta 검증기를 단일 피드백 루프로 연결합니다.',
+          role_matrix: [
+            { path: '10 노트/alpha.md', role: '관측기', contribution: '실행 트레이스 수집' },
+            { path: '10 노트/beta.md', role: '검증기', contribution: '회귀 여부 점검' },
+          ],
+          fusion_steps: [
+            'Alpha 관측기로 트레이스를 수집합니다.',
+            'Beta 검증기로 누락 상태를 탐지합니다.',
+            '결과를 단일 체크리스트로 요약합니다.',
+          ],
+          tradeoffs: '초기 연결 비용이 있지만 결함 탐지가 빨라집니다.',
+          mve: '샘플 1건으로 전/후 탐지율을 비교합니다.',
+          citations: [{ path: '10 노트/alpha.md', section: '동작 방식' }],
+        },
+      }),
+    };
+  };
+
+  const res = await synthesizeFusionWithAgy(cluster, evidence, {
+    config: env.cfg,
+    stateRoot: env.state,
+    execFileImpl: fakeExec,
+  });
+
+  assert.equal(res.outcome, 'synthesized');
+  assert.ok(captured);
+  assert.equal(captured.bin, 'agy');
+  const printIdx = captured.args.indexOf('--print');
+  assert.ok(printIdx >= 0, '--print flag must be present');
+  assert.equal(printIdx, captured.args.length - 2, '--print and prompt must be the trailing arguments');
+  assert.notEqual(captured.args[printIdx + 1], '--model');
+  assert.equal(captured.args[printIdx + 1], captured.opts.prompt);
+  assert.equal(captured.opts.input, captured.opts.prompt);
+  assert.match(captured.args[printIdx + 1], /10 노트\/alpha\.md/);
+  assert.match(captured.args[printIdx + 1], /10 노트\/beta\.md/);
+});
+
+test('updateFrontmatter and renderFusionNoteMarkdown do not emit YAML backslash line-wraps on long Korean wikilinks', () => {
+  const longFusionPath = '30 아이디어/융합/fusion-42-에이전트-기반-웹-자동화-관측기와-코드-그래프-검증기를-결합한-장기-실행-파이프라인-설계-및-교차-주제-융합-아키텍처-브리지-노트-예시.md';
+  const longWikilink = `[[${longFusionPath.replace(/\.md$/u, '')}]]`;
+  assert.ok(longWikilink.length > 80, 'test wikilink must exceed 80 columns');
+
+  const sourceMd = [
+    '---',
+    'title: "긴 한국어 위키링크 테스트 노트"',
+    'primary_topic: "개발 워크플로"',
+    '---',
+    '# 본문',
+    '',
+    '테스트 본문입니다.',
+    '',
+  ].join('\n');
+
+  const patched = updateFrontmatter(sourceMd, { synapse_fusions: [longWikilink] });
+  assert.equal(patched.includes('\\\n'), false, 'updateFrontmatter must not emit YAML backslash line-wraps');
+  assert.ok(patched.includes(longWikilink), 'long Korean wikilink must stay intact on a single line');
+  assert.deepEqual(validateNote(patched).data.synapse_fusions, [longWikilink]);
+
+  const longMemberPath = '10 노트/아주-긴-한국어-제목의-공개-참고-노트-에이전트-워크플로와-자동-검증-파이프라인-구축-사례-정리-및-교차-주제-메타데이터-연결-구조-분석-문서-예시.md';
+  assert.ok(longMemberPath.length > 80, 'test member path must exceed 80 columns');
+
+  const fusionMd = renderFusionNoteMarkdown({
+    fusionId: 42,
+    cluster: {
+      cluster_signature: 'sha256:long-ko-test',
+      signal: 'cross_topic_bridge_nway',
+      member_count: 2,
+      topics: ['웹 자동화·수집', '개발 워크플로'],
+      score: 0.81,
+      half_life_days: 60,
+      local_only: false,
+      mean_cos: 0.71,
+      min_cos: 0.65,
+      members: [
+        { path: longMemberPath, body_hash: 'abcdef1234567890abcd', primary_topic: '웹 자동화·수집', kind: 'repo', title: '긴 제목 A', summary: '요약 A' },
+        { path: '10 노트/두번째-공개-참고-노트.md', body_hash: '1234567890abcdef1234', primary_topic: '개발 워크플로', kind: 'paper', title: '긴 제목 B', summary: '요약 B' },
+      ],
+    },
+    synthesis: {
+      synthesizer: `agy:${DEFAULT_AGY_MODEL}`,
+      reasoning_effort: DEFAULT_AGY_EFFORT,
+      content: {
+        title: '긴 경로 YAML 직렬화 검증',
+        thesis: '긴 한국어 경로와 위키링크가 80컬럼에서 줄바꿈되지 않아야 합니다.',
+        role_matrix: [
+          { path: longMemberPath, role: '관측 계층', contribution: '실행 트레이스 수집' },
+          { path: '10 노트/두번째-공개-참고-노트.md', role: '검증 계층', contribution: '회귀 탐지' },
+        ],
+        fusion_steps: [
+          '첫 번째 단계를 수행합니다.',
+          '두 번째 단계를 수행합니다.',
+          '세 번째 단계를 수행합니다.',
+        ],
+        tradeoffs: '긴 경로는 가독성이 낮아지지만 파싱 무결성이 보장됩니다.',
+        mve: '긴 한국어 위키링크가 포함된 노트를 왕복 파싱합니다.',
+        citations: [{ path: longMemberPath, section: '동작 방식' }],
+      },
+    },
+    todayKst: '2026-12-20',
+    nextReviewDue: '2027-02-18',
+  });
+
+  assert.equal(fusionMd.includes('\\\n'), false, 'renderFusionNoteMarkdown must not emit YAML backslash line-wraps');
+  assert.ok(fusionMd.includes(`path: ${longMemberPath}`) || fusionMd.includes(`path: "${longMemberPath}"`), 'long Korean source path must stay intact on a single line');
+  assert.equal(validateNote(fusionMd).data.sources[0].path, longMemberPath);
 });
