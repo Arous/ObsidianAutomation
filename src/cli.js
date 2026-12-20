@@ -70,6 +70,8 @@ import {
   PAPER_AXES,
   PAPER_STATUSES,
   addPaperAxis,
+  archiveFusion,
+  auditFusions,
   buildSynapseGuide,
   discoverIdeas,
   exportPapersForLab,
@@ -84,6 +86,7 @@ import {
   loadPaperAxes,
   mutePaperAxis,
   openSynapseDb,
+  refreshFusionNote,
   runFusionDiscovery,
   searchSynapse,
   serveSynapseMcp,
@@ -91,6 +94,7 @@ import {
   synapseDbPath,
   synapseStatus,
   triagePaper,
+  verifyFusion,
   watchPapers,
 } from './synapse/index.js';
 
@@ -135,6 +139,10 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation synapse activity [--days <n>] [--json]
   obsidian-automation synapse ideas [list] [--limit <n>] [--signal <all|cross_topic_bridge|concept_triangle|limitation_solution|paper_repo_gap>] [--status <status>] [--write-notes] [--dry-run | --apply] [--json]
   obsidian-automation synapse fusion [list] [--limit <n>] [--daily-cap <n>] [--status <all|draft|active|pending_synthesis|evergreen|needs_review|stale|superseded|archived>] [--write-notes] [--no-agy] [--allow-local-llm] [--dry-run | --apply] [--json]
+  obsidian-automation synapse fusion audit [--dry-run | --apply] [--json]
+  obsidian-automation synapse fusion refresh <id> [--dry-run | --apply] [--json]
+  obsidian-automation synapse fusion verify <id> [--evergreen] [--dry-run | --apply] [--json]
+  obsidian-automation synapse fusion archive <id> [--dry-run | --apply] [--json]
   obsidian-automation synapse papers watch [--axis <all|harness|self_eval|memory_context|tool_boundary|overconfidence_calibration|...>] [--max-results <n>] [--daily-limit <n>] [--dry-run | --apply] [--json]
   obsidian-automation synapse papers list [--status <candidate|triaged|analyzed|dismissed>] [--axis <all|...>] [--limit <n>] [--json]
   obsidian-automation synapse papers triage <paper-id> --status <candidate|triaged|analyzed|dismissed> [--note-path <path>] [--json]
@@ -659,6 +667,34 @@ export async function runCli(argv, {
       dbPath: synapseDbPath(config, stateRoot),
       status,
       limit,
+    }),
+    synapseFusionAudit: ({ config, stateRoot, apply }) => auditFusions({
+      config,
+      stateRoot,
+      dbPath: synapseDbPath(config, stateRoot),
+      apply,
+    }),
+    synapseFusionRefresh: ({ config, stateRoot, fusionId, apply }) => refreshFusionNote({
+      config,
+      stateRoot,
+      dbPath: synapseDbPath(config, stateRoot),
+      fusionId,
+      apply,
+    }),
+    synapseFusionVerify: ({ config, stateRoot, fusionId, evergreen, apply }) => verifyFusion({
+      config,
+      stateRoot,
+      dbPath: synapseDbPath(config, stateRoot),
+      fusionId,
+      evergreen,
+      apply,
+    }),
+    synapseFusionArchive: ({ config, stateRoot, fusionId, apply }) => archiveFusion({
+      config,
+      stateRoot,
+      dbPath: synapseDbPath(config, stateRoot),
+      fusionId,
+      apply,
     }),
     synapseServeMcp: ({ config, stateRoot }) => serveSynapseMcp({ config, stateRoot }),
     ...deps,
@@ -1844,6 +1880,68 @@ export async function runCli(argv, {
         return 2;
       }
       if (subcommand === 'fusion') {
+        if (rest[0] === 'audit') {
+          const parsed = parseSynapseFlags(rest.slice(1), {
+            bools: ['--dry-run', '--apply', '--json'],
+          });
+          if (!parsed) return 2;
+          const { options } = parsed;
+          if (options['--dry-run'] && options['--apply']) return 2;
+          const config = await d.load();
+          const result = await d.synapseFusionAudit({
+            config,
+            stateRoot: d.stateRoot(),
+            apply: options['--apply'] === true,
+          });
+          if (options['--json']) {
+            write(JSON.stringify(result, null, 2));
+          } else {
+            const s = result.summary;
+            write(`synapse_fusion_audit mode=${result.mode} total=${s.total} fresh=${s.fresh} aging=${s.aging} stale=${s.stale} needs_review=${s.needs_review} evergreen=${s.evergreen} archived=${s.archived} archive_proposed=${s.archive_proposed} path_healed=${s.path_healed} source_drift=${s.source_drift} expansion_ready=${s.expansion_ready} superseded_member=${s.superseded_member}`);
+          }
+          return 0;
+        }
+        if (rest[0] === 'refresh' || rest[0] === 'verify' || rest[0] === 'archive') {
+          const action = rest[0];
+          const idRaw = rest[1];
+          const fusionId = parseBoundedInt(idRaw, 1, 1_000_000_000);
+          if (fusionId === null) return 2;
+          const bools = action === 'verify'
+            ? ['--evergreen', '--dry-run', '--apply', '--json']
+            : ['--dry-run', '--apply', '--json'];
+          const parsed = parseSynapseFlags(rest.slice(2), { bools });
+          if (!parsed) return 2;
+          const { options } = parsed;
+          if (options['--dry-run'] && options['--apply']) return 2;
+          const config = await d.load();
+          const result = action === 'refresh'
+            ? await d.synapseFusionRefresh({
+              config,
+              stateRoot: d.stateRoot(),
+              fusionId,
+              apply: options['--apply'] === true,
+            })
+            : action === 'verify'
+              ? await d.synapseFusionVerify({
+                config,
+                stateRoot: d.stateRoot(),
+                fusionId,
+                evergreen: options['--evergreen'] === true,
+                apply: options['--apply'] === true,
+              })
+              : await d.synapseFusionArchive({
+                config,
+                stateRoot: d.stateRoot(),
+                fusionId,
+                apply: options['--apply'] === true,
+              });
+          if (options['--json']) {
+            write(JSON.stringify(result, null, 2));
+          } else {
+            write(`synapse_fusion_${action} mode=${result.mode} id=${result.fusion_id} status=${result.status}${result.freshness !== undefined ? ` freshness=${result.freshness}` : ''}${result.file_deleted === false ? ' file_deleted=false' : ''}`);
+          }
+          return 0;
+        }
         if (rest[0] === 'list') {
           const parsed = parseSynapseFlags(rest.slice(1), {
             bools: ['--json'],
