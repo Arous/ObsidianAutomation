@@ -82,7 +82,7 @@ export function buildSubjectBases({ taxonomy, basesPath, indexPath }) {
       }],
     };
     if (files.has(basePath)) throw codedError('destination_exists');
-    files.set(basePath, YAML.stringify(base));
+    files.set(basePath, YAML.stringify(base, { lineWidth: 0 }));
     navigation.push(`- [[${basePath}|${name}]]`);
   }
   if (files.has(indexPath)) throw codedError('destination_exists');

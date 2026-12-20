@@ -361,3 +361,27 @@ test('restore transaction IDs cannot escape the state directory', async () => {
     transactionId: '../outside',
   }), { code: 'unsafe_transaction_id' });
 });
+
+test('buildSubjectBases does not emit YAML line wraps for long Korean/English subject names', () => {
+  const longSubjectName = '에이전트 기반 웹 자동화 관측기와 코드 그래프 검증기를 결합한 Long-Running Multi-Agent Pipeline Architecture 및 교차 주제 융합 설계 예시';
+  assert.ok(longSubjectName.length > 80, 'test subject name must exceed 80 columns');
+  const files = vault.buildSubjectBases({
+    taxonomy: {
+      subjectNames: [longSubjectName],
+      subjects: [{ name: longSubjectName }],
+    },
+    basesPath: '95 베이스',
+    indexPath: '95 베이스/주제별 찾아보기.md',
+  });
+  const baseYaml = files.get(`95 베이스/${longSubjectName}.base`);
+  assert.ok(baseYaml, 'generated base file should exist');
+  assert.equal(baseYaml.includes('\\\n'), false, 'buildSubjectBases must not emit YAML backslash line-wraps');
+  assert.ok(baseYaml.includes(longSubjectName), 'long subject name must remain intact on a single line');
+  const parsed = YAML.parse(baseYaml);
+  assert.deepEqual(parsed.filters.or, [
+    `primary_topic == ${JSON.stringify(longSubjectName)}`,
+    `secondary_topics.contains(${JSON.stringify(longSubjectName)})`,
+  ]);
+  assert.equal(parsed.formulas.role, `if(primary_topic == ${JSON.stringify(longSubjectName)}, "대표", "연관")`);
+  assert.equal(parsed.views[0].name, longSubjectName);
+});
