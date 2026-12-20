@@ -2,6 +2,23 @@ import path from 'node:path';
 
 import { getDailyAppliedNoteCount, getSynapseActivity, recordSynapseRun } from './activity.js';
 import { createEmbedClient, formatDocumentInput, formatQueryInput } from './embed-client.js';
+import {
+  DEFAULT_AGY_EFFORT,
+  DEFAULT_AGY_MODEL,
+  DEFAULT_AGY_TIMEOUT_SEC,
+  FUSION_NOTE_JSON_SCHEMA,
+  synthesizeFusionCluster,
+  synthesizeFusionOffline,
+  synthesizeFusionWithAgy,
+} from './fusion-synthesizer.js';
+import {
+  DEFAULT_FUSION_CONFIG,
+  FUSION_STATUSES,
+  discoverFusionClusters,
+  listFusions,
+  renderFusionNoteMarkdown,
+  runFusionDiscovery,
+} from './fusion.js';
 import { SYNAPSE_GUIDE_SCHEMA, buildSynapseGuide } from './guide.js';
 import { IDEA_SIGNALS, discoverIdeas, discoverIdeasReadOnly, listSynapseIdeas } from './ideas.js';
 import { indexVault, resolveSynapseRoots } from './indexer.js';
@@ -75,11 +92,17 @@ export function synapseRuntimeDir(config, stateRoot) {
 
 export {
   AXIS_STATUSES,
+  DEFAULT_AGY_EFFORT,
+  DEFAULT_AGY_MODEL,
+  DEFAULT_AGY_TIMEOUT_SEC,
   DEFAULT_ARXIV_API_URL,
   DEFAULT_ARXIV_TIMEOUT_MS,
+  DEFAULT_FUSION_CONFIG,
   DEFAULT_JEV_CONCURRENCY,
   DEFAULT_JEV_TIMEOUT_MS,
   DEFAULT_PAPER_AXES,
+  FUSION_NOTE_JSON_SCHEMA,
+  FUSION_STATUSES,
   HANDOFF_POLICIES,
   IDEA_SIGNALS,
   JEV_FALLBACK_COST_PER_M_INPUT_USD,
@@ -105,6 +128,7 @@ export {
   cosineInt8,
   createEmbedClient,
   createSynapseMcpHandler,
+  discoverFusionClusters,
   discoverIdeas,
   discoverIdeasReadOnly,
   evaluateExternalPolicy,
@@ -124,6 +148,7 @@ export {
   judgePairsBatch,
   l2Normalize,
   linkVault,
+  listFusions,
   listPaperAxes,
   listPapers,
   listSynapseIdeas,
@@ -138,13 +163,18 @@ export {
   parseVaultNote,
   quantizeInt8,
   recordSynapseRun,
+  renderFusionNoteMarkdown,
   resolveNoteRow,
   resolveSynapseRoots,
+  runFusionDiscovery,
   searchSynapse,
   sectionRole,
   serveSynapseMcp,
   setPaperAxisStatus,
   synapseStatus,
+  synthesizeFusionCluster,
+  synthesizeFusionOffline,
+  synthesizeFusionWithAgy,
   triagePaper,
   validateAxisId,
   validatePaperAxisRecord,

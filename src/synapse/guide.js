@@ -5,6 +5,7 @@ import path from 'node:path';
 import { defaultConfig } from '../config.js';
 import { loadPaperAxes, paperAxesFilePath } from './paper-axes.js';
 import { DEFAULT_DENY_PATHS, isDenyPath } from './policy.js';
+import { openSynapseDb } from './schema.js';
 
 export const SYNAPSE_GUIDE_SCHEMA = 'synapse-guide/v1';
 
@@ -229,6 +230,29 @@ function renderGuideMarkdown(guide) {
   ].join('\n');
 }
 
+function readFusionCounts(targetDbPath) {
+  if (!targetDbPath || targetDbPath === ':memory:' || !existsSync(targetDbPath)) return null;
+  let db;
+  try {
+    db = openSynapseDb(targetDbPath, { readOnly: true });
+    const hasFusion = db.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'fusion'`).get();
+    if (!hasFusion) return null;
+    const rows = db.prepare('SELECT status, COUNT(*) AS c FROM fusion GROUP BY status').all();
+    const counts = { total: 0, active: 0, pending_synthesis: 0 };
+    for (const row of rows) {
+      const n = Number(row.c ?? 0);
+      counts.total += n;
+      if (row.status === 'active') counts.active += n;
+      else if (row.status === 'pending_synthesis') counts.pending_synthesis += n;
+    }
+    return counts.total > 0 ? counts : null;
+  } catch {
+    return null;
+  } finally {
+    try { db?.close(); } catch { /* ignore */ }
+  }
+}
+
 export function buildSynapseGuide({
   config = null,
   stateRoot = null,
@@ -263,10 +287,12 @@ export function buildSynapseGuide({
     ? paperAxesFilePath(stateRoot)
     : null;
 
+  const fusionCounts = readFusionCounts(rawDbPath);
   const guide = {
     schema: SYNAPSE_GUIDE_SCHEMA,
     generated_at: nowDate.toISOString(),
     bot_name: 'Paper & Fusion Lab Bot',
+    ...(fusionCounts ? { fusion_counts: fusionCounts } : {}),
     axes: {
       active,
       paused,
@@ -278,7 +304,7 @@ export function buildSynapseGuide({
       source_backlink_field: 'synapse_fusions',
       synapse_db: sanitizeDisplayFilePath(rawDbPath, forbiddenRoots, '<stateRoot>/synapse.db'),
       axes_file: sanitizeDisplayFilePath(rawAxesPath, forbiddenRoots, '<stateRoot>/paper-axes.json'),
-      lab_state_dir: '~/.orca/state/paper-fusion-lab/research',
+      lab_state_dir: '~/.orca/bots/agent-memory-lab-bot/state/research',
     },
     limits_and_schedule: {
       daily_batch_kst: '08:30',
