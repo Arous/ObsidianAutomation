@@ -39,6 +39,7 @@ import {
   runNoteClassify,
   runNotePublish,
   runNoteRequeue,
+  runNoteRepairFrontmatter,
   runNoteReviewRetry,
   runNoteUpdate,
   writeWorkerParticipant,
@@ -121,6 +122,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation linked-notes plan --source-uri <uri> [--vault-root <path>] [--refresh-remote]
   obsidian-automation linked-notes apply --plan <file> --packet <file> [--dry-run]
   obsidian-automation note update --path <vault-relative.md> --source <canonical-url> --expected-file <file> --replacement-file <file>
+  obsidian-automation note repair-frontmatter --path <vault-relative.md> --quote-field source_title --expected-sha256 <hash> [--apply]
   obsidian-automation note publish --path <vault-relative.md> --source <canonical-url> --replacement-file <file>
   obsidian-automation note publish --path <vault-relative.md> --local-only --replacement-file <file>
   obsidian-automation note update --path <vault-relative.md> --local-only --expected-file <file> --replacement-file <file>
@@ -505,6 +507,7 @@ export async function runCli(argv, {
     applyLinkedNotes,
     readNoteFile,
     noteUpdate: runNoteUpdate,
+    noteRepairFrontmatter: runNoteRepairFrontmatter,
     noteClassify: runNoteClassify,
     notePublish: runNotePublish,
     noteRequeue: runNoteRequeue,
@@ -970,6 +973,7 @@ export async function runCli(argv, {
     if (command === 'note') {
       const allowed = {
         update: new Set(['--path', '--source', '--local-only', '--expected-file', '--replacement-file']),
+        'repair-frontmatter': new Set(['--path', '--quote-field', '--expected-sha256', '--apply']),
         publish: new Set(['--path', '--source', '--local-only', '--replacement-file']),
         'review-retry': new Set(['--path', '--source', '--expected-file']),
         classify: new Set(['--path', '--primary-topic', '--secondary-topic', '--resource-form']),
@@ -980,13 +984,23 @@ export async function runCli(argv, {
       for (let index = 0; index < rest.length; index += 1) {
         const flag = rest[index];
         if (!allowed.has(flag) || (flag !== '--secondary-topic' && Object.hasOwn(options, flag))) return 2;
-        if (flag === '--local-only') { options[flag] = true; continue; }
+        if (flag === '--local-only' || flag === '--apply') { options[flag] = true; continue; }
         const value = rest[++index];
         if (!value || value.startsWith('--')) return 2;
         if (flag === '--secondary-topic') options[flag].push(value);
         else options[flag] = value;
       }
       if (!options['--path']) return 2;
+      if (subcommand === 'repair-frontmatter') {
+        if (!options['--quote-field'] || !options['--expected-sha256']) return 2;
+        const result = await d.noteRepairFrontmatter({
+          config: await d.load(), stateRoot: d.stateRoot(), home,
+          relativePath: options['--path'], quoteField: options['--quote-field'],
+          expectedSha256: options['--expected-sha256'], dryRun: options['--apply'] !== true,
+        });
+        write(JSON.stringify(result, null, 2));
+        return 0;
+      }
       if (options['--local-only'] && options['--source']) return 2;
       if (subcommand !== 'classify' && !options['--local-only'] && !options['--source']) return 2;
       if (subcommand === 'classify' && !options['--primary-topic']) return 2;

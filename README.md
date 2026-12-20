@@ -62,6 +62,7 @@ subject apply --manifest <private-json> --sha256 <digest>
 linked-notes plan --source-uri <obsidian-uri> [--vault-root <path>] [--refresh-remote]
 linked-notes apply --plan <private-plan.json> --packet <private-packet.json> [--dry-run]
 note update --path <vault-relative.md> --source <canonical-url> --expected-file <full-original.md> --replacement-file <full-new.md>
+note repair-frontmatter --path <vault-relative.md> --quote-field source_title --expected-sha256 <hash> [--apply]
 note publish --path <vault-relative.md> --source <canonical-url> --replacement-file <full-new.md>
 note publish --path <vault-relative.md> --local-only --replacement-file <full-new.md>
 note update --path <vault-relative.md> --local-only --expected-file <full-original.md> --replacement-file <full-new.md>
@@ -156,10 +157,22 @@ note review-retry --path "90 검토/기술.md" --source https://example.com/tech
 - `publish`는 `paths.inbox`에만 쓰고, 대상이 없을 때만 생성하며, 잠금 안에서 같은 `source` 노트가 없는지 다시 확인합니다. `created`가 필요하고 automation 소유 필드를 미리 채운 노트는 거부합니다. 첨부 파일 생성은 이 명령의 범위가 아니며, 기존 파일을 덮어쓰지 않는 생성 규칙을 따로 지켜야 합니다.
 - 게시·갱신 결과의 `classification_input`은 `queued`, `held`, `queue_failed` 중 하나입니다. `queued`는 공개 근거 검증 전의 후보 상태일 뿐 분류 완료가 아닙니다. 기존 수동 주제 필드가 있는 노트는 자동 덮어쓰지 않습니다.
 - `review-retry`는 적격성 및 기대 바이트를 확인한 뒤 `held`와 `review_retry_not_authorized`를 반환합니다. `classification_status`나 retry 횟수를 변경하지 않으며 기존 개인 본문을 공개 입력으로 승격하지 않습니다.
+- `repair-frontmatter`는 기존 갱신이 거부하는 잘못된 YAML의 제한적 복구 경로입니다. 사용법과 거부 조건은 아래 **YAML frontmatter 복구**를 참고하세요.
 - `--local-only` 게시와 갱신에는 `local_only: true`가 필요하며 공개 입력 후보를 생성하지 않습니다. 게시 경로는 수집함 또는 `LORE/`, 갱신 경로는 관리 폴더 또는 `LORE/`입니다. config에 `local_only_author_frontmatter: true`를 opt-in으로 설정하면 `--local-only` 게시·갱신에 한해 작성자 소유 frontmatter(`title`, `updated`, `tags`, 사용자 필드 등)의 사전 입력과 변경·추가·삭제를 허용합니다(`local_only: true`, `source`·`created` 불변, `diagrams`/임베드·BOM·크기 보호와 비-local-only 예약 필드 차단은 유지). `note classify`는 관리 폴더와 `LORE/`를 대상으로 하며 잠긴 노트를 거부하고 taxonomy에 맞는 주제 필드만 변경합니다.
 - 실패 코드에는 `stale_transaction`, `source_missing`, `source_ambiguous`, `source_moved`, `source_unverifiable`, `duplicate_source`, `destination_exists`, `automation_field_removed|changed|added`, `attachment_removed`, `attachment_unverifiable`, `bom_mismatch`, `retry_not_eligible`, `invalid_path`, `symlink_not_supported`, `lock_busy`, `lock_guard_busy`, `unprotected_writer`가 있습니다. 기존 노트의 BOM과 준비한 파일의 BOM이 다르면 갱신을 거부합니다.
 
 출처 검색은 관리 폴더 안의 심볼릭 링크를 따라가지 않고 작업을 중단합니다. YAML이 잘못된 노트는 단순한 한 줄짜리 최상위 속성에서 출처를 확실히 읽을 수 있을 때만 검색에 포함합니다. 복잡하거나 모호한 frontmatter는 `source_unverifiable`로 중단합니다. 기존 파일명은 검색할 수 있지만, 변경 대상 경로는 `resolveSafeVaultPath`의 제한을 통과해야 합니다.
+
+### YAML frontmatter 복구
+
+`note repair-frontmatter`는 `source_title: 문서: 부제`처럼 콜론과 공백이 들어간 단일 행의 따옴표 없는 제목을 `source_title: "문서: 부제"`로 복구합니다. 대상 vault는 현재 설정을 사용하며, 다른 설정은 공통 `--config-root` 옵션으로 선택합니다.
+
+1. 원본 파일을 편집하지 않은 상태에서 `shasum -a 256 "<vault-root>/<vault-relative.md>"`로 전체 원시 바이트의 해시를 구합니다.
+2. `obsidian-automation note repair-frontmatter --path "<vault-relative.md>" --quote-field source_title --expected-sha256 <64자리-소문자-해시>`로 미리 봅니다. JSON 결과의 `status: "dry-run"`, `field`, `before_sha256`, `after_sha256`으로 대상 필드와 전후 파일 식별값을 확인합니다. 제목·본문은 출력하지 않습니다.
+3. 같은 명령에 `--apply`를 추가하면 vault 잠금 안에서 원본과 경로를 재검증하고 백업·transaction을 기록합니다. 성공 결과는 `status: "repaired"`와 `transaction_id`를 포함합니다. 원본이 달라지면 `stale_transaction`으로 중단합니다.
+4. 필요하면 같은 설정으로 `obsidian-automation restore <transaction_id>`를 실행합니다. 복구 후 추가 편집이 있으면 기존 restore 보호 규칙에 따라 거부합니다.
+
+본문·BOM·줄바꿈·다른 필드의 바이트는 보존합니다. 결과의 `classification_input: "held"`는 분류·공개 입력을 새로 등록하지 않았다는 뜻이며, 노트의 보호 필드나 공개 범위를 변경하지 않습니다. 정상 YAML, 주석이 붙은 값, 여러 행·중복 키·복합 값 등 모호한 입력은 `repair_not_applicable`, 다른 필드는 `invalid_repair_field`로 거부합니다. 잘못된 UTF-8, 설정의 `max_note_bytes` 초과, 수정 후 파서 실패도 기록 전에 중단합니다.
 
 ### 잠금 범위와 복구
 
