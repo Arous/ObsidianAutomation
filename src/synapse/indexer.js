@@ -101,6 +101,7 @@ export async function indexVault({
   noEmbed = false,
   embedder = null,
   onProgress = null,
+  now = null,
 } = {}) {
   const t0 = performance.now();
   const targetDbPath = dbPath ?? config?.synapse?.db_path ?? path.join(stateRoot, 'synapse.db');
@@ -197,7 +198,9 @@ export async function indexVault({
       }
     }
 
-    const nowIso = new Date().toISOString();
+    const rawNow = typeof now === 'function' ? now() : now;
+    const nowDate = rawNow != null ? (rawNow instanceof Date ? rawNow : new Date(rawNow)) : new Date();
+    const nowIso = Number.isFinite(nowDate.getTime()) ? nowDate.toISOString() : new Date().toISOString();
     const deleteNoteStmt = db.prepare('DELETE FROM note WHERE id = ?');
     const upsertNoteStmt = db.prepare(`
       INSERT INTO note(
@@ -357,6 +360,7 @@ export async function indexVault({
     const dbBytes = targetDbPath === ':memory:' ? 0 : statSync(targetDbPath).size;
     const durationMs = Math.round(performance.now() - t0);
     recordSynapseRun(db, {
+      ts: nowIso,
       command: 'index',
       mode: full ? 'full' : 'incremental',
       ok: errors.length === 0 ? 1 : 0,

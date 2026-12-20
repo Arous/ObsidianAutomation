@@ -308,12 +308,12 @@ test('linkVault enforces cumulative daily KST cap across runs, preserves BOM/bod
     async close() {},
   };
 
-  await indexVault({ config: cfg, stateRoot: state, embedder: mockEmbedder });
-
   // 2026-12-16 23:50 KST = 2026-12-16T14:50:00Z
   const kstDay1A = () => new Date('2026-12-16T14:50:00.000Z');
   const kstDay1B = () => new Date('2026-12-16T14:55:00.000Z');
   const kstDay2 = () => new Date('2026-12-16T15:05:00.000Z'); // 2026-12-17 00:05 KST
+
+  await indexVault({ config: cfg, stateRoot: state, embedder: mockEmbedder, now: kstDay1A });
 
   // Dry-run does not modify files or consume daily cap.
   const dryRes = await linkVault({ config: cfg, stateRoot: state, dailyCap: 2, noJev: true, apply: false, now: kstDay1A });
@@ -347,7 +347,7 @@ test('linkVault enforces cumulative daily KST cap across runs, preserves BOM/bod
   assert.equal(parseNote(await readFile(path.join(vault, '90 검토', 'review.md'), 'utf8')).data.synapse_links, undefined);
 
   // Incremental re-index skips already-updated hub.md & n1.md because meta_hash & edges were updated!
-  const reindexRes = await indexVault({ config: cfg, stateRoot: state, embedder: mockEmbedder });
+  const reindexRes = await indexVault({ config: cfg, stateRoot: state, embedder: mockEmbedder, now: kstDay1B });
   assert.equal(reindexRes.indexed, 0);
   assert.equal(reindexRes.skipped, 6);
 

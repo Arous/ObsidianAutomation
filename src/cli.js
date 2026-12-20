@@ -64,6 +64,7 @@ import {
 } from './worker-health.js';
 import {
   AXIS_STATUSES,
+  FUSION_STATUSES,
   HANDOFF_POLICIES,
   IDEA_SIGNALS,
   PAPER_AXES,
@@ -76,12 +77,14 @@ import {
   getSynapseActivity,
   indexVault,
   linkVault,
+  listFusions,
   listPaperAxes,
   listPapers,
   listSynapseIdeas,
   loadPaperAxes,
   mutePaperAxis,
   openSynapseDb,
+  runFusionDiscovery,
   searchSynapse,
   serveSynapseMcp,
   setPaperAxisStatus,
@@ -131,6 +134,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation synapse link [--path <vault-relative.md>] [--dry-run | --apply] [--daily-cap <n>] [--no-jev] [--refresh-jev] [--json]
   obsidian-automation synapse activity [--days <n>] [--json]
   obsidian-automation synapse ideas [list] [--limit <n>] [--signal <all|cross_topic_bridge|concept_triangle|limitation_solution|paper_repo_gap>] [--status <status>] [--write-notes] [--dry-run | --apply] [--json]
+  obsidian-automation synapse fusion [list] [--limit <n>] [--daily-cap <n>] [--status <all|draft|active|pending_synthesis|evergreen|needs_review|stale|superseded|archived>] [--write-notes] [--no-agy] [--allow-local-llm] [--dry-run | --apply] [--json]
   obsidian-automation synapse papers watch [--axis <all|harness|self_eval|memory_context|tool_boundary|overconfidence_calibration|...>] [--max-results <n>] [--daily-limit <n>] [--dry-run | --apply] [--json]
   obsidian-automation synapse papers list [--status <candidate|triaged|analyzed|dismissed>] [--axis <all|...>] [--limit <n>] [--json]
   obsidian-automation synapse papers triage <paper-id> --status <candidate|triaged|analyzed|dismissed> [--note-path <path>] [--json]
@@ -637,6 +641,24 @@ export async function runCli(argv, {
       config,
       stateRoot,
       dbPath: synapseDbPath(config, stateRoot),
+    }),
+    synapseFusionRun: ({ config, stateRoot, limit, dailyCap, apply, writeNotes, noAgy, allowLocalLlm }) => runFusionDiscovery({
+      config,
+      stateRoot,
+      dbPath: synapseDbPath(config, stateRoot),
+      limit,
+      dailyCap,
+      apply,
+      writeNotes,
+      noAgy,
+      allowLocalLlm,
+    }),
+    synapseFusionList: ({ config, stateRoot, status, limit }) => listFusions({
+      config,
+      stateRoot,
+      dbPath: synapseDbPath(config, stateRoot),
+      status,
+      limit,
     }),
     synapseServeMcp: ({ config, stateRoot }) => serveSynapseMcp({ config, stateRoot }),
     ...deps,
@@ -1820,6 +1842,65 @@ export async function runCli(argv, {
           return 0;
         }
         return 2;
+      }
+      if (subcommand === 'fusion') {
+        if (rest[0] === 'list') {
+          const parsed = parseSynapseFlags(rest.slice(1), {
+            bools: ['--json'],
+            values: {
+              '--status': (v) => (v !== undefined && (v === 'all' || FUSION_STATUSES.includes(v)) ? v : null),
+              '--limit': (v) => parseBoundedInt(v, 1, 100),
+            },
+          });
+          if (!parsed) return 2;
+          const { options } = parsed;
+          const config = await d.load();
+          const result = await d.synapseFusionList({
+            config,
+            stateRoot: d.stateRoot(),
+            status: options['--status'] ?? 'all',
+            limit: options['--limit'] ?? 20,
+          });
+          if (options['--json']) {
+            write(JSON.stringify(result, null, 2));
+          } else {
+            write(`synapse_fusion_list total=${result.fusions_total} shown=${result.fusions.length}`);
+            for (const f of result.fusions ?? []) {
+              write(`${f.id}\t${f.status}\t${f.member_count}n\t${f.score}\t${f.freshness_score}\t${f.note_path ?? '-'}`);
+            }
+          }
+          return 0;
+        }
+        const parsed = parseSynapseFlags(rest, {
+          bools: ['--dry-run', '--apply', '--write-notes', '--no-agy', '--allow-local-llm', '--json'],
+          values: {
+            '--limit': (v) => parseBoundedInt(v, 1, 50),
+            '--daily-cap': (v) => parseBoundedInt(v, 1, 20),
+          },
+        });
+        if (!parsed) return 2;
+        const { options } = parsed;
+        if (options['--dry-run'] && options['--apply']) return 2;
+        const config = await d.load();
+        const result = await d.synapseFusionRun({
+          config,
+          stateRoot: d.stateRoot(),
+          limit: options['--limit'] ?? 10,
+          dailyCap: options['--daily-cap'] ?? null,
+          apply: options['--apply'] === true,
+          writeNotes: options['--write-notes'] === true,
+          noAgy: options['--no-agy'] === true,
+          allowLocalLlm: options['--allow-local-llm'] === true,
+        });
+        if (options['--json']) {
+          write(JSON.stringify(result, null, 2));
+        } else {
+          write(`synapse_fusion mode=${result.mode} eligible=${result.eligible_notes} rejected_dups=${result.rejected_near_dup_pairs} fusions=${result.fusions_count} synthesized=${result.synthesized_count} pending=${result.pending_count} written=${result.written_notes_count} backlinks=${result.backlinks_updated_count}`);
+          for (const f of result.fusions ?? []) {
+            write(`${f.fusion_id ?? '-'}\t${f.status}\t${f.member_count}n\t${f.score}\t${f.local_only ? 'local_only' : 'public'}\t${f.note_path ?? f.title ?? ''}`);
+          }
+        }
+        return 0;
       }
       if (subcommand === 'guide') {
         const parsed = parseSynapseFlags(rest, { bools: ['--json'] });
