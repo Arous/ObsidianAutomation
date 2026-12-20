@@ -17,6 +17,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { runCommand } from './config.js';
 import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
+import { planFrontmatterRepair } from './note-repair.js';
 import { resolveSafeVaultPath } from './paths.js';
 import { assertNoOrphanWorkers, SERVICE_LABEL, workerServiceLabel } from './service.js';
 import { applyTransaction } from './vault.js';
@@ -1002,6 +1003,37 @@ async function currentNoteText({ config, relativePath, source, walk }) {
     fail('target_missing', relativePath);
   }
   return located.text;
+}
+
+export async function runNoteRepairFrontmatter({
+  config, stateRoot, relativePath, expectedSha256, quoteField, dryRun = true,
+  apply = applyTransaction, activation = checkWorkerActivation, home, lockRoot,
+}) {
+  assertManagedPath(config, relativePath);
+  if (typeof expectedSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(expectedSha256)) fail('invalid_expected_sha256');
+  const original = (await noteText(config.vault_path, relativePath)).text;
+  if (createHash('sha256').update(original).digest('hex') !== expectedSha256) fail('stale_transaction', relativePath);
+  const repaired = planFrontmatterRepair(original, { field: quoteField, maxBytes: config.max_note_bytes });
+  const result = {
+    status: 'dry-run', path: relativePath, field: quoteField,
+    before_sha256: expectedSha256,
+    after_sha256: createHash('sha256').update(repaired).digest('hex'),
+    classification_input: 'held',
+  };
+  if (dryRun) return result;
+  await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
+  const validate = async () => {
+    assertManagedPath(config, relativePath);
+    const current = (await noteText(config.vault_path, relativePath)).text;
+    if (current !== original) fail('stale_transaction', relativePath);
+    planFrontmatterRepair(current, { field: quoteField, maxBytes: config.max_note_bytes });
+  };
+  const transactionId = await apply({
+    vaultRoot: config.vault_path, stateRoot, lockRoot,
+    writes: new Map([[relativePath, repaired]]),
+    expected: new Map([[relativePath, original]]), validate,
+  });
+  return { ...result, status: 'repaired', transaction_id: transactionId };
 }
 
 export async function runNoteUpdate({
