@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import path from 'node:path';
 
 import { defaultConfig } from '../config.js';
+import { computeFusionFreshness } from './fusion-decay.js';
 import { loadPaperAxes, paperAxesFilePath } from './paper-axes.js';
 import { DEFAULT_DENY_PATHS, isDenyPath } from './policy.js';
 import { openSynapseDb } from './schema.js';
@@ -230,22 +231,92 @@ function renderGuideMarkdown(guide) {
   ].join('\n');
 }
 
-function readFusionCounts(targetDbPath) {
+const GUIDE_DECAY_ELIGIBLE = new Set(['active', 'aging', 'evergreen', 'needs_review', 'stale']);
+
+function readFusionCounts(targetDbPath, nowDate, effectiveConfig) {
   if (!targetDbPath || targetDbPath === ':memory:' || !existsSync(targetDbPath)) return null;
   let db;
   try {
     db = openSynapseDb(targetDbPath, { readOnly: true });
-    const hasFusion = db.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'fusion'`).get();
-    if (!hasFusion) return null;
-    const rows = db.prepare('SELECT status, COUNT(*) AS c FROM fusion GROUP BY status').all();
-    const counts = { total: 0, active: 0, pending_synthesis: 0 };
-    for (const row of rows) {
-      const n = Number(row.c ?? 0);
-      counts.total += n;
-      if (row.status === 'active') counts.active += n;
-      else if (row.status === 'pending_synthesis') counts.pending_synthesis += n;
+    const hasTable = (name) => Boolean(
+      db.prepare(`SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?`).get(name),
+    );
+    if (!hasTable('fusion')) return null;
+    const rows = db.prepare(`
+      SELECT id, status, freshness_score, half_life_days, created_at, last_verified_at
+      FROM fusion
+    `).all();
+    if (rows.length === 0) return null;
+
+    const membersByFusion = new Map();
+    if (hasTable('fusion_member') && hasTable('note')) {
+      for (const m of db.prepare(`
+        SELECT fm.fusion_id, n.kind
+        FROM fusion_member fm
+        JOIN note n ON n.id = fm.note_id
+      `).all()) {
+        let list = membersByFusion.get(m.fusion_id);
+        if (!list) { list = []; membersByFusion.set(m.fusion_id, list); }
+        list.push(m);
+      }
     }
-    return counts.total > 0 ? counts : null;
+
+    const eventsByFusion = new Map();
+    if (hasTable('fusion_event')) {
+      for (const ev of db.prepare(`
+        SELECT fusion_id, ts, kind, detail_json
+        FROM fusion_event
+        WHERE kind IN ('arxiv_revision', 'archive_proposed')
+      `).all()) {
+        let list = eventsByFusion.get(ev.fusion_id);
+        if (!list) { list = []; eventsByFusion.set(ev.fusion_id, list); }
+        list.push(ev);
+      }
+    }
+
+    const counts = {
+      total: rows.length,
+      active: 0,
+      pending_synthesis: 0,
+      fresh: 0,
+      aging: 0,
+      stale: 0,
+      needs_review: 0,
+      evergreen: 0,
+      archived: 0,
+      archive_proposed: 0,
+    };
+    for (const row of rows) {
+      if (row.status === 'active') counts.active += 1;
+      else if (row.status === 'pending_synthesis') counts.pending_synthesis += 1;
+
+      const events = eventsByFusion.get(row.id) ?? [];
+      const decay = computeFusionFreshness(row, {
+        members: membersByFusion.get(row.id) ?? [],
+        events,
+        now: nowDate,
+        config: effectiveConfig,
+      });
+      const verifiedMs = Date.parse(row.last_verified_at ?? '');
+      const hasArchiveProposalEvent = row.status !== 'archived'
+        && row.status !== 'evergreen'
+        && events.some((ev) => {
+          if (ev.kind !== 'archive_proposed') return false;
+          const evMs = Date.parse(ev.ts ?? '');
+          return !Number.isFinite(verifiedMs) || !Number.isFinite(evMs) || evMs >= verifiedMs;
+        });
+      if (decay.archive_proposed || hasArchiveProposalEvent) {
+        counts.archive_proposed += 1;
+      }
+
+      if (row.status === 'archived') counts.archived += 1;
+      else if (row.status === 'evergreen') counts.evergreen += 1;
+      else if (row.status === 'needs_review') counts.needs_review += 1;
+      else if (row.status === 'stale' || (GUIDE_DECAY_ELIGIBLE.has(row.status) && decay.tier === 'stale')) counts.stale += 1;
+      else if (GUIDE_DECAY_ELIGIBLE.has(row.status) && decay.tier === 'aging') counts.aging += 1;
+      else if (GUIDE_DECAY_ELIGIBLE.has(row.status) && decay.tier === 'fresh') counts.fresh += 1;
+    }
+    return counts;
   } catch {
     return null;
   } finally {
@@ -287,7 +358,7 @@ export function buildSynapseGuide({
     ? paperAxesFilePath(stateRoot)
     : null;
 
-  const fusionCounts = readFusionCounts(rawDbPath);
+  const fusionCounts = readFusionCounts(rawDbPath, nowDate, effectiveConfig);
   const guide = {
     schema: SYNAPSE_GUIDE_SCHEMA,
     generated_at: nowDate.toISOString(),

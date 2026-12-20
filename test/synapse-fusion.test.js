@@ -241,8 +241,24 @@ test('runFusionDiscovery invokes agy with verified args, logs external_audit, wr
 
   const listed = listFusions({ config: env.cfg, stateRoot: env.state, status: 'active' });
   assert.equal(listed.fusions_total, 1);
-  const guide = buildSynapseGuide({ config: env.cfg, stateRoot: env.state, dbPath: env.dbPath });
-  assert.deepEqual(guide.fusion_counts, { total: 1, active: 1, pending_synthesis: 0 });
+  const guide = buildSynapseGuide({
+    config: env.cfg,
+    stateRoot: env.state,
+    dbPath: env.dbPath,
+    now: () => new Date('2026-12-20T01:30:00.000Z'),
+  });
+  assert.deepEqual(guide.fusion_counts, {
+    total: 1,
+    active: 1,
+    pending_synthesis: 0,
+    fresh: 1,
+    aging: 0,
+    stale: 0,
+    needs_review: 0,
+    evergreen: 0,
+    archived: 0,
+    archive_proposed: 0,
+  });
 });
 
 test('runFusionDiscovery isolates local_only clusters with zero agy calls and degrades gracefully on 429 quota error', async (t) => {
