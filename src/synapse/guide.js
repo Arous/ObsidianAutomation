@@ -304,7 +304,7 @@ export function buildSynapseGuide({
       source_backlink_field: 'synapse_fusions',
       synapse_db: sanitizeDisplayFilePath(rawDbPath, forbiddenRoots, '<stateRoot>/synapse.db'),
       axes_file: sanitizeDisplayFilePath(rawAxesPath, forbiddenRoots, '<stateRoot>/paper-axes.json'),
-      lab_state_dir: '~/.orca/bots/agent-memory-lab-bot/state/research',
+      lab_state_dir: '~/.orca/bots/paper-fusion-lab-bot/state/research',
     },
     limits_and_schedule: {
       daily_batch_kst: '08:30',

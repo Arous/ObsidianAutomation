@@ -41,7 +41,8 @@ export const DEFAULT_FUSION_CONFIG = Object.freeze({
   min_member_pair_cos: 0.50,
   min_members: 2,
   max_members: 5,
-  cluster_dedup_jaccard: 0.60,
+  cluster_dedup_jaccard: 0.50,
+  max_note_clusters: 2,
   daily_cap: 3,
   repo_half_life_days: 60,
   paper_half_life_days: 180,
@@ -223,6 +224,9 @@ function resolveFusionConfig(config) {
     cluster_dedup_jaccard: Number.isFinite(Number(userCfg.cluster_dedup_jaccard))
       ? Number(userCfg.cluster_dedup_jaccard)
       : DEFAULT_FUSION_CONFIG.cluster_dedup_jaccard,
+    max_note_clusters: Number.isInteger(userCfg.max_note_clusters) && userCfg.max_note_clusters >= 1
+      ? userCfg.max_note_clusters
+      : DEFAULT_FUSION_CONFIG.max_note_clusters,
     daily_cap: Number.isInteger(userCfg.daily_cap) && userCfg.daily_cap >= 1
       ? userCfg.daily_cap
       : DEFAULT_FUSION_CONFIG.daily_cap,
@@ -476,6 +480,23 @@ export function discoverFusionClusters(db, {
   let rejectedNearDupPairs = 0;
   const neighborsByNote = new Map();
   const seeds = [];
+  const canonParent = new Map(eligible.map((n) => [n.id, n.id]));
+  const findCanon = (id) => {
+    let cur = id;
+    while (canonParent.get(cur) !== cur) {
+      const next = canonParent.get(cur);
+      canonParent.set(cur, canonParent.get(next));
+      cur = next;
+    }
+    return cur;
+  };
+  const unionCanon = (idA, idB) => {
+    const rA = findCanon(idA);
+    const rB = findCanon(idB);
+    if (rA !== rB) {
+      canonParent.set(Math.max(rA, rB), Math.min(rA, rB));
+    }
+  };
 
   for (let i = 0; i < eligible.length; i += 1) {
     const a = eligible[i];
@@ -486,6 +507,7 @@ export function discoverFusionClusters(db, {
 
       if (isNearDuplicatePair(a, b, cos, cfg)) {
         rejectedNearDupPairs += 1;
+        unionCanon(a.id, b.id);
         continue;
       }
 
@@ -613,18 +635,22 @@ export function discoverFusionClusters(db, {
     return y.member_count - x.member_count || x.cluster_signature.localeCompare(y.cluster_signature);
   });
 
-  // Deduplicate overlapping clusters (member Jaccard >= 0.60 or subset of a higher-scoring kept cluster).
+  // Deduplicate overlapping clusters using canonical near-duplicate equivalence classes
+  // (Jaccard >= cluster_dedup_jaccard, subset check, and per-canonical-note hub cap).
   const kept = [];
+  const keptCanonSets = [];
+  const noteClusterCounts = new Map();
   for (const cand of rawClusters) {
+    const candCanonIds = new Set(cand.members.map((m) => findCanon(m.id)));
     let dup = false;
-    for (const prev of kept) {
-      if (jaccardSets(cand.member_ids, prev.member_ids) >= cfg.cluster_dedup_jaccard - FLOAT_EPS) {
+    for (const prevCanonIds of keptCanonSets) {
+      if (jaccardSets(candCanonIds, prevCanonIds) >= cfg.cluster_dedup_jaccard - FLOAT_EPS) {
         dup = true;
         break;
       }
       let isSubset = true;
-      for (const id of cand.member_ids) {
-        if (!prev.member_ids.has(id)) { isSubset = false; break; }
+      for (const cid of candCanonIds) {
+        if (!prevCanonIds.has(cid)) { isSubset = false; break; }
       }
       if (isSubset) {
         dup = true;
@@ -632,7 +658,19 @@ export function discoverFusionClusters(db, {
       }
     }
     if (!dup) {
+      for (const cid of candCanonIds) {
+        if ((noteClusterCounts.get(cid) ?? 0) >= cfg.max_note_clusters) {
+          dup = true;
+          break;
+        }
+      }
+    }
+    if (!dup) {
       kept.push(cand);
+      keptCanonSets.push(candCanonIds);
+      for (const cid of candCanonIds) {
+        noteClusterCounts.set(cid, (noteClusterCounts.get(cid) ?? 0) + 1);
+      }
       if (kept.length >= limit * 3) break;
     }
   }

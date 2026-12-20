@@ -10,6 +10,7 @@ import { validateNote } from '../src/note.js';
 import {
   DEFAULT_AGY_EFFORT,
   DEFAULT_AGY_MODEL,
+  DEFAULT_FUSION_CONFIG,
   buildSynapseGuide,
   discoverFusionClusters,
   int8ToBuffer,
@@ -328,4 +329,115 @@ test('runFusionDiscovery enforces daily_cap and protects user-edited fusion note
   });
   assert.ok(second.errors.some((e) => e.code === 'destination_exists'));
   assert.ok((await readFile(writtenAbs, 'utf8')).includes('사용자 메모'));
+});
+
+test('DEFAULT_FUSION_CONFIG uses cluster_dedup_jaccard 0.50 and max_note_clusters 2', () => {
+  assert.equal(DEFAULT_FUSION_CONFIG.cluster_dedup_jaccard, 0.50);
+  assert.equal(DEFAULT_FUSION_CONFIG.max_note_clusters, 2);
+});
+
+test('discoverFusionClusters enforces max_note_clusters hub cap', async (t) => {
+  const env = await createFusionFixture(t);
+  const db = openSynapseDb(env.dbPath);
+  try {
+    // One hub paired with three orthogonal spokes (hub-spoke cos=0.65, spoke-spoke cos=0.4225 < 0.50).
+    const hub = await seedNote(db, env.vault, {
+      relPath: '10 노트/hub.md',
+      title: 'Central Orchestrator',
+      topic: '메모리·컨텍스트',
+      vec: [1, 0, 0, 0, 0, 0, 0, 0],
+    });
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/spoke-a.md',
+      title: 'Spoke Alpha',
+      topic: '웹 자동화·수집',
+      vec: [0.65, 0.76, 0, 0, 0, 0, 0, 0],
+    });
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/spoke-b.md',
+      title: 'Spoke Bravo',
+      topic: '개발 워크플로',
+      vec: [0.65, 0, 0.76, 0, 0, 0, 0, 0],
+    });
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/spoke-c.md',
+      title: 'Spoke Charlie',
+      topic: '배포·운영',
+      vec: [0.65, 0, 0, 0.76, 0, 0, 0, 0],
+    });
+
+    const capped = discoverFusionClusters(db, { config: env.cfg, limit: 10 });
+    assert.equal(capped.clusters.length, 2, 'default hub cap of 2 should block 3rd cluster sharing hub');
+    const hubCount = capped.clusters.filter((c) => c.members.some((m) => m.id === hub.id)).length;
+    assert.equal(hubCount, 2);
+
+    const cfgOne = structuredClone(env.cfg);
+    cfgOne.synapse.fusion = { max_note_clusters: 1 };
+    assert.equal(discoverFusionClusters(db, { config: cfgOne, limit: 10 }).clusters.length, 1);
+
+    const cfgThree = structuredClone(env.cfg);
+    cfgThree.synapse.fusion = { max_note_clusters: 3 };
+    assert.equal(discoverFusionClusters(db, { config: cfgThree, limit: 10 }).clusters.length, 3);
+  } finally {
+    db.close();
+  }
+});
+
+test('discoverFusionClusters collapses near-duplicate sibling notes into equivalence classes during cluster dedup', async (t) => {
+  const env = await createFusionFixture(t);
+  const db = openSynapseDb(env.dbPath);
+  try {
+    // Two 5-note clusters sharing 3 exact notes + 1 near-duplicate sibling pair (v1/v2).
+    // Raw Jaccard = 3/7 (0.4286 < 0.50); canonical equivalence-class Jaccard = 4/6 (0.6667 >= 0.50).
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/m1.md',
+      title: 'Shared Skills Core',
+      topic: '개발 워크플로',
+      vec: [0.80, 0.60, 0, 0, 0, 0, 0, 0],
+    });
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/m2.md',
+      title: 'Shared Discovery Catalog',
+      topic: '조사·지식관리',
+      vec: [0.80, 0, 0.60, 0, 0, 0, 0, 0],
+    });
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/m3.md',
+      title: 'Shared Deploy Ops',
+      topic: '배포·운영',
+      vec: [0.80, 0, 0, 0.60, 0, 0, 0, 0],
+    });
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/sib-v1.md',
+      title: 'AI Hero Skills — 에이전트 개발 절차를 재사용 가능한 규율로 만들기',
+      topic: '에이전트 실행·관리',
+      vec: [0.80, 0, 0, 0, 0.58, 0.15, 0, 0],
+    });
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/sib-v2.md',
+      title: 'AI Hero Skills — 에이전트 개발 절차를 재사용 가능한 규율로 만들기',
+      topic: '에이전트 실행·관리',
+      vec: [0.80, 0, 0, 0, 0.59, 0.10, 0, 0],
+    });
+    // Distinct 5th-member candidates, each slightly aligned to its sibling and far from the other (cos < 0.50).
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/tail-a.md',
+      title: 'Harness Evaluator Alpha',
+      topic: '평가·벤치마크',
+      vec: [0.76, 0, 0, 0, 0.35, 0, 0.55, 0],
+    });
+    await seedNote(db, env.vault, {
+      relPath: '10 노트/tail-b.md',
+      title: 'Quality Reviewer Bravo',
+      topic: '디자인·UI',
+      vec: [0.74, 0, 0, 0, 0, 0.30, 0, 0.60],
+    });
+
+    const disc = discoverFusionClusters(db, { config: env.cfg, limit: 10 });
+    assert.ok(disc.rejected_near_dup_pairs >= 1, 'should reject AI Hero Skills v1/v2 pair');
+    assert.equal(disc.clusters.length, 1, 'sibling equivalence-class dedup should merge 4/5 overlap down to 1 cluster');
+    assert.equal(disc.clusters[0].member_count, 5);
+  } finally {
+    db.close();
+  }
 });

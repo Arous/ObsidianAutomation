@@ -31,7 +31,7 @@ test('buildSynapseGuide defaults gracefully when stateRoot files are missing and
   assert.equal(defGuide.axes.manage_commands.list, 'obsidian-automation synapse papers axis list --json');
   assert.equal(defGuide.storage.fusion_folder, '30 아이디어/융합');
   assert.equal(defGuide.storage.source_backlink_field, 'synapse_fusions');
-  assert.equal(defGuide.storage.lab_state_dir, '~/.orca/bots/agent-memory-lab-bot/state/research');
+  assert.equal(defGuide.storage.lab_state_dir, '~/.orca/bots/paper-fusion-lab-bot/state/research');
   assert.deepEqual(defGuide.limits_and_schedule, {
     daily_batch_kst: '08:30',
     daily_digest_kst: '09:05',
