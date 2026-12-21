@@ -417,10 +417,12 @@ test('a runtime snapshot copies the executable tree once and reuses it by conten
   const second = await service.snapshotRuntime({ projectRoot: project, home });
   assert.equal(second.cliPath, first.cliPath);
   const helperPath = path.join(first.projectRoot, 'native/evidence-reader');
-  await writeFile(helperPath, '#!/bin/sh\nexit 0\n');
-  await assert.rejects(service.snapshotRuntime({ projectRoot: project, home }), { code: 'evidence_helper_verify_failed' });
   await rename(path.join(first.projectRoot, 'native'), path.join(first.projectRoot, 'native-real'));
   await symlink('native-real', path.join(first.projectRoot, 'native'));
+  await assert.rejects(service.snapshotRuntime({ projectRoot: project, home }), { code: 'evidence_helper_verify_failed' });
+  await rm(path.join(first.projectRoot, 'native'));
+  await rename(path.join(first.projectRoot, 'native-real'), path.join(first.projectRoot, 'native'));
+  await writeFile(helperPath, '#!/bin/sh\nexit 0\n');
   await assert.rejects(service.snapshotRuntime({ projectRoot: project, home }), { code: 'evidence_helper_verify_failed' });
   const runtimes = await readdir(path.join(home, 'Library/Application Support/ObsidianAutomation/runtimes'));
   assert.equal(runtimes.length, 1);
