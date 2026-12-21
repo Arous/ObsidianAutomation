@@ -197,14 +197,17 @@ async function atomicWrite(filePath, content) {
 const RUNTIME_ENTRIES = ['bin', 'src', 'config', 'package.json', 'package-lock.json', 'node_modules'];
 const EVIDENCE_SOURCE = 'native/evidence-reader.c';
 const EVIDENCE_HELPER = 'native/evidence-reader';
+const RUNTIME_MANIFEST = '.runtime-manifest.json';
+const RUNTIME_MANIFEST_LIMIT = 4096;
 const EVIDENCE_SOURCE_LIMIT = 1024 * 1024;
 const EVIDENCE_HELPER_LIMIT = 4 * 1024 * 1024;
 const EVIDENCE_BUILD_FLAGS = ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-O2', '-Wall', '-Wextra', '-Werror'];
+const HASH_PATTERN = /^[a-f0-9]{64}$/u;
 
 async function readStableFile(filePath, limit, code) {
   let handle;
   try {
-    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW);
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     throw new ServiceError(code, error.code ?? 'unreadable');
   }
@@ -242,9 +245,21 @@ async function readEvidenceSource(projectRoot) {
   return (await readStableFile(path.join(projectRoot, EVIDENCE_SOURCE), EVIDENCE_SOURCE_LIMIT, code)).bytes;
 }
 
-async function verifyEvidenceHelper(helperPath) {
-  const { info } = await readStableFile(helperPath, EVIDENCE_HELPER_LIMIT, 'evidence_helper_verify_failed');
+async function verifyEvidenceHelper(helperPath, expectedSha256 = null) {
+  const { bytes, info } = await readStableFile(helperPath, EVIDENCE_HELPER_LIMIT, 'evidence_helper_verify_failed');
   if ((info.mode & 0o111) === 0) throw new ServiceError('evidence_helper_verify_failed', 'not_executable');
+  const helperSha256 = createHash('sha256').update(bytes).digest('hex');
+  if (expectedSha256 !== null && helperSha256 !== expectedSha256) throw new ServiceError('evidence_helper_verify_failed', 'digest_mismatch');
+  return helperSha256;
+}
+
+async function readRuntimeManifest(dir) {
+  const code = 'runtime_snapshot_invalid';
+  const { bytes } = await readStableFile(path.join(dir, RUNTIME_MANIFEST), RUNTIME_MANIFEST_LIMIT, code);
+  let manifest;
+  try { manifest = JSON.parse(bytes.toString('utf8')); } catch { throw new ServiceError(code, 'invalid_manifest'); }
+  if (manifest?.version !== 1 || typeof manifest.helperSha256 !== 'string' || !HASH_PATTERN.test(manifest.helperSha256)) throw new ServiceError(code, 'invalid_manifest');
+  return manifest;
 }
 
 async function buildEvidenceHelper(staging, source) {
@@ -261,7 +276,8 @@ async function buildEvidenceHelper(staging, source) {
       : error?.code ?? 'compile_failed';
     throw new ServiceError('evidence_helper_build_failed', detail);
   }
-  await verifyEvidenceHelper(helperPath);
+  const helperSha256 = await verifyEvidenceHelper(helperPath);
+  await writeFile(path.join(staging, RUNTIME_MANIFEST), `${JSON.stringify({ version: 1, helperSha256 })}\n`, { flag: 'wx', mode: 0o600 });
 }
 
 async function runtimeDigest(projectRoot, evidenceSource) {
@@ -283,9 +299,17 @@ async function runtimeDigest(projectRoot, evidenceSource) {
 }
 
 async function verifyRuntimeSnapshot(dir) {
+  const dirInfo = await lstat(dir);
+  if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) throw new ServiceError('runtime_snapshot_invalid', 'invalid_directory');
   const cliPath = path.join(dir, 'bin', 'obsidian-automation.js');
   await stat(cliPath);
-  await verifyEvidenceHelper(path.join(dir, EVIDENCE_HELPER));
+  const nativeDir = path.join(dir, 'native');
+  const nativeInfo = await lstat(nativeDir).catch((error) => {
+    throw new ServiceError('evidence_helper_verify_failed', error.code ?? 'unreadable');
+  });
+  if (nativeInfo.isSymbolicLink() || !nativeInfo.isDirectory()) throw new ServiceError('evidence_helper_verify_failed', 'invalid_directory');
+  const manifest = await readRuntimeManifest(dir);
+  await verifyEvidenceHelper(path.join(nativeDir, 'evidence-reader'), manifest.helperSha256);
   return cliPath;
 }
 

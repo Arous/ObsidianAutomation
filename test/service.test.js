@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -416,8 +416,11 @@ test('a runtime snapshot copies the executable tree once and reuses it by conten
   assert.equal(await readFile(path.join(first.projectRoot, 'config/taxonomy.yaml'), 'utf8'), 'revision: 1\n');
   const second = await service.snapshotRuntime({ projectRoot: project, home });
   assert.equal(second.cliPath, first.cliPath);
-  await rm(path.join(first.projectRoot, 'native/evidence-reader'));
-  await symlink('/bin/true', path.join(first.projectRoot, 'native/evidence-reader'));
+  const helperPath = path.join(first.projectRoot, 'native/evidence-reader');
+  await writeFile(helperPath, '#!/bin/sh\nexit 0\n');
+  await assert.rejects(service.snapshotRuntime({ projectRoot: project, home }), { code: 'evidence_helper_verify_failed' });
+  await rename(path.join(first.projectRoot, 'native'), path.join(first.projectRoot, 'native-real'));
+  await symlink('native-real', path.join(first.projectRoot, 'native'));
   await assert.rejects(service.snapshotRuntime({ projectRoot: project, home }), { code: 'evidence_helper_verify_failed' });
   const runtimes = await readdir(path.join(home, 'Library/Application Support/ObsidianAutomation/runtimes'));
   assert.equal(runtimes.length, 1);
@@ -512,7 +515,7 @@ test('service runtime snapshot builds the evidence helper for pinned CLI evidenc
 });
 
 test('a runtime snapshot fails closed when the evidence helper source is missing or a symlink', async (t) => {
-  for (const kind of ['missing', 'symlink', 'directory-link']) {
+  for (const kind of ['missing', 'symlink', 'directory-link', 'fifo']) {
     await t.test(kind, async (t) => {
       const root = await mkdtemp(path.join(tmpdir(), 'svc-evidence-source-'));
       t.after(() => rm(root, { recursive: true, force: true }));
@@ -528,6 +531,10 @@ test('a runtime snapshot fails closed when the evidence helper source is missing
         await mkdir(target);
         await writeFile(path.join(target, 'evidence-reader.c'), evidenceSourceStub);
         await symlink(target, path.join(project, 'native'));
+      } else if (kind === 'fifo') {
+        await mkdir(path.join(project, 'native'));
+        const fifo = spawnSync('mkfifo', [path.join(project, 'native/evidence-reader.c')], { encoding: 'utf8' });
+        assert.equal(fifo.status, 0, fifo.stderr);
       }
       await assert.rejects(service.snapshotRuntime({ projectRoot: project, home: path.join(root, 'home') }), { code: 'evidence_helper_source_invalid' });
     });
