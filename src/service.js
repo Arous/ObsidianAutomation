@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { cp, mkdir, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { cp, lstat, mkdir, open, readFile, readdir, realpath, rename, rm, stat, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -194,8 +195,92 @@ async function atomicWrite(filePath, content) {
 }
 
 const RUNTIME_ENTRIES = ['bin', 'src', 'config', 'package.json', 'package-lock.json', 'node_modules'];
+const EVIDENCE_SOURCE = 'native/evidence-reader.c';
+const EVIDENCE_HELPER = 'native/evidence-reader';
+const RUNTIME_MANIFEST = '.runtime-manifest.json';
+const RUNTIME_MANIFEST_LIMIT = 4096;
+const EVIDENCE_SOURCE_LIMIT = 1024 * 1024;
+const EVIDENCE_HELPER_LIMIT = 4 * 1024 * 1024;
+const EVIDENCE_BUILD_FLAGS = ['-std=c11', '-D_POSIX_C_SOURCE=200809L', '-O2', '-Wall', '-Wextra', '-Werror'];
+const HASH_PATTERN = /^[a-f0-9]{64}$/u;
 
-async function runtimeDigest(projectRoot) {
+async function readStableFile(filePath, limit, code) {
+  let handle;
+  try {
+    handle = await open(filePath, constants.O_RDONLY | constants.O_NOFOLLOW | (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    throw new ServiceError(code, error.code ?? 'unreadable');
+  }
+  try {
+    const info = await handle.stat();
+    if (!info.isFile() || info.size <= 0 || info.size > limit) throw new ServiceError(code, 'invalid_file');
+    const buffer = Buffer.allocUnsafe(info.size + 1);
+    let length = 0;
+    while (length < buffer.length) {
+      const { bytesRead } = await handle.read(buffer, length, buffer.length - length, length);
+      if (!bytesRead) break;
+      length += bytesRead;
+    }
+    if (length !== info.size) throw new ServiceError(code, 'size_changed');
+    const current = await lstat(filePath);
+    if (current.isSymbolicLink() || info.dev !== current.dev || info.ino !== current.ino || info.size !== current.size || info.mtimeMs !== current.mtimeMs || info.ctimeMs !== current.ctimeMs) throw new ServiceError(code, 'unstable_file');
+    return { bytes: buffer.subarray(0, length), info };
+  } catch (error) {
+    if (error instanceof ServiceError) throw error;
+    throw new ServiceError(code, error.code ?? 'unreadable');
+  } finally {
+    await handle.close();
+  }
+}
+
+async function readEvidenceSource(projectRoot) {
+  const code = 'evidence_helper_source_invalid';
+  let nativeInfo;
+  try {
+    nativeInfo = await lstat(path.join(projectRoot, 'native'));
+  } catch (error) {
+    throw new ServiceError(code, error.code ?? 'unreadable');
+  }
+  if (nativeInfo.isSymbolicLink() || !nativeInfo.isDirectory()) throw new ServiceError(code, 'invalid_directory');
+  return (await readStableFile(path.join(projectRoot, EVIDENCE_SOURCE), EVIDENCE_SOURCE_LIMIT, code)).bytes;
+}
+
+async function verifyEvidenceHelper(helperPath, expectedSha256 = null) {
+  const { bytes, info } = await readStableFile(helperPath, EVIDENCE_HELPER_LIMIT, 'evidence_helper_verify_failed');
+  if ((info.mode & 0o111) === 0) throw new ServiceError('evidence_helper_verify_failed', 'not_executable');
+  const helperSha256 = createHash('sha256').update(bytes).digest('hex');
+  if (expectedSha256 !== null && helperSha256 !== expectedSha256) throw new ServiceError('evidence_helper_verify_failed', 'digest_mismatch');
+  return helperSha256;
+}
+
+async function readRuntimeManifest(dir) {
+  const code = 'runtime_snapshot_invalid';
+  const { bytes } = await readStableFile(path.join(dir, RUNTIME_MANIFEST), RUNTIME_MANIFEST_LIMIT, code);
+  let manifest;
+  try { manifest = JSON.parse(bytes.toString('utf8')); } catch { throw new ServiceError(code, 'invalid_manifest'); }
+  if (manifest?.version !== 1 || typeof manifest.helperSha256 !== 'string' || !HASH_PATTERN.test(manifest.helperSha256)) throw new ServiceError(code, 'invalid_manifest');
+  return manifest;
+}
+
+async function buildEvidenceHelper(staging, source) {
+  const nativeDir = path.join(staging, 'native');
+  const sourcePath = path.join(nativeDir, 'evidence-reader.c');
+  const helperPath = path.join(nativeDir, 'evidence-reader');
+  await mkdir(nativeDir, { mode: 0o700 });
+  await writeFile(sourcePath, source, { flag: 'wx', mode: 0o600 });
+  try {
+    await runCommand('cc', [...EVIDENCE_BUILD_FLAGS, '-o', helperPath, sourcePath], { timeoutMs: 60_000 });
+  } catch (error) {
+    const detail = typeof error?.stderr === 'string' && error.stderr.trim()
+      ? error.stderr.trim().slice(0, 1000)
+      : error?.code ?? 'compile_failed';
+    throw new ServiceError('evidence_helper_build_failed', detail);
+  }
+  const helperSha256 = await verifyEvidenceHelper(helperPath);
+  await writeFile(path.join(staging, RUNTIME_MANIFEST), `${JSON.stringify({ version: 1, helperSha256 })}\n`, { flag: 'wx', mode: 0o600 });
+}
+
+async function runtimeDigest(projectRoot, evidenceSource) {
   const hash = createHash('sha256');
   const walk = async (relative) => {
     const full = path.join(projectRoot, relative);
@@ -208,25 +293,48 @@ async function runtimeDigest(projectRoot) {
     }
   };
   for (const entry of RUNTIME_ENTRIES) await walk(entry).catch(() => {});
+  hash.update(EVIDENCE_SOURCE);
+  hash.update(evidenceSource);
   return hash.digest('hex').slice(0, 16);
+}
+
+async function verifyRuntimeSnapshot(dir) {
+  const dirInfo = await lstat(dir);
+  if (dirInfo.isSymbolicLink() || !dirInfo.isDirectory()) throw new ServiceError('runtime_snapshot_invalid', 'invalid_directory');
+  const cliPath = path.join(dir, 'bin', 'obsidian-automation.js');
+  await stat(cliPath);
+  const nativeDir = path.join(dir, 'native');
+  const nativeInfo = await lstat(nativeDir).catch((error) => {
+    throw new ServiceError('evidence_helper_verify_failed', error.code ?? 'unreadable');
+  });
+  if (nativeInfo.isSymbolicLink() || !nativeInfo.isDirectory()) throw new ServiceError('evidence_helper_verify_failed', 'invalid_directory');
+  const manifest = await readRuntimeManifest(dir);
+  await verifyEvidenceHelper(path.join(nativeDir, 'evidence-reader'), manifest.helperSha256);
+  return cliPath;
 }
 
 // launchd cannot reliably exec a program that lives on an external volume, so the agent gets a
 // content-addressed copy under Application Support. Same sources reuse the same snapshot.
 export async function snapshotRuntime({ projectRoot, home = homedir() }) {
-  const digest = await runtimeDigest(projectRoot);
+  const evidenceSource = await readEvidenceSource(projectRoot);
+  const digest = await runtimeDigest(projectRoot, evidenceSource);
   const dir = path.join(stateRoot({ home }), 'runtimes', `repo-${digest}`);
   const cliPath = path.join(dir, 'bin', 'obsidian-automation.js');
   try {
-    await stat(cliPath);
+    await verifyRuntimeSnapshot(dir);
     return { cliPath, projectRoot: dir };
-  } catch { /* build a fresh snapshot below */ }
+  } catch (error) {
+    if (error instanceof ServiceError || error.code !== 'ENOENT') throw error;
+    /* build a fresh snapshot below */
+  }
   const staging = `${dir}.${randomUUID()}.tmp`;
   await mkdir(staging, { recursive: true, mode: 0o700 });
   try {
     for (const entry of RUNTIME_ENTRIES) {
       await cp(path.join(projectRoot, entry), path.join(staging, entry), { recursive: true, verbatimSymlinks: true }).catch(() => {});
     }
+    await buildEvidenceHelper(staging, evidenceSource);
+    await verifyRuntimeSnapshot(staging);
   } catch (error) {
     await rm(staging, { recursive: true, force: true });
     throw error;
@@ -236,6 +344,7 @@ export async function snapshotRuntime({ projectRoot, home = homedir() }) {
     await rm(staging, { recursive: true, force: true });
     if (error.code !== 'EEXIST' && error.code !== 'ENOTEMPTY') throw error;
   }
+  await verifyRuntimeSnapshot(dir);
   return { cliPath, projectRoot: dir };
 }
 

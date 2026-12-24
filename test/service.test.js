@@ -1,11 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { access, mkdir, mkdtemp, readFile, readdir, readlink, rm, symlink, utimes, writeFile } from 'node:fs/promises';
+import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import { access, cp, lstat, mkdir, mkdtemp, readFile, readdir, readlink, rename, rm, symlink, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import * as service from '../src/service.js';
 import { checkWorkerActivation } from '../src/note-update.js';
+
+const repositoryRoot = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const evidenceSourceStub = 'int main(void) { return 0; }\n';
+const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 
 function config() {
   return { activation_approved_at: '2026-08-21T00:00:00.000Z' };
@@ -23,7 +30,6 @@ test('worker labels use the default root or the canonical vault identity', async
   assert.equal(await service.workerServiceLabel(options), service.SERVICE_LABEL);
   const stateRoot = path.join(home, 'alternate');
   const label = await service.workerServiceLabel({ ...options, stateRoot });
-  const { createHash } = await import('node:crypto');
   const canonical = await import('node:fs/promises').then((fs) => fs.realpath(vault));
   assert.equal(label, `${service.SERVICE_LABEL}.game-dev-${createHash('sha256').update(canonical).digest('hex').slice(0, 8)}`);
   assert.equal(await service.workerServiceLabel({ ...options, stateRoot, config: { ...options.config, vault_path: path.join(home, 'alias') } }), label);
@@ -399,6 +405,7 @@ test('a runtime snapshot copies the executable tree once and reuses it by conten
     ['config/taxonomy.yaml', 'revision: 1\n'],
     ['package.json', '{"type":"module"}\n'],
     ['node_modules/yaml/index.js', 'export {};\n'],
+    ['native/evidence-reader.c', evidenceSourceStub],
   ]) {
     await mkdir(path.dirname(path.join(project, relative)), { recursive: true });
     await writeFile(path.join(project, relative), body);
@@ -409,6 +416,14 @@ test('a runtime snapshot copies the executable tree once and reuses it by conten
   assert.equal(await readFile(path.join(first.projectRoot, 'config/taxonomy.yaml'), 'utf8'), 'revision: 1\n');
   const second = await service.snapshotRuntime({ projectRoot: project, home });
   assert.equal(second.cliPath, first.cliPath);
+  const helperPath = path.join(first.projectRoot, 'native/evidence-reader');
+  await rename(path.join(first.projectRoot, 'native'), path.join(first.projectRoot, 'native-real'));
+  await symlink('native-real', path.join(first.projectRoot, 'native'));
+  await assert.rejects(service.snapshotRuntime({ projectRoot: project, home }), { code: 'evidence_helper_verify_failed' });
+  await rm(path.join(first.projectRoot, 'native'));
+  await rename(path.join(first.projectRoot, 'native-real'), path.join(first.projectRoot, 'native'));
+  await writeFile(helperPath, '#!/bin/sh\nexit 0\n');
+  await assert.rejects(service.snapshotRuntime({ projectRoot: project, home }), { code: 'evidence_helper_verify_failed' });
   const runtimes = await readdir(path.join(home, 'Library/Application Support/ObsidianAutomation/runtimes'));
   assert.equal(runtimes.length, 1);
 });
@@ -421,6 +436,7 @@ test('a runtime snapshot preserves relative symlinks verbatim inside node_module
     ['bin/obsidian-automation.js', '#!/usr/bin/env node\n'],
     ['src/note.js', 'export {};\n'],
     ['node_modules/yaml/bin.mjs', '#!/usr/bin/env node\n'],
+    ['native/evidence-reader.c', evidenceSourceStub],
   ]) {
     await mkdir(path.dirname(path.join(project, relativePath)), { recursive: true });
     await writeFile(path.join(project, relativePath), body);
@@ -430,6 +446,115 @@ test('a runtime snapshot preserves relative symlinks verbatim inside node_module
   const home = path.join(root, 'home');
   const snap = await service.snapshotRuntime({ projectRoot: project, home });
   assert.equal(await readlink(path.join(snap.projectRoot, 'node_modules/.bin/yaml')), '../yaml/bin.mjs');
+});
+
+test('service runtime snapshot builds the evidence helper for pinned CLI evidence on the deployment path', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'svc-evidence-deploy-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  await mkdir(project, { recursive: true });
+  for (const entry of ['bin', 'src', 'config', 'package.json', 'package-lock.json', 'node_modules']) {
+    await cp(path.join(repositoryRoot, entry), path.join(project, entry), { recursive: true, verbatimSymlinks: true });
+  }
+  await mkdir(path.join(project, 'native'), { recursive: true });
+  await cp(path.join(repositoryRoot, 'native/evidence-reader.c'), path.join(project, 'native/evidence-reader.c'));
+
+  const vault = path.join(root, 'vault');
+  const state = path.join(root, 'state');
+  const relative = 'inbox/note.md';
+  const content = 'saved\n';
+  const publish = 'tx-1';
+  await mkdir(path.join(vault, 'inbox'), { recursive: true });
+  await writeFile(path.join(vault, relative), content);
+  await mkdir(path.join(state, 'transactions'), { recursive: true });
+  await writeFile(path.join(state, 'config.json'), JSON.stringify({ vault_name: 'fixture', vault_path: vault }));
+  await writeFile(path.join(state, 'transactions', `${publish}.json`), JSON.stringify({
+    version: 1, id: publish, status: 'committed', move: null,
+    entries: [{ path: relative, before_exists: false, before_hash: null, after_exists: true, after_hash: sha256(content) }],
+  }));
+
+  const home = path.join(root, 'home');
+  const plistPath = await service.installService({
+    config: { ...config(), vault_name: 'fixture', vault_path: vault },
+    home, projectRoot: project, nodePath: process.execPath, uid: 501,
+    doctor: async () => ({ ok: true, checks: [] }),
+    sleep: async () => {},
+    run: async (_command, args) => {
+      if (args[0] === 'print') {
+        const plist = service.launchAgentPath({ home });
+        return { stdout: `${plist}\n${await readFile(plist, 'utf8')}`, stderr: '' };
+      }
+      return { stdout: '', stderr: '' };
+    },
+  });
+
+  const runtimesDir = path.join(home, 'Library/Application Support/ObsidianAutomation/runtimes');
+  const snapshots = await readdir(runtimesDir);
+  assert.equal(snapshots.length, 1);
+  const snapshotDir = path.join(runtimesDir, snapshots[0]);
+  const cliPath = path.join(snapshotDir, 'bin/obsidian-automation.js');
+  const helperPath = path.join(snapshotDir, 'native/evidence-reader');
+  assert.ok((await readFile(plistPath, 'utf8')).includes(cliPath));
+  const helperInfo = await lstat(helperPath);
+  assert.equal(helperInfo.isFile(), true);
+  assert.equal(helperInfo.isSymbolicLink(), false);
+  assert.notEqual(helperInfo.mode & 0o111, 0);
+
+  const result = spawnSync(process.execPath, [
+    cliPath, '--config-root', state, 'note', 'evidence',
+    '--publish-transaction', publish,
+    '--path', relative,
+    '--expected-vault-root', vault,
+    '--expected-state-root', state,
+    '--expected-helper-sha256', sha256(await readFile(helperPath)),
+    '--json',
+  ], { cwd: snapshotDir, encoding: 'utf8', env: { ...process.env, HOME: home } });
+  assert.equal(result.error, undefined);
+  assert.equal(result.status, 0, result.stderr || result.stdout);
+  const evidence = JSON.parse(result.stdout);
+  assert.equal(evidence.relation, 'same_revision');
+  assert.equal(evidence.reason, null);
+});
+
+test('a runtime snapshot fails closed when the evidence helper source is missing or a symlink', async (t) => {
+  for (const kind of ['missing', 'symlink', 'directory-link', 'fifo']) {
+    await t.test(kind, async (t) => {
+      const root = await mkdtemp(path.join(tmpdir(), 'svc-evidence-source-'));
+      t.after(() => rm(root, { recursive: true, force: true }));
+      const project = path.join(root, 'project');
+      await mkdir(project, { recursive: true });
+      if (kind === 'symlink') {
+        await mkdir(path.join(project, 'native'));
+        const target = path.join(root, 'outside.c');
+        await writeFile(target, evidenceSourceStub);
+        await symlink(target, path.join(project, 'native/evidence-reader.c'));
+      } else if (kind === 'directory-link') {
+        const target = path.join(root, 'outside');
+        await mkdir(target);
+        await writeFile(path.join(target, 'evidence-reader.c'), evidenceSourceStub);
+        await symlink(target, path.join(project, 'native'));
+      } else if (kind === 'fifo') {
+        await mkdir(path.join(project, 'native'));
+        const fifo = spawnSync('mkfifo', [path.join(project, 'native/evidence-reader.c')], { encoding: 'utf8' });
+        assert.equal(fifo.status, 0, fifo.stderr);
+      }
+      await assert.rejects(service.snapshotRuntime({ projectRoot: project, home: path.join(root, 'home') }), { code: 'evidence_helper_source_invalid' });
+    });
+  }
+});
+
+test('a runtime snapshot fails closed when the evidence helper does not build', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'svc-evidence-build-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const project = path.join(root, 'project');
+  await mkdir(path.join(project, 'bin'), { recursive: true });
+  await mkdir(path.join(project, 'native'), { recursive: true });
+  await writeFile(path.join(project, 'bin/obsidian-automation.js'), '#!/usr/bin/env node\n');
+  await writeFile(path.join(project, 'native/evidence-reader.c'), 'this is not C\n');
+  const home = path.join(root, 'home');
+  await assert.rejects(service.snapshotRuntime({ projectRoot: project, home }), { code: 'evidence_helper_build_failed' });
+  const runtimes = await readdir(path.join(home, 'Library/Application Support/ObsidianAutomation/runtimes')).catch(() => []);
+  assert.deepEqual(runtimes, []);
 });
 
 test('install accepts the job launchd already started when bootstrap reports an I/O error', async (t) => {
