@@ -15,6 +15,7 @@ import { applyTransaction } from '../src/vault.js';
 
 const note = 'inbox/note.md';
 const sha = (value) => createHash('sha256').update(value).digest('hex');
+const SOURCE = 'https://about.pogl.com/ko/arrive';
 const helper = fileURLToPath(new URL('../native/evidence-reader', import.meta.url));
 const helperHash = async () => sha(await readFile(helper));
 
@@ -24,7 +25,7 @@ test.before(() => {
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
 });
 
-async function fixture(t) {
+async function fixture(t, initial = 'saved') {
   const root = await mkdtemp(path.join(tmpdir(), 'note-evidence-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const vault = path.join(root, 'vault');
@@ -32,7 +33,7 @@ async function fixture(t) {
   const locks = path.join(root, 'locks');
   await mkdir(path.join(vault, 'inbox'), { recursive: true });
   const apply = (text, expected) => applyTransaction({ vaultRoot: vault, stateRoot: state, lockRoot: locks, writes: new Map([[note, text]]), expected: new Map([[note, expected]]) });
-  const publish = await apply('saved', null);
+  const publish = await apply(initial, null);
   const journal = path.join(state, 'transactions', `${publish}.json`);
   const args = ['note', 'evidence', '--publish-transaction', publish, '--path', note, '--expected-vault-root', vault, '--expected-state-root', state, '--expected-helper-sha256', await helperHash(), '--json'];
   async function invoke(extra = [], overrides = {}) {
@@ -51,6 +52,132 @@ test('same revision returns bounded metadata with no post-publish IDs', async (t
   assert.deepEqual(Object.keys(value).sort(), ['backupSha256', 'currentRevision', 'observedAt', 'reason', 'relation', 'savedRevision', 'transactionIds', 'version'].sort());
   assert.deepEqual({ ...value, observedAt: null }, { version: 1, relation: 'same_revision', savedRevision: sha('saved'), currentRevision: sha('saved'), transactionIds: [], backupSha256: null, observedAt: null, reason: null });
   assert.equal(new Date(value.observedAt).toISOString(), value.observedAt);
+});
+
+test('expected source binds frontmatter source to the hashed same-revision snapshot without exposing body', async (t) => {
+  const body = 'PRIVATE_BODY_SENTINEL_SUCCESS';
+  const text = `---\nsource: ${SOURCE}\ncreated: 2026-01-01\n---\n# Synthetic heading\n\n${body}\n`;
+  const f = await fixture(t, text);
+  const { code, value, errors } = await f.invoke(['--expected-source', SOURCE]);
+  assert.equal(code, 0);
+  assert.deepEqual(Object.keys(value).sort(), ['backupSha256', 'currentRevision', 'observedAt', 'reason', 'relation', 'savedRevision', 'transactionIds', 'version'].sort());
+  assert.equal(value.relation, 'same_revision');
+  assert.equal(value.savedRevision, sha(text));
+  assert.equal(value.currentRevision, sha(text));
+  assert.equal(JSON.stringify({ value, errors }).includes(body), false);
+  assert.equal(JSON.stringify(value).includes(SOURCE), false);
+  const legacy = await f.invoke();
+  assert.equal(legacy.code, 0);
+  assert.equal(legacy.value.relation, 'same_revision');
+});
+
+test('omitting expected source preserves legacy evidence semantics for arbitrary note bytes', async (t) => {
+  const f = await fixture(t, 'LEGACY_NON_FRONTMATTER_BYTES');
+  const { code, value } = await f.invoke();
+  assert.equal(code, 0);
+  assert.equal(value.relation, 'same_revision');
+  assert.equal(value.savedRevision, sha('LEGACY_NON_FRONTMATTER_BYTES'));
+});
+
+test('expected source rejects mismatched, missing and corrupt frontmatter without echoing content', async (t) => {
+  const sentinel = 'PRIVATE_BODY_SENTINEL_FAILURE';
+  const cases = [
+    ['mismatch', `---\nsource: ${SOURCE}\ntitle: mismatch\n---\n${sentinel}\n`, 'https://example.com/other'],
+    ['missing field', `---\ntitle: no source\n---\n${sentinel}\n`, SOURCE],
+    ['no frontmatter', `${sentinel}\n`, SOURCE],
+    ['non-string field', `---\nsource:\n  - ${SOURCE}\n---\n${sentinel}\n`, SOURCE],
+    ['invalid yaml', `---\nsource: [unterminated\n---\n${sentinel}\n`, SOURCE],
+  ];
+  for (const [label, text, expected] of cases) {
+    const f = await fixture(t, text);
+    const { code, value, errors } = await f.invoke(['--expected-source', expected]);
+    assert.equal(code, 1, label);
+    assert.equal(value.relation, 'unlinked', label);
+    assert.equal(value.reason, 'source_mismatch', label);
+    assert.equal(value.savedRevision, null, label);
+    assert.equal(value.currentRevision, null, label);
+    assert.equal(JSON.stringify({ value, errors }).includes(sentinel), false, label);
+    assert.equal(JSON.stringify(value).includes(SOURCE), false, label);
+  }
+});
+
+test('expected source rejects invalid UTF-8 note bytes', async (t) => {
+  const f = await fixture(t, `---\nsource: ${SOURCE}\n---\nbody\n`);
+  const corrupt = Buffer.concat([Buffer.from(`---\nsource: ${SOURCE}\n---\n`), Buffer.from([0xff, 0xfe]), Buffer.from('BODY_SENTINEL\n')]);
+  await writeFile(path.join(f.vault, note), corrupt);
+  const { code, value } = await f.invoke(['--expected-source', SOURCE]);
+  assert.equal(code, 1);
+  assert.equal(value.relation, 'unlinked');
+  assert.equal(value.reason, 'source_mismatch');
+  assert.equal(JSON.stringify(value).includes('BODY_SENTINEL'), false);
+});
+
+test('expected source rejects invalid CLI and direct input', async (t) => {
+  const f = await fixture(t, `---\nsource: ${SOURCE}\n---\nbody\n`);
+  assert.equal((await f.invoke(['--expected-source'])).code, 2);
+  assert.equal((await f.invoke(['--expected-source', '--json'])).code, 2);
+  assert.equal((await f.invoke(['--expected-source', SOURCE, '--expected-source', SOURCE])).code, 2);
+  for (const expectedSource of ['', 'not-a-url', 'http://user:pass@example.com/', 'https://example.com/#fragment', 'has space', 'x'.repeat(2049), 7]) {
+    const result = await readNoteEvidence({
+      vaultRoot: f.vault, stateRoot: f.state, expectedVaultRoot: f.vault, expectedStateRoot: f.state,
+      expectedHelperSha256: await helperHash(), publishTransaction: f.publish, relativePath: note, expectedSource,
+    });
+    assert.equal(result.relation, 'unlinked');
+    assert.equal(result.reason, 'invalid_input');
+  }
+});
+
+test('expected source fails when a post-publish edit changes the frontmatter source', async (t) => {
+  const other = 'https://example.com/other';
+  const first = `---\nsource: ${SOURCE}\n---\nfirst body\n`;
+  const updated = `---\nsource: ${other}\n---\nupdated body\n`;
+  const f = await fixture(t, first);
+  await f.apply(updated, first);
+  const staleSource = await f.invoke(['--expected-source', SOURCE]);
+  assert.equal(staleSource.code, 1);
+  assert.equal(staleSource.value.relation, 'unlinked');
+  assert.equal(staleSource.value.reason, 'source_mismatch');
+  const currentSource = await f.invoke(['--expected-source', other]);
+  assert.equal(currentSource.code, 0);
+  assert.equal(currentSource.value.relation, 'observed_transition');
+});
+
+test('expected source fails closed on path escape and symlinks', async (t) => {
+  const f = await fixture(t, `---\nsource: ${SOURCE}\n---\nbody\n`);
+  const escaped = await readNoteEvidence({
+    vaultRoot: f.vault, stateRoot: f.state, expectedVaultRoot: f.vault, expectedStateRoot: f.state,
+    expectedHelperSha256: await helperHash(), publishTransaction: f.publish, relativePath: '../outside.md', expectedSource: SOURCE,
+  });
+  assert.equal(escaped.relation, 'unlinked');
+  assert.equal(escaped.reason, 'unsafe_path');
+  for (const kind of ['note', 'directory']) {
+    const g = await fixture(t, `---\nsource: ${SOURCE}\n---\nbody\n`);
+    const outside = path.join(g.root, 'outside.md');
+    await writeFile(outside, `---\nsource: ${SOURCE}\n---\noutside\n`);
+    if (kind === 'note') {
+      await rm(path.join(g.vault, note));
+      await symlink(outside, path.join(g.vault, note));
+    } else {
+      const moved = path.join(g.root, 'moved-inbox');
+      await rename(path.join(g.vault, 'inbox'), moved);
+      await symlink(moved, path.join(g.vault, 'inbox'));
+    }
+    const result = await g.invoke(['--expected-source', SOURCE]);
+    assert.equal(result.code, 1, kind);
+    assert.equal(result.value.relation, 'unlinked', kind);
+    assert.equal(result.value.reason, 'unsafe_path', kind);
+  }
+});
+
+test('expected source fails closed on a FIFO note without blocking', async (t) => {
+  const f = await fixture(t, `---\nsource: ${SOURCE}\n---\nbody\n`);
+  await rm(path.join(f.vault, note));
+  const made = spawnSync('mkfifo', [path.join(f.vault, note)], { encoding: 'utf8' });
+  assert.equal(made.status, 0, made.error?.message ?? made.stderr);
+  const { code, value } = await f.invoke(['--expected-source', SOURCE]);
+  assert.equal(code, 1);
+  assert.equal(value.relation, 'unlinked');
+  assert.equal(value.reason, 'evidence_unavailable');
 });
 
 test('legacy one- and two-edge transitions expose byte lineage but not complete history', async (t) => {
