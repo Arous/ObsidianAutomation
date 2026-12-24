@@ -129,7 +129,7 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation note classify --path <vault-relative.md> --primary-topic <topic> [--secondary-topic <topic>]... [--resource-form <form|null>]
   obsidian-automation note requeue (--path <vault-relative.md> | --all-missing-input) [--recover-verified-journal | --owner-approved [--approval-note <text>] [--clear-quarantine]] [--expected-sha256 <hex>] [--dry-run] [--json]
   obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
-  obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> --expected-helper-sha256 <hash> [--expected-current-sha256 <hash>] --json
+  obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> --expected-helper-sha256 <hash> [--expected-current-sha256 <hash>] [--expected-source <canonical-url>] --json
   obsidian-automation note search [--query <text>] [--all-terms] [--field key=value]... [--topic <topic>]... [--topic-any <topics>]... [--tag <tag>]... [--tag-any <tags>]... [--text <literal>] [--scope all|inbox|notes|review|lore|second-brain] [--sort relevance|updated] [--snippets <0..3>] [--fields a,b] [--limit <n>] [--json]
   obsidian-automation lock status [--vault <path>]
   obsidian-automation lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
@@ -882,7 +882,7 @@ export async function runCli(argv, {
       return 0;
     }
     if (command === 'note' && subcommand === 'evidence') {
-      const allowed = new Set(['--publish-transaction', '--path', '--expected-vault-root', '--expected-state-root', '--expected-helper-sha256', '--expected-current-sha256', '--json']);
+      const allowed = new Set(['--publish-transaction', '--path', '--expected-vault-root', '--expected-state-root', '--expected-helper-sha256', '--expected-current-sha256', '--expected-source', '--json']);
       const options = {};
       for (let index = 0; index < rest.length; index += 1) {
         const flag = rest[index];
@@ -909,6 +909,7 @@ export async function runCli(argv, {
         publishTransaction: options['--publish-transaction'],
         relativePath: options['--path'],
         expectedCurrentSha256: options['--expected-current-sha256'],
+        expectedSource: options['--expected-source'],
       });
       write(JSON.stringify(result));
       return result.relation === 'unlinked' ? 1 : 0;

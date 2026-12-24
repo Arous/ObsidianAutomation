@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
@@ -5,12 +6,30 @@ import { lstat, open, realpath } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
+import { parseNote } from './note.js';
 import { validateFolderPath } from './paths.js';
 
 const hashPattern = /^[a-f0-9]{64}$/u;
 const idPattern = /^[a-z0-9-]{1,160}$/iu;
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const validHash = (value) => typeof value === 'string' && hashPattern.test(value);
+function validExpectedSource(value) {
+  if (typeof value !== 'string' || !value || value.length > 2048 || value !== value.trim() || /[\s\u0000-\u001f\u007f]/u.test(value)) return false;
+  try {
+    const url = new URL(value);
+    return ['http:', 'https:'].includes(url.protocol) && !url.username && !url.password && !url.hash;
+  } catch {
+    return false;
+  }
+}
+// The note is already held in the native reader's same-snapshot bytes; parse only that buffer and never expose it.
+function noteSource(bytes) {
+  if (!isUtf8(bytes)) throw failure('source_mismatch');
+  let note;
+  try { note = parseNote(bytes.toString('utf8')); } catch { throw failure('source_mismatch'); }
+  if (typeof note.data.source !== 'string') throw failure('source_mismatch');
+  return note.data.source;
+}
 const helperPath = fileURLToPath(new URL('../native/evidence-reader', import.meta.url));
 
 async function verifyHelper(expected) {
@@ -174,7 +193,7 @@ async function observeTransition({ stateRoot, relativePath, publishTransaction, 
   return { ids, backupSha256 };
 }
 
-export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot, expectedStateRoot, expectedHelperSha256, publishTransaction, relativePath, expectedCurrentSha256 }, { afterFirstJournal } = {}) {
+export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot, expectedStateRoot, expectedHelperSha256, publishTransaction, relativePath, expectedCurrentSha256, expectedSource }, { afterFirstJournal } = {}) {
   const result = {
     version: 1, relation: 'unlinked', savedRevision: null, currentRevision: null,
     transactionIds: [], backupSha256: null, observedAt: new Date().toISOString(), reason: 'evidence_unavailable',
@@ -182,7 +201,7 @@ export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot
   let boundVault;
   let boundState;
   try {
-    if (typeof publishTransaction !== 'string' || !idPattern.test(publishTransaction) || !validHash(expectedHelperSha256) || (expectedCurrentSha256 !== undefined && !validHash(expectedCurrentSha256)) || !expectedVaultRoot || !expectedStateRoot) throw failure('invalid_input');
+    if (typeof publishTransaction !== 'string' || !idPattern.test(publishTransaction) || !validHash(expectedHelperSha256) || (expectedCurrentSha256 !== undefined && !validHash(expectedCurrentSha256)) || (expectedSource !== undefined && !validExpectedSource(expectedSource)) || !expectedVaultRoot || !expectedStateRoot) throw failure('invalid_input');
     if (!['darwin', 'linux'].includes(process.platform)) throw failure('evidence_unavailable');
     await verifyHelper(expectedHelperSha256);
     boundVault = await bindRoot(vaultRoot, expectedVaultRoot);
@@ -207,6 +226,7 @@ export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot
     const secondJournal = await snapshot(boundState, journalPath, 1024 * 1024);
     const secondNote = await snapshot(boundVault, relativePath, 16 * 1024 * 1024);
     if (!firstJournal.equals(secondJournal) || !firstNote.equals(secondNote)) throw failure('stale_snapshot');
+    if (expectedSource !== undefined && noteSource(firstNote) !== expectedSource) throw failure('source_mismatch');
     result.savedRevision = entry.after_hash;
     result.currentRevision = currentHash;
     if (expectedCurrentSha256 !== undefined && expectedCurrentSha256 !== currentHash) throw failure('stale_snapshot');
@@ -230,7 +250,7 @@ export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot
     result.relation = 'unlinked';
     result.transactionIds = [];
     result.backupSha256 = null;
-    result.reason = ['invalid_input', 'unsafe_path', 'missing_chain', 'broken_chain', 'missing_backup', 'stale_snapshot', 'incomplete_history', 'unsupported_move', 'evidence_unavailable'].includes(error?.code) ? error.code : 'evidence_unavailable';
+    result.reason = ['invalid_input', 'unsafe_path', 'missing_chain', 'broken_chain', 'missing_backup', 'stale_snapshot', 'incomplete_history', 'unsupported_move', 'evidence_unavailable', 'source_mismatch'].includes(error?.code) ? error.code : 'evidence_unavailable';
   } finally {
     await boundState?.handle.close();
     await boundVault?.handle.close();
