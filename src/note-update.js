@@ -1,7 +1,9 @@
+import { constants } from 'node:fs';
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import {
   lstat,
   mkdir,
+  open,
   readFile,
   readdir,
   realpath,
@@ -15,7 +17,7 @@ import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { runCommand } from './config.js';
+import { configPath, runCommand } from './config.js';
 import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
 import { planFrontmatterRepair } from './note-repair.js';
 import { resolveSafeVaultPath } from './paths.js';
@@ -552,6 +554,77 @@ async function walkNotes(vaultRoot, roots) {
   return [...new Set(found)];
 }
 
+// Local-only duplicate detection is scoped to the configured root that contains
+// the target, so bytes in another managed root remain outside this contract.
+async function rejectDuplicateLocalOnlyContent({ config, relativePath, content, roots }) {
+  const scopeRoot = roots.find((root) => within(relativePath, root));
+  if (!scopeRoot) fail('invalid_path', relativePath);
+  const expected = Buffer.from(content, 'utf8');
+  const vaultRoot = await realpath(path.resolve(config.vault_path));
+  const root = await scanPath(config.vault_path, scopeRoot);
+  let targetIdentity = null;
+  try {
+    const target = await lstat(path.resolve(vaultRoot, ...relativePath.split('/')));
+    if (target.isFile() && target.nlink === 1) targetIdentity = { dev: target.dev, ino: target.ino };
+  } catch (error) {
+    if (error.code !== 'ENOENT') fail('duplicate_scan_unreadable');
+  }
+  let rootInfo;
+  try {
+    rootInfo = await lstat(root);
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    fail('duplicate_scan_unreadable');
+  }
+  if (rootInfo.isSymbolicLink()) fail('symlink_not_supported');
+  if (!rootInfo.isDirectory()) fail('duplicate_scan_unsafe');
+  const stack = [root];
+  while (stack.length) {
+    const directory = stack.pop();
+    let entries;
+    try {
+      entries = await readdir(directory, { withFileTypes: true });
+    } catch {
+      fail('duplicate_scan_unreadable');
+    }
+    entries.sort((left, right) => left.name.localeCompare(right.name));
+    for (const entry of entries) {
+      const absolute = path.join(directory, entry.name);
+      const relative = toPosix(path.relative(vaultRoot, absolute));
+      let info;
+      try {
+        info = await lstat(absolute);
+      } catch {
+        fail('duplicate_scan_unreadable');
+      }
+      if (info.isSymbolicLink()) fail('symlink_not_supported');
+      if (info.isDirectory()) {
+        stack.push(absolute);
+        continue;
+      }
+      if (!info.isFile()) fail('duplicate_scan_unsafe');
+      const isTarget = targetIdentity !== null && info.dev === targetIdentity.dev && info.ino === targetIdentity.ino;
+      if (!entry.name.toLocaleLowerCase().endsWith('.md') || isTarget || relative === relativePath || info.size !== expected.length) continue;
+      let handle;
+      try {
+        handle = await open(absolute, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+        const opened = await handle.stat();
+        if (!opened.isFile()) fail('duplicate_scan_unsafe');
+        if (opened.size !== expected.length) continue;
+        const bytes = await handle.readFile();
+        if (bytes.length !== opened.size) fail('duplicate_scan_unreadable');
+        if (bytes.equals(expected)) fail('duplicate_content');
+      } catch (error) {
+        if (error instanceof NoteCommandError) throw error;
+        if (error?.code === 'ELOOP') fail('symlink_not_supported');
+        fail('duplicate_scan_unreadable');
+      } finally {
+        if (handle) await handle.close().catch(() => {});
+      }
+    }
+  }
+}
+
 // A few vault notes hold a colon inside an unrelated scalar, usually
 // `source_title: 기사: 부제`, so YAML rejects the whole block and the source scan
 // stalls on every note. This recognizer reads `source` only when the block is
@@ -1036,6 +1109,51 @@ export async function runNoteRepairFrontmatter({
   return { ...result, status: 'repaired', transaction_id: transactionId };
 }
 
+async function assertPinnedConfigState({
+  stateRoot,
+  home,
+  config,
+  expectedConfigSha256,
+  expectedVaultRoot,
+}) {
+  if (expectedVaultRoot === undefined && expectedConfigSha256 === undefined) return;
+  let actualVault;
+  try {
+    actualVault = await canonicalVaultRoot(config.vault_path);
+  } catch {
+    fail('config_mismatch');
+  }
+  if (expectedVaultRoot !== undefined) {
+    let wantedVault;
+    try {
+      wantedVault = await canonicalVaultRoot(expectedVaultRoot);
+    } catch {
+      fail('config_mismatch');
+    }
+    if (actualVault !== wantedVault) fail('config_mismatch');
+  }
+  if (expectedConfigSha256 !== undefined) {
+    const file = configPath({ home, stateRoot });
+    let handle;
+    try {
+      handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const info = await handle.stat();
+      if (!info.isFile()) fail('config_mismatch');
+      const bytes = await handle.readFile();
+      if (bytes.length !== info.size) fail('config_mismatch');
+      if (createHash('sha256').update(bytes).digest('hex') !== expectedConfigSha256) fail('config_mismatch');
+      const parsed = JSON.parse(bytes.toString('utf8'));
+      if (typeof parsed?.vault_path !== 'string' || !path.isAbsolute(parsed.vault_path)) fail('config_mismatch');
+      if (await canonicalVaultRoot(parsed.vault_path) !== actualVault) fail('config_mismatch');
+    } catch (error) {
+      if (error instanceof NoteCommandError) throw error;
+      fail('config_mismatch');
+    } finally {
+      if (handle) await handle.close().catch(() => {});
+    }
+  }
+}
+
 export async function runNoteUpdate({
   config,
   stateRoot,
@@ -1052,15 +1170,25 @@ export async function runNoteUpdate({
 }) {
   if (localOnly) {
     if (source !== undefined) fail('source_local_only_conflict');
-    assertManagedPath(config, relativePath, { roots: [config.paths.inbox, config.paths.notes, config.paths.review, 'LORE'] });
+    const localOnlyRoots = [config.paths.inbox, config.paths.notes, config.paths.review, 'LORE'];
+    assertManagedPath(config, relativePath, { roots: localOnlyRoots });
     const planned = planUpdate({ originalText: expectedText, replacementText, relativePath, source, config, localOnly: true });
     await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
-    const validate = async () => {
+    const validate = async ({ writes } = {}) => {
       const current = (await noteText(config.vault_path, relativePath)).text;
       if (current !== expectedText) fail('stale_transaction', relativePath);
-      planUpdate({ originalText: current, replacementText, relativePath, source, config, localOnly: true });
+      const content = writes instanceof Map && writes.has(relativePath) ? writes.get(relativePath) : planned;
+      planUpdate({ originalText: current, replacementText: content, relativePath, source, config, localOnly: true });
+      await rejectDuplicateLocalOnlyContent({ config, relativePath, content, roots: localOnlyRoots });
     };
-    const transactionId = await apply({ vaultRoot: config.vault_path, stateRoot, writes: new Map([[relativePath, planned]]), expected: new Map([[relativePath, expectedText]]), validate });
+    const transactionId = await apply({
+      vaultRoot: config.vault_path,
+      stateRoot,
+      writes: new Map([[relativePath, planned]]),
+      expected: new Map([[relativePath, expectedText]]),
+      validate,
+      ...(lockRoot !== undefined ? { lockRoot } : {}),
+    });
     return { status: 'updated', path: relativePath, local_only: true, transaction_id: transactionId, classification_input: 'local_only' };
   }
   assertCanonicalSource(source);
@@ -1157,6 +1285,9 @@ export async function runNotePublish({
   relativePath,
   source,
   replacementText,
+  expectedSha256,
+  expectedConfigSha256,
+  expectedVaultRoot,
   localOnly = false,
   walk = walkNotes,
   apply = applyTransaction,
@@ -1164,22 +1295,58 @@ export async function runNotePublish({
   home,
   lockRoot,
 }) {
+  if (expectedSha256 !== undefined) {
+    if (!localOnly) fail('invalid_expected_sha256', 'expected sha256 requires local-only publish');
+    if (typeof expectedSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(expectedSha256)) fail('invalid_expected_sha256');
+  }
+  if (expectedConfigSha256 !== undefined) {
+    if (!localOnly) fail('invalid_expected_config_sha256', 'expected config sha256 requires local-only publish');
+    if (typeof expectedConfigSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(expectedConfigSha256)) fail('invalid_expected_config_sha256');
+  }
+  if (expectedVaultRoot !== undefined) {
+    if (!localOnly) fail('invalid_expected_vault_root', 'expected vault root requires local-only publish');
+    if (typeof expectedVaultRoot !== 'string' || !path.isAbsolute(expectedVaultRoot)) fail('invalid_expected_vault_root');
+  }
   if (localOnly) {
     if (source !== undefined) fail('source_local_only_conflict');
-    assertManagedPath(config, relativePath, { roots: [config.paths.inbox, 'LORE'] });
+    const localOnlyRoots = [config.paths.inbox, 'LORE'];
+    assertManagedPath(config, relativePath, { roots: localOnlyRoots });
     const note = validateNote(replacementText, { maxBytes: config.max_note_bytes });
     if (note.data.local_only !== true) fail('local_only_required', relativePath);
+    if (has(note.data, 'source')) fail('source_local_only_conflict', relativePath);
     if (!allowLocalOnlyAuthorFrontmatter(config)) {
       for (const key of Object.keys(note.data)) if (automationField(key)) fail('automation_field_added', key);
     }
+    const assertExpectedSha256 = (text) => {
+      if (expectedSha256 === undefined) return;
+      if (typeof text !== 'string' || createHash('sha256').update(text, 'utf8').digest('hex') !== expectedSha256) {
+        fail('expected_sha256_mismatch');
+      }
+    };
+    assertExpectedSha256(replacementText);
+    await assertPinnedConfigState({ stateRoot, home, config, expectedConfigSha256, expectedVaultRoot });
     await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
     const { filePath } = await noteText(config.vault_path, relativePath).catch((error) => {
       if (error.code === 'target_missing') return { filePath: null };
       throw error;
     });
     if (filePath) fail('destination_exists', relativePath);
-    const validate = async () => { await managedNotePath(config.vault_path, relativePath); };
-    const transactionId = await apply({ vaultRoot: config.vault_path, stateRoot, writes: new Map([[relativePath, replacementText]]), expected: new Map([[relativePath, null]]), validate });
+    const validate = async ({ writes } = {}) => {
+      const content = writes instanceof Map && writes.has(relativePath) ? writes.get(relativePath) : replacementText;
+      assertExpectedSha256(content);
+      await managedNotePath(config.vault_path, relativePath);
+      await assertPinnedConfigState({ stateRoot, home, config, expectedConfigSha256, expectedVaultRoot });
+      await rejectDuplicateLocalOnlyContent({ config, relativePath, content, roots: localOnlyRoots });
+    };
+    const transactionId = await apply({
+      vaultRoot: config.vault_path,
+      stateRoot,
+      writes: new Map([[relativePath, replacementText]]),
+      expected: new Map([[relativePath, null]]),
+      validate,
+      metadata: { publish_mode: 'local_only' },
+      ...(lockRoot !== undefined ? { lockRoot } : {}),
+    });
     return { status: 'published', path: relativePath, local_only: true, transaction_id: transactionId, classification_input: 'local_only' };
   }
   assertCanonicalSource(source);
