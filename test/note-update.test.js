@@ -2,13 +2,13 @@ import { createHash, createHmac } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { chmod, mkdir, mkdtemp, lstat, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, link, mkdir, mkdtemp, lstat, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 
 import { runCli } from '../src/cli.js';
-import { defaultConfig, saveConfig } from '../src/config.js';
+import { configPath, defaultConfig, saveConfig } from '../src/config.js';
 import { contentHash, parseNote } from '../src/note.js';
 import {
   PARTICIPANT_PROTOCOL,
@@ -1958,4 +1958,147 @@ test('synapse_links and synapse_checked are protected automation fields', async 
     apply: space.apply,
     activation: space.activation,
   })), 'automation_field_removed');
+});
+
+test('local-only publish rejects frontmatter source, forwards lockRoot, catches hardlink duplicates, and pins config state', async (t) => {
+  const space = await workspace(t);
+
+  // 1. Reject frontmatter source on local-only publish.
+  assert.equal(await errorCode(runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/with-source.md',
+    replacementText: `---\nlocal_only: true\nsource: ${SOURCE}\ncreated: ${CREATED}\n---\n본문\n`,
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'source_local_only_conflict');
+
+  // 2. Forward lockRoot in both local-only publish and local-only update.
+  const seenLockRoots = [];
+  const captureApply = (options) => {
+    seenLockRoots.push(options.lockRoot);
+    return applyTransaction(options);
+  };
+  const baseText = localOnlyNote('LOCK_ROOT_FORWARD_BODY\n');
+  const pub = await runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/forward.md',
+    replacementText: baseText,
+    localOnly: true,
+    lockRoot: space.lockRoot,
+    apply: captureApply,
+    activation: space.activation,
+  });
+  assert.equal(pub.status, 'published');
+  const updatedText = localOnlyNote('LOCK_ROOT_FORWARD_UPDATED\n');
+  const upd = await runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/forward.md',
+    expectedText: baseText,
+    replacementText: updatedText,
+    localOnly: true,
+    lockRoot: space.lockRoot,
+    apply: captureApply,
+    activation: space.activation,
+  });
+  assert.equal(upd.status, 'updated');
+  assert.deepEqual(seenLockRoots, [space.lockRoot, space.lockRoot]);
+
+  // 3. Hardlink duplicate at a different .md path fails with duplicate_content.
+  await space.write('00 수집함/hardlink-orig.md', localOnlyNote('HARDLINK_BODY\n'));
+  await link(space.file('00 수집함/hardlink-orig.md'), space.file('00 수집함/hardlink-target.md'));
+  assert.equal(await errorCode(runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/hardlink-target.md',
+    expectedText: localOnlyNote('HARDLINK_BODY\n'),
+    replacementText: localOnlyNote('HARDLINK_BODY\n'),
+    localOnly: true,
+    lockRoot: space.lockRoot,
+    apply: captureApply,
+    activation: space.activation,
+  })), 'duplicate_content');
+
+  // 4. Pin config sha256 and vaultRoot before activation and inside lock.
+  await saveConfig(space.config, { home: space.root, stateRoot: space.stateRoot });
+  const cfgPath = configPath({ home: space.root, stateRoot: space.stateRoot });
+  const cfgSha = createHash('sha256').update(await readFile(cfgPath)).digest('hex');
+  const pinnedText = localOnlyNote('CONFIG_PINNED_BODY\n');
+  const pinnedOk = await runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    home: space.root,
+    relativePath: '00 수집함/pinned-ok.md',
+    replacementText: pinnedText,
+    expectedConfigSha256: cfgSha,
+    expectedVaultRoot: space.vault,
+    localOnly: true,
+    lockRoot: space.lockRoot,
+    apply: captureApply,
+    activation: space.activation,
+  });
+  assert.equal(pinnedOk.status, 'published');
+
+  // Mismatch before activation.
+  assert.equal(await errorCode(runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    home: space.root,
+    relativePath: '00 수집함/pinned-bad-pre.md',
+    replacementText: localOnlyNote('CONFIG_PINNED_BAD_PRE\n'),
+    expectedConfigSha256: '0'.repeat(64),
+    expectedVaultRoot: space.vault,
+    localOnly: true,
+    lockRoot: space.lockRoot,
+    apply: captureApply,
+    activation: space.activation,
+  })), 'config_mismatch');
+
+  // Mismatch when config changes between pre-check and lock.
+  assert.equal(await errorCode(runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    home: space.root,
+    relativePath: '00 수집함/pinned-bad-lock.md',
+    replacementText: localOnlyNote('CONFIG_PINNED_BAD_LOCK\n'),
+    expectedConfigSha256: cfgSha,
+    expectedVaultRoot: space.vault,
+    localOnly: true,
+    lockRoot: space.lockRoot,
+    activation: space.activation,
+    apply: async (options) => {
+      await saveConfig({ ...space.config, scan_interval_minutes: 99 }, { home: space.root, stateRoot: space.stateRoot });
+      return captureApply(options);
+    },
+  })), 'config_mismatch');
+  await assert.rejects(readFile(space.file('00 수집함/pinned-bad-lock.md'), 'utf8'), { code: 'ENOENT' });
+
+  // 5. CLI rejects invalid --expected-config-sha256 / --expected-vault-root.
+  const firstFile = path.join(space.root, 'cli-pin.md');
+  await writeFile(firstFile, localOnlyNote('CLI_PIN_BODY\n'));
+  const invoke = (args) => runCli(args, {
+    home: space.root,
+    write: () => {},
+    writeError: () => {},
+    notePublish: async () => ({ status: 'published' }),
+  });
+  assert.equal(await invoke([
+    'note', 'publish', '--path', '00 수집함/x.md', '--local-only',
+    '--expected-config-sha256', 'bad', '--replacement-file', firstFile,
+  ]), 2);
+  assert.equal(await invoke([
+    'note', 'publish', '--path', '00 수집함/x.md', '--local-only',
+    '--expected-vault-root', 'relative/dir', '--replacement-file', firstFile,
+  ]), 2);
+  assert.equal(await invoke([
+    'note', 'publish', '--path', '00 수집함/x.md', '--source', SOURCE,
+    '--expected-config-sha256', cfgSha, '--replacement-file', firstFile,
+  ]), 2);
+  assert.equal(await invoke([
+    'note', 'publish', '--path', '00 수집함/x.md', '--source', SOURCE,
+    '--expected-vault-root', space.vault, '--replacement-file', firstFile,
+  ]), 2);
 });

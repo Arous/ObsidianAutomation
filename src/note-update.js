@@ -17,7 +17,7 @@ import { homedir, hostname } from 'node:os';
 import path from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 
-import { runCommand } from './config.js';
+import { configPath, runCommand } from './config.js';
 import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
 import { planFrontmatterRepair } from './note-repair.js';
 import { resolveSafeVaultPath } from './paths.js';
@@ -565,7 +565,7 @@ async function rejectDuplicateLocalOnlyContent({ config, relativePath, content, 
   let targetIdentity = null;
   try {
     const target = await lstat(path.resolve(vaultRoot, ...relativePath.split('/')));
-    if (target.isFile()) targetIdentity = { dev: target.dev, ino: target.ino };
+    if (target.isFile() && target.nlink === 1) targetIdentity = { dev: target.dev, ino: target.ino };
   } catch (error) {
     if (error.code !== 'ENOENT') fail('duplicate_scan_unreadable');
   }
@@ -1109,6 +1109,51 @@ export async function runNoteRepairFrontmatter({
   return { ...result, status: 'repaired', transaction_id: transactionId };
 }
 
+async function assertPinnedConfigState({
+  stateRoot,
+  home,
+  config,
+  expectedConfigSha256,
+  expectedVaultRoot,
+}) {
+  if (expectedVaultRoot === undefined && expectedConfigSha256 === undefined) return;
+  let actualVault;
+  try {
+    actualVault = await canonicalVaultRoot(config.vault_path);
+  } catch {
+    fail('config_mismatch');
+  }
+  if (expectedVaultRoot !== undefined) {
+    let wantedVault;
+    try {
+      wantedVault = await canonicalVaultRoot(expectedVaultRoot);
+    } catch {
+      fail('config_mismatch');
+    }
+    if (actualVault !== wantedVault) fail('config_mismatch');
+  }
+  if (expectedConfigSha256 !== undefined) {
+    const file = configPath({ home, stateRoot });
+    let handle;
+    try {
+      handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+      const info = await handle.stat();
+      if (!info.isFile()) fail('config_mismatch');
+      const bytes = await handle.readFile();
+      if (bytes.length !== info.size) fail('config_mismatch');
+      if (createHash('sha256').update(bytes).digest('hex') !== expectedConfigSha256) fail('config_mismatch');
+      const parsed = JSON.parse(bytes.toString('utf8'));
+      if (typeof parsed?.vault_path !== 'string' || !path.isAbsolute(parsed.vault_path)) fail('config_mismatch');
+      if (await canonicalVaultRoot(parsed.vault_path) !== actualVault) fail('config_mismatch');
+    } catch (error) {
+      if (error instanceof NoteCommandError) throw error;
+      fail('config_mismatch');
+    } finally {
+      if (handle) await handle.close().catch(() => {});
+    }
+  }
+}
+
 export async function runNoteUpdate({
   config,
   stateRoot,
@@ -1136,7 +1181,14 @@ export async function runNoteUpdate({
       planUpdate({ originalText: current, replacementText: content, relativePath, source, config, localOnly: true });
       await rejectDuplicateLocalOnlyContent({ config, relativePath, content, roots: localOnlyRoots });
     };
-    const transactionId = await apply({ vaultRoot: config.vault_path, stateRoot, writes: new Map([[relativePath, planned]]), expected: new Map([[relativePath, expectedText]]), validate });
+    const transactionId = await apply({
+      vaultRoot: config.vault_path,
+      stateRoot,
+      writes: new Map([[relativePath, planned]]),
+      expected: new Map([[relativePath, expectedText]]),
+      validate,
+      ...(lockRoot !== undefined ? { lockRoot } : {}),
+    });
     return { status: 'updated', path: relativePath, local_only: true, transaction_id: transactionId, classification_input: 'local_only' };
   }
   assertCanonicalSource(source);
@@ -1234,6 +1286,8 @@ export async function runNotePublish({
   source,
   replacementText,
   expectedSha256,
+  expectedConfigSha256,
+  expectedVaultRoot,
   localOnly = false,
   walk = walkNotes,
   apply = applyTransaction,
@@ -1245,12 +1299,21 @@ export async function runNotePublish({
     if (!localOnly) fail('invalid_expected_sha256', 'expected sha256 requires local-only publish');
     if (typeof expectedSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(expectedSha256)) fail('invalid_expected_sha256');
   }
+  if (expectedConfigSha256 !== undefined) {
+    if (!localOnly) fail('invalid_expected_config_sha256', 'expected config sha256 requires local-only publish');
+    if (typeof expectedConfigSha256 !== 'string' || !/^[a-f0-9]{64}$/u.test(expectedConfigSha256)) fail('invalid_expected_config_sha256');
+  }
+  if (expectedVaultRoot !== undefined) {
+    if (!localOnly) fail('invalid_expected_vault_root', 'expected vault root requires local-only publish');
+    if (typeof expectedVaultRoot !== 'string' || !path.isAbsolute(expectedVaultRoot)) fail('invalid_expected_vault_root');
+  }
   if (localOnly) {
     if (source !== undefined) fail('source_local_only_conflict');
     const localOnlyRoots = [config.paths.inbox, 'LORE'];
     assertManagedPath(config, relativePath, { roots: localOnlyRoots });
     const note = validateNote(replacementText, { maxBytes: config.max_note_bytes });
     if (note.data.local_only !== true) fail('local_only_required', relativePath);
+    if (has(note.data, 'source')) fail('source_local_only_conflict', relativePath);
     if (!allowLocalOnlyAuthorFrontmatter(config)) {
       for (const key of Object.keys(note.data)) if (automationField(key)) fail('automation_field_added', key);
     }
@@ -1261,6 +1324,7 @@ export async function runNotePublish({
       }
     };
     assertExpectedSha256(replacementText);
+    await assertPinnedConfigState({ stateRoot, home, config, expectedConfigSha256, expectedVaultRoot });
     await activation({ vaultRoot: config.vault_path, config, stateRoot, home });
     const { filePath } = await noteText(config.vault_path, relativePath).catch((error) => {
       if (error.code === 'target_missing') return { filePath: null };
@@ -1271,6 +1335,7 @@ export async function runNotePublish({
       const content = writes instanceof Map && writes.has(relativePath) ? writes.get(relativePath) : replacementText;
       assertExpectedSha256(content);
       await managedNotePath(config.vault_path, relativePath);
+      await assertPinnedConfigState({ stateRoot, home, config, expectedConfigSha256, expectedVaultRoot });
       await rejectDuplicateLocalOnlyContent({ config, relativePath, content, roots: localOnlyRoots });
     };
     const transactionId = await apply({
@@ -1280,6 +1345,7 @@ export async function runNotePublish({
       expected: new Map([[relativePath, null]]),
       validate,
       metadata: { publish_mode: 'local_only' },
+      ...(lockRoot !== undefined ? { lockRoot } : {}),
     });
     return { status: 'published', path: relativePath, local_only: true, transaction_id: transactionId, classification_input: 'local_only' };
   }
