@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
-import { mkdir, mkdtemp, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import YAML from 'yaml';
@@ -9,8 +9,9 @@ import YAML from 'yaml';
 import * as workerModule from '../src/worker.js';
 import { queuePublicInput } from '../src/public-input.js';
 
-async function fixture() {
+async function fixture(t) {
   const root = await mkdtemp(path.join(tmpdir(), 'obsidian-worker-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
   for (const directory of ['00 수집함', '10 노트', '90 검토']) {
     await mkdir(path.join(root, directory));
   }
@@ -30,8 +31,8 @@ function markdown(data, body = '# 본문\n') {
   return `---\n${YAML.stringify(data).trimEnd()}\n---\n${body}`;
 }
 
-test('scan selects producer-queued inputs but not protected, legacy or review notes', async () => {
-  const { root, config } = await fixture();
+test('scan selects producer-queued inputs but not protected, legacy or review notes', async (t) => {
+  const { root, config } = await fixture(t);
   const stateRoot = path.join(root, 'state');
   const source = 'https://github.com/obsidianmd/obsidian-api';
   const text = markdown({ source });
@@ -45,8 +46,8 @@ test('scan selects producer-queued inputs but not protected, legacy or review no
   assert.deepEqual(await workerModule.scanPaths(config, { stateRoot }), ['00 수집함/new.md']);
 });
 
-test('a later scan recovers a note whose watch event was missed', async () => {
-  const { root, config } = await fixture();
+test('a later scan recovers a note whose watch event was missed', async (t) => {
+  const { root, config } = await fixture(t);
   const stateRoot = path.join(root, 'state');
   const source = 'https://github.com/obsidianmd/obsidian-api';
   const processed = [];
@@ -68,8 +69,8 @@ test('a later scan recovers a note whose watch event was missed', async () => {
   assert.deepEqual(processed, ['00 수집함/missed.md']);
 });
 
-test('the worker processes files sequentially and reschedules stale AI work', async () => {
-  const { config } = await fixture();
+test('the worker processes files sequentially and reschedules stale AI work', async (t) => {
+  const { config } = await fixture(t);
   let active = 0;
   let maxActive = 0;
   const attempts = new Map();
@@ -112,8 +113,8 @@ test('stability waits another full interval when size or mtime changes', async (
   assert.equal(waits, 2);
 });
 
-test('watcher errors are reported without crashing the worker', async () => {
-  const { config } = await fixture();
+test('watcher errors are reported without crashing the worker', async (t) => {
+  const { config } = await fixture(t);
   const watchers = [];
   const errors = [];
   const worker = workerModule.createWorker({
