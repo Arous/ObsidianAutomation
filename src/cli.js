@@ -124,12 +124,12 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation note update --path <vault-relative.md> --source <canonical-url> --expected-file <file> --replacement-file <file>
   obsidian-automation note repair-frontmatter --path <vault-relative.md> --quote-field source_title --expected-sha256 <hash> [--apply]
   obsidian-automation note publish --path <vault-relative.md> --source <canonical-url> --replacement-file <file>
-  obsidian-automation note publish --path <vault-relative.md> --local-only --replacement-file <file>
+  obsidian-automation note publish --path <vault-relative.md> --local-only [--expected-sha256 <hash>] --replacement-file <file>
   obsidian-automation note update --path <vault-relative.md> --local-only --expected-file <file> --replacement-file <file>
   obsidian-automation note classify --path <vault-relative.md> --primary-topic <topic> [--secondary-topic <topic>]... [--resource-form <form|null>]
   obsidian-automation note requeue (--path <vault-relative.md> | --all-missing-input) [--recover-verified-journal | --owner-approved [--approval-note <text>] [--clear-quarantine]] [--expected-sha256 <hex>] [--dry-run] [--json]
   obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
-  obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> --expected-helper-sha256 <hash> [--expected-current-sha256 <hash>] [--expected-source <canonical-url>] --json
+  obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> --expected-helper-sha256 <hash> [--expected-current-sha256 <hash>] [--expected-source <canonical-url>] [--expected-local-only] --json
   obsidian-automation note search [--query <text>] [--all-terms] [--field key=value]... [--topic <topic>]... [--topic-any <topics>]... [--tag <tag>]... [--tag-any <tags>]... [--text <literal>] [--scope all|inbox|notes|review|lore|second-brain] [--sort relevance|updated] [--snippets <0..3>] [--fields a,b] [--limit <n>] [--json]
   obsidian-automation lock status [--vault <path>]
   obsidian-automation lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-process-stopped
@@ -882,22 +882,28 @@ export async function runCli(argv, {
       return 0;
     }
     if (command === 'note' && subcommand === 'evidence') {
-      const allowed = new Set(['--publish-transaction', '--path', '--expected-vault-root', '--expected-state-root', '--expected-helper-sha256', '--expected-current-sha256', '--expected-source', '--json']);
+      const allowed = new Set(['--publish-transaction', '--path', '--expected-vault-root', '--expected-state-root', '--expected-helper-sha256', '--expected-current-sha256', '--expected-source', '--expected-local-only', '--json']);
       const options = {};
       for (let index = 0; index < rest.length; index += 1) {
         const flag = rest[index];
         if (!allowed.has(flag) || Object.hasOwn(options, flag)) return 2;
-        if (flag === '--json') { options[flag] = true; continue; }
+        if (flag === '--json' || flag === '--expected-local-only') { options[flag] = true; continue; }
         const value = rest[++index];
         if (!value || value.startsWith('--')) return 2;
         options[flag] = value;
       }
       if (!options['--json'] || !options['--path'] || !options['--publish-transaction'] || !options['--expected-vault-root'] || !options['--expected-state-root'] || !options['--expected-helper-sha256']) return 2;
+      if (options['--expected-local-only'] && options['--expected-source']) return 2;
+      const localOnlyEvidence = options['--expected-local-only'] === true;
       let config;
       try {
         config = await d.load();
       } catch {
-        write(JSON.stringify({ version: 1, relation: 'unlinked', savedRevision: null, currentRevision: null, transactionIds: [], backupSha256: null, observedAt: new Date().toISOString(), reason: 'evidence_unavailable' }));
+        write(JSON.stringify({
+          version: localOnlyEvidence ? 2 : 1, relation: 'unlinked', savedRevision: null, currentRevision: null,
+          transactionIds: [], backupSha256: null, observedAt: new Date().toISOString(), reason: 'evidence_unavailable',
+          ...(localOnlyEvidence ? { beforeExists: null, localOnly: false, classificationInput: null } : {}),
+        }));
         return 1;
       }
       const result = await d.noteEvidence({
@@ -910,6 +916,7 @@ export async function runCli(argv, {
         relativePath: options['--path'],
         expectedCurrentSha256: options['--expected-current-sha256'],
         expectedSource: options['--expected-source'],
+        ...(localOnlyEvidence ? { expectedLocalOnly: true } : {}),
       });
       write(JSON.stringify(result));
       return result.relation === 'unlinked' ? 1 : 0;
@@ -975,7 +982,7 @@ export async function runCli(argv, {
       const allowed = {
         update: new Set(['--path', '--source', '--local-only', '--expected-file', '--replacement-file']),
         'repair-frontmatter': new Set(['--path', '--quote-field', '--expected-sha256', '--apply']),
-        publish: new Set(['--path', '--source', '--local-only', '--replacement-file']),
+        publish: new Set(['--path', '--source', '--local-only', '--expected-sha256', '--replacement-file']),
         'review-retry': new Set(['--path', '--source', '--expected-file']),
         classify: new Set(['--path', '--primary-topic', '--secondary-topic', '--resource-form']),
       }[subcommand];
@@ -1007,6 +1014,7 @@ export async function runCli(argv, {
       if (subcommand === 'classify' && !options['--primary-topic']) return 2;
       if (subcommand !== 'classify' && (subcommand === 'publish' ? !options['--replacement-file'] : !options['--expected-file'])) return 2;
       if (subcommand === 'update' && !options['--replacement-file']) return 2;
+      if (Object.hasOwn(options, '--expected-sha256') && (subcommand !== 'publish' || !options['--local-only'] || options['--source'] || !/^[a-f0-9]{64}$/u.test(options['--expected-sha256']))) return 2;
 
       const config = await d.load();
       const stateRoot = d.stateRoot();
@@ -1036,6 +1044,7 @@ export async function runCli(argv, {
           ? await d.notePublish({
             ...shared,
             replacementText: await d.readNoteFile(options['--replacement-file']),
+            ...(options['--expected-sha256'] !== undefined ? { expectedSha256: options['--expected-sha256'] } : {}),
           })
           : await d.noteReviewRetry({ ...shared, expectedText });
       write(JSON.stringify(result, null, 2));

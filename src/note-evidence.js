@@ -30,6 +30,13 @@ function noteSource(bytes) {
   if (typeof note.data.source !== 'string') throw failure('source_mismatch');
   return note.data.source;
 }
+
+function noteLocalOnly(bytes) {
+  if (!isUtf8(bytes)) return false;
+  let note;
+  try { note = parseNote(bytes.toString('utf8')); } catch { return false; }
+  return note.data.local_only === true && !Object.hasOwn(note.data, 'source');
+}
 const helperPath = fileURLToPath(new URL('../native/evidence-reader', import.meta.url));
 
 async function verifyHelper(expected) {
@@ -193,15 +200,17 @@ async function observeTransition({ stateRoot, relativePath, publishTransaction, 
   return { ids, backupSha256 };
 }
 
-export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot, expectedStateRoot, expectedHelperSha256, publishTransaction, relativePath, expectedCurrentSha256, expectedSource }, { afterFirstJournal } = {}) {
+export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot, expectedStateRoot, expectedHelperSha256, publishTransaction, relativePath, expectedCurrentSha256, expectedSource, expectedLocalOnly }, { afterFirstJournal } = {}) {
+  const localOnlyMode = expectedLocalOnly === true;
   const result = {
-    version: 1, relation: 'unlinked', savedRevision: null, currentRevision: null,
+    version: localOnlyMode ? 2 : 1, relation: 'unlinked', savedRevision: null, currentRevision: null,
     transactionIds: [], backupSha256: null, observedAt: new Date().toISOString(), reason: 'evidence_unavailable',
+    ...(localOnlyMode ? { beforeExists: null, localOnly: false, classificationInput: null } : {}),
   };
   let boundVault;
   let boundState;
   try {
-    if (typeof publishTransaction !== 'string' || !idPattern.test(publishTransaction) || !validHash(expectedHelperSha256) || (expectedCurrentSha256 !== undefined && !validHash(expectedCurrentSha256)) || (expectedSource !== undefined && !validExpectedSource(expectedSource)) || !expectedVaultRoot || !expectedStateRoot) throw failure('invalid_input');
+    if (typeof publishTransaction !== 'string' || !idPattern.test(publishTransaction) || !validHash(expectedHelperSha256) || (expectedCurrentSha256 !== undefined && !validHash(expectedCurrentSha256)) || (expectedSource !== undefined && !validExpectedSource(expectedSource)) || (expectedLocalOnly !== undefined && typeof expectedLocalOnly !== 'boolean') || (localOnlyMode && expectedSource !== undefined) || !expectedVaultRoot || !expectedStateRoot) throw failure('invalid_input');
     if (!['darwin', 'linux'].includes(process.platform)) throw failure('evidence_unavailable');
     await verifyHelper(expectedHelperSha256);
     boundVault = await bindRoot(vaultRoot, expectedVaultRoot);
@@ -220,16 +229,31 @@ export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot
     if (journal.id !== publishTransaction || journal.status !== 'committed' || !Array.isArray(journal.entries)) throw failure('broken_chain');
     const entries = journal.entries.filter((entry) => entry?.path === relativePath);
     const entry = entries[0];
-    if (entries.length !== 1 || entry.before_exists !== false || entry.before_hash !== null || entry.after_exists !== true || !validHash(entry.after_hash)) throw failure('broken_chain');
+    if (localOnlyMode) {
+      if (entries.length === 1 && typeof entry?.before_exists === 'boolean') result.beforeExists = entry.before_exists;
+      if (entries.length !== 1) throw failure('broken_chain');
+      const coherent = typeof entry?.before_exists === 'boolean' && entry.after_exists === true && validHash(entry?.after_hash);
+      if (!coherent) throw failure('broken_chain');
+      if (entry.before_exists !== false || entry.before_hash !== null) throw failure('local_only_mismatch');
+      if (journal.metadata?.publish_mode !== 'local_only') throw failure('local_only_mismatch');
+    } else if (entries.length !== 1 || entry.before_exists !== false || entry.before_hash !== null || entry.after_exists !== true || !validHash(entry.after_hash)) {
+      throw failure('broken_chain');
+    }
     const firstNote = await snapshot(boundVault, relativePath, 16 * 1024 * 1024);
     const currentHash = digest(firstNote);
     const secondJournal = await snapshot(boundState, journalPath, 1024 * 1024);
     const secondNote = await snapshot(boundVault, relativePath, 16 * 1024 * 1024);
     if (!firstJournal.equals(secondJournal) || !firstNote.equals(secondNote)) throw failure('stale_snapshot');
+    if (localOnlyMode) {
+      if (expectedCurrentSha256 !== undefined && expectedCurrentSha256 !== currentHash) throw failure('stale_snapshot');
+      const localOnly = noteLocalOnly(firstNote);
+      result.localOnly = localOnly;
+      if (!localOnly) throw failure('local_only_mismatch');
+    }
     if (expectedSource !== undefined && noteSource(firstNote) !== expectedSource) throw failure('source_mismatch');
     result.savedRevision = entry.after_hash;
     result.currentRevision = currentHash;
-    if (expectedCurrentSha256 !== undefined && expectedCurrentSha256 !== currentHash) throw failure('stale_snapshot');
+    if (!localOnlyMode && expectedCurrentSha256 !== undefined && expectedCurrentSha256 !== currentHash) throw failure('stale_snapshot');
     if (entry.after_hash !== currentHash) {
       const chain = await observeTransition({ stateRoot: boundState, relativePath, publishTransaction, savedHash: entry.after_hash, currentHash });
       const finalJournal = await snapshot(boundState, journalPath, 1024 * 1024);
@@ -245,12 +269,14 @@ export async function readNoteEvidence({ vaultRoot, stateRoot, expectedVaultRoot
     }
     await verifyRoot(boundVault);
     await verifyRoot(boundState);
+    if (localOnlyMode) result.classificationInput = 'local_only';
     result.observedAt = new Date().toISOString();
   } catch (error) {
     result.relation = 'unlinked';
     result.transactionIds = [];
     result.backupSha256 = null;
-    result.reason = ['invalid_input', 'unsafe_path', 'missing_chain', 'broken_chain', 'missing_backup', 'stale_snapshot', 'incomplete_history', 'unsupported_move', 'evidence_unavailable', 'source_mismatch'].includes(error?.code) ? error.code : 'evidence_unavailable';
+    if (localOnlyMode) result.classificationInput = null;
+    result.reason = ['invalid_input', 'unsafe_path', 'missing_chain', 'broken_chain', 'missing_backup', 'stale_snapshot', 'incomplete_history', 'unsupported_move', 'evidence_unavailable', 'source_mismatch', 'local_only_mismatch'].includes(error?.code) ? error.code : 'evidence_unavailable';
   } finally {
     await boundState?.handle.close();
     await boundVault?.handle.close();

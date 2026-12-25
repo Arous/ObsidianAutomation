@@ -1,7 +1,8 @@
-import { createHmac } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
+import { spawnSync } from 'node:child_process';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, lstat, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, lstat, readdir, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import net from 'node:net';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -36,6 +37,7 @@ const writeWorkerParticipant = (options) => writeWorkerParticipantRaw({ ...optio
 
 const SOURCE = 'https://example.com/technology';
 const CREATED = '2026-08-01T00:00:00+09:00';
+const localOnlyNote = (body = '로컬 본문\n', extra = '') => `---\nlocal_only: true\n${extra}---\n${body}`;
 
 test('activation checks the label for the selected state root', async (t) => {
   const space = await workspace(t);
@@ -1522,6 +1524,211 @@ test('local_only_author_frontmatter opt-in preserves all local-only safety invar
   assert.equal(await readFile(space.file('10 노트/invariants.md'), 'utf8'), original);
 });
 
+test('local-only publish refuses identical bytes at another path under the scoped folder', async (t) => {
+  const space = await workspace(t);
+  const text = localOnlyNote('SCOPED_PRIVATE_BODY\n');
+  await space.write('00 수집함/기존/원본.md', text);
+  const attempt = (relativePath, replacementText) => runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath,
+    replacementText,
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  });
+
+  let caught = null;
+  try { await attempt('00 수집함/새.md', text); } catch (error) { caught = error; }
+  assert.equal(caught?.code, 'duplicate_content');
+  assert.equal(caught?.detail, undefined);
+  const serialized = JSON.stringify({ message: caught?.message, detail: caught?.detail });
+  assert.equal(serialized.includes('SCOPED_PRIVATE_BODY'), false);
+  assert.equal(serialized.includes('기존'), false);
+  await assert.rejects(readFile(space.file('00 수집함/새.md'), 'utf8'), { code: 'ENOENT' });
+  assert.deepEqual(await listTransactions(space.stateRoot), []);
+
+  // Byte-different near-duplicates are outside exact byte duplicate detection.
+  const near = await attempt('00 수집함/근접.md', `${text}\n`);
+  assert.equal(near.status, 'published');
+
+  // Existing contract: same bytes in a different allowed root are not this scope.
+  await mkdir(path.join(space.vault, 'LORE'), { recursive: true });
+  const otherRoot = await attempt('LORE/같은-내용.md', text);
+  assert.equal(otherRoot.status, 'published');
+});
+
+test('local-only duplicate detection runs inside the existing vault lock', async (t) => {
+  const space = await workspace(t);
+  const text = localOnlyNote('LOCK_HELD_PRIVATE_BODY\n');
+  const code = await errorCode(runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/after-lock.md',
+    replacementText: text,
+    localOnly: true,
+    activation: space.activation,
+    apply: async (options) => {
+      await space.write('00 수집함/inserted.md', text);
+      return space.apply(options);
+    },
+  }));
+  assert.equal(code, 'duplicate_content');
+  await assert.rejects(readFile(space.file('00 수집함/after-lock.md'), 'utf8'), { code: 'ENOENT' });
+  assert.deepEqual(await listTransactions(space.stateRoot), []);
+
+  const concurrentSpace = await workspace(t);
+  const concurrentText = localOnlyNote('CONCURRENT_PRIVATE_BODY\n');
+  const publish = (name) => runNotePublish({
+    config: concurrentSpace.config,
+    stateRoot: concurrentSpace.stateRoot,
+    relativePath: `00 수집함/${name}.md`,
+    replacementText: concurrentText,
+    localOnly: true,
+    apply: concurrentSpace.apply,
+    activation: concurrentSpace.activation,
+  });
+  const settled = await Promise.allSettled([publish('하나'), publish('둘')]);
+  assert.equal(settled.filter((item) => item.status === 'fulfilled').length, 1);
+  const rejected = settled.find((item) => item.status === 'rejected');
+  assert.equal(rejected?.reason?.code, 'duplicate_content');
+  const files = (await readdir(path.join(concurrentSpace.vault, '00 수집함'))).filter((name) => name.endsWith('.md'));
+  assert.equal(files.length, 1);
+});
+
+test('local-only update refuses identical bytes at another path under the scoped folder', async (t) => {
+  const space = await workspace(t);
+  const original = localOnlyNote('원래 본문\n');
+  const other = localOnlyNote('같은 내용\n');
+  await space.write('10 노트/대상.md', original);
+  await space.write('10 노트/다른.md', other);
+  assert.equal(await errorCode(runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/대상.md',
+    expectedText: original,
+    replacementText: other,
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'duplicate_content');
+  assert.equal(await readFile(space.file('10 노트/대상.md'), 'utf8'), original);
+  assert.deepEqual(await listTransactions(space.stateRoot), []);
+
+  await rm(space.file('10 노트/다른.md'));
+  const unchanged = await runNoteUpdate({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '10 노트/대상.md',
+    expectedText: original,
+    replacementText: original,
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  });
+  assert.equal(unchanged.status, 'updated');
+});
+
+test('local-only duplicate detection fails closed on symlinks and unreadable entries', async (t) => {
+  const symlinkSpace = await workspace(t);
+  const text = localOnlyNote('UNSAFE_PRIVATE_BODY\n');
+  await symlink(path.join(symlinkSpace.vault, 'scratch'), symlinkSpace.file('00 수집함/별칭'));
+  const symlinkError = await errorCode(runNotePublish({
+    config: symlinkSpace.config,
+    stateRoot: symlinkSpace.stateRoot,
+    relativePath: '00 수집함/새.md',
+    replacementText: text,
+    localOnly: true,
+    apply: symlinkSpace.apply,
+    activation: symlinkSpace.activation,
+  }));
+  assert.equal(symlinkError, 'symlink_not_supported');
+
+  const unreadableSpace = await workspace(t);
+  await unreadableSpace.write('00 수집함/읽을 수 없음.md', text);
+  await chmod(unreadableSpace.file('00 수집함/읽을 수 없음.md'), 0o000);
+  assert.equal(await errorCode(runNotePublish({
+    config: unreadableSpace.config,
+    stateRoot: unreadableSpace.stateRoot,
+    relativePath: '00 수집함/새.md',
+    replacementText: text,
+    localOnly: true,
+    apply: unreadableSpace.apply,
+    activation: unreadableSpace.activation,
+  })), 'duplicate_scan_unreadable');
+  await assert.rejects(readFile(unreadableSpace.file('00 수집함/새.md'), 'utf8'), { code: 'ENOENT' });
+});
+
+test('local-only duplicate detection rejects non-regular entries without reading them', async (t) => {
+  const space = await workspace(t);
+  const fifo = space.file('00 수집함/pipe.md');
+  const made = spawnSync('mkfifo', [fifo], { encoding: 'utf8' });
+  assert.equal(made.status, 0, made.error?.message ?? made.stderr);
+  const started = Date.now();
+  assert.equal(await errorCode(runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/새.md',
+    replacementText: localOnlyNote('FIFO_PRIVATE_BODY\n'),
+    localOnly: true,
+    apply: space.apply,
+    activation: space.activation,
+  })), 'duplicate_scan_unsafe');
+  assert.ok(Date.now() - started < 5000);
+  await assert.rejects(readFile(space.file('00 수집함/새.md'), 'utf8'), { code: 'ENOENT' });
+});
+
+test('local-only publish validates expected sha256 before activation and inside the locked validate step', async (t) => {
+  const space = await workspace(t);
+  const text = localOnlyNote('EXPECTED_SHA_PRIVATE_BODY\n');
+  const digest = createHash('sha256').update(text).digest('hex');
+  let activations = 0;
+  const activation = async () => { activations += 1; return { active: false }; };
+  const publish = (overrides = {}) => runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/approved.md',
+    replacementText: text,
+    localOnly: true,
+    apply: space.apply,
+    activation,
+    ...overrides,
+  });
+
+  assert.equal(await errorCode(publish({ expectedSha256: '0'.repeat(64) })), 'expected_sha256_mismatch');
+  assert.equal(activations, 0);
+  assert.equal(await errorCode(publish({ expectedSha256: 'not-a-hash' })), 'invalid_expected_sha256');
+  assert.equal(activations, 0);
+  assert.equal(await errorCode(runNotePublish({
+    config: space.config,
+    stateRoot: space.stateRoot,
+    relativePath: '00 수집함/public.md',
+    source: SOURCE,
+    replacementText: noteText(),
+    expectedSha256: digest,
+    apply: space.apply,
+    activation,
+  })), 'invalid_expected_sha256');
+  assert.equal(activations, 0);
+
+  const tampered = await errorCode(publish({
+    expectedSha256: digest,
+    apply: async (options) => space.apply({ ...options, writes: new Map([['00 수집함/approved.md', `${text}\n`]]) }),
+  }));
+  assert.equal(tampered, 'expected_sha256_mismatch');
+  assert.equal(activations, 1);
+  await assert.rejects(readFile(space.file('00 수집함/approved.md'), 'utf8'), { code: 'ENOENT' });
+  assert.deepEqual(await listTransactions(space.stateRoot), []);
+
+  activations = 0;
+  const result = await publish({ expectedSha256: digest });
+  assert.equal(result.status, 'published');
+  assert.equal(activations, 1);
+  const journal = (await listTransactions(space.stateRoot)).find((tx) => tx.id === result.transaction_id);
+  assert.equal(journal?.metadata?.publish_mode, 'local_only');
+  assert.equal(await readFile(space.file('00 수집함/approved.md'), 'utf8'), text);
+});
+
 test('local_only_author_frontmatter opt-in never relaxes source-based publish or update', async (t) => {
   const space = await workspace(t);
   const config = { ...space.config, local_only_author_frontmatter: true };
@@ -1611,6 +1818,7 @@ test('CLI --config-root loads local_only_author_frontmatter from config.json', a
   const nextFile = path.join(space.root, 'next.md');
   await writeFile(firstFile, first);
   await writeFile(nextFile, next);
+  const firstSha256 = createHash('sha256').update(first).digest('hex');
 
   const output = [];
   const errors = [];
@@ -1624,6 +1832,29 @@ test('CLI --config-root loads local_only_author_frontmatter from config.json', a
     write: (line) => output.push(line),
     writeError: (line) => errors.push(line),
   });
+
+  assert.equal(await invoke([
+    'note', 'publish',
+    '--path', '00 수집함/design.md',
+    '--local-only',
+    '--expected-sha256', 'not-a-hash',
+    '--replacement-file', firstFile,
+  ]), 2);
+  assert.equal(await invoke([
+    'note', 'publish',
+    '--path', '00 수집함/design.md',
+    '--source', SOURCE,
+    '--expected-sha256', firstSha256,
+    '--replacement-file', firstFile,
+  ]), 2);
+  assert.equal(await invoke([
+    'note', 'update',
+    '--path', '00 수집함/design.md',
+    '--local-only',
+    '--expected-sha256', firstSha256,
+    '--expected-file', firstFile,
+    '--replacement-file', nextFile,
+  ]), 2);
 
   assert.equal(await invoke([
     '--config-root', defaultStateRoot,
@@ -1641,6 +1872,7 @@ test('CLI --config-root loads local_only_author_frontmatter from config.json', a
     'note', 'publish',
     '--path', '00 수집함/design.md',
     '--local-only',
+    '--expected-sha256', firstSha256,
     '--replacement-file', firstFile,
   ]), 0, errors.join(' '));
   const publishedJson = JSON.parse(output.at(-1));

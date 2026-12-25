@@ -25,15 +25,15 @@ test.before(() => {
   assert.equal(result.status, 0, result.error?.message ?? result.stderr);
 });
 
-async function fixture(t, initial = 'saved') {
+async function fixture(t, initial = 'saved', publishOptions = {}) {
   const root = await mkdtemp(path.join(tmpdir(), 'note-evidence-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const vault = path.join(root, 'vault');
   const state = path.join(root, 'state');
   const locks = path.join(root, 'locks');
   await mkdir(path.join(vault, 'inbox'), { recursive: true });
-  const apply = (text, expected) => applyTransaction({ vaultRoot: vault, stateRoot: state, lockRoot: locks, writes: new Map([[note, text]]), expected: new Map([[note, expected]]) });
-  const publish = await apply(initial, null);
+  const apply = (text, expected, options = {}) => applyTransaction({ vaultRoot: vault, stateRoot: state, lockRoot: locks, writes: new Map([[note, text]]), expected: new Map([[note, expected]]), ...options });
+  const publish = await apply(initial, null, publishOptions);
   const journal = path.join(state, 'transactions', `${publish}.json`);
   const args = ['note', 'evidence', '--publish-transaction', publish, '--path', note, '--expected-vault-root', vault, '--expected-state-root', state, '--expected-helper-sha256', await helperHash(), '--json'];
   async function invoke(extra = [], overrides = {}) {
@@ -178,6 +178,110 @@ test('expected source fails closed on a FIFO note without blocking', async (t) =
   assert.equal(code, 1);
   assert.equal(value.relation, 'unlinked');
   assert.equal(value.reason, 'evidence_unavailable');
+});
+
+test('expected local-only returns version 2 evidence bound to publish metadata and same-snapshot bytes', async (t) => {
+  const localNote = '---\nlocal_only: true\ntitle: synthetic local\n---\nLOCAL_PRIVATE_BODY\n';
+  const f = await fixture(t, localNote, { metadata: { publish_mode: 'local_only' } });
+  const { code, value, errors } = await f.invoke(['--expected-local-only', '--expected-current-sha256', sha(localNote)]);
+  assert.equal(code, 0);
+  assert.deepEqual(Object.keys(value).sort(), ['backupSha256', 'beforeExists', 'classificationInput', 'currentRevision', 'localOnly', 'observedAt', 'reason', 'relation', 'savedRevision', 'transactionIds', 'version'].sort());
+  assert.deepEqual({ ...value, observedAt: null }, {
+    version: 2,
+    relation: 'same_revision',
+    savedRevision: sha(localNote),
+    currentRevision: sha(localNote),
+    transactionIds: [],
+    backupSha256: null,
+    observedAt: null,
+    reason: null,
+    beforeExists: false,
+    localOnly: true,
+    classificationInput: 'local_only',
+  });
+  assert.equal(JSON.stringify({ value, errors }).includes('LOCAL_PRIVATE_BODY'), false);
+
+  const legacy = await f.invoke(['--expected-current-sha256', sha(localNote)]);
+  assert.equal(legacy.code, 0);
+  assert.equal(legacy.value.version, 1);
+  assert.equal(Object.hasOwn(legacy.value, 'localOnly'), false);
+  assert.equal(Object.keys(legacy.value).length, 8);
+
+  const stale = await f.invoke(['--expected-local-only', '--expected-current-sha256', sha('other')]);
+  assert.equal(stale.code, 1);
+  assert.equal(stale.value.reason, 'stale_snapshot');
+});
+
+test('expected local-only fails closed on source publish, non-local bytes, and update journals', async (t) => {
+  const localBytes = '---\nlocal_only: true\n---\nLOCAL_MISMATCH_BODY\n';
+  const noMetadata = await fixture(t, localBytes);
+  const noMetadataResult = await noMetadata.invoke(['--expected-local-only', '--expected-current-sha256', sha(localBytes)]);
+  assert.equal(noMetadataResult.code, 1);
+  assert.equal(noMetadataResult.value.version, 2);
+  assert.equal(noMetadataResult.value.relation, 'unlinked');
+  assert.equal(noMetadataResult.value.reason, 'local_only_mismatch');
+  assert.equal(Object.hasOwn(noMetadataResult.value, 'beforeExists'), true);
+  assert.equal(Object.hasOwn(noMetadataResult.value, 'localOnly'), true);
+  assert.equal(Object.hasOwn(noMetadataResult.value, 'classificationInput'), true);
+  assert.equal(JSON.stringify(noMetadataResult).includes('LOCAL_MISMATCH_BODY'), false);
+
+  for (const [label, text] of [
+    ['not local only', '---\nlocal_only: false\n---\nLOCAL_MISMATCH_BODY\n'],
+    ['missing flag', '---\ntitle: no flag\n---\nLOCAL_MISMATCH_BODY\n'],
+    ['source present', `---\nlocal_only: true\nsource: ${SOURCE}\n---\nLOCAL_MISMATCH_BODY\n`],
+    ['malformed frontmatter', '---\nlocal_only: true\nbroken: [unclosed\n---\nLOCAL_MISMATCH_BODY\n'],
+  ]) {
+    const f = await fixture(t, text, { metadata: { publish_mode: 'local_only' } });
+    const result = await f.invoke(['--expected-local-only', '--expected-current-sha256', sha(text)]);
+    assert.equal(result.code, 1, label);
+    assert.equal(result.value.version, 2, label);
+    assert.equal(result.value.relation, 'unlinked', label);
+    assert.equal(result.value.reason, 'local_only_mismatch', label);
+    assert.equal(result.value.localOnly, false, label);
+    assert.equal(result.value.classificationInput, null, label);
+    assert.equal(JSON.stringify(result).includes('LOCAL_MISMATCH_BODY'), false, label);
+  }
+
+  const updated = '---\nlocal_only: true\n---\nLOCAL_UPDATED_BODY\n';
+  const updatedFixture = await fixture(t, localBytes, { metadata: { publish_mode: 'local_only' } });
+  const updateId = await updatedFixture.apply(updated, localBytes);
+  const updateEvidence = await readNoteEvidence({
+    vaultRoot: updatedFixture.vault,
+    stateRoot: updatedFixture.state,
+    expectedVaultRoot: updatedFixture.vault,
+    expectedStateRoot: updatedFixture.state,
+    expectedHelperSha256: await helperHash(),
+    publishTransaction: updateId,
+    relativePath: note,
+    expectedCurrentSha256: sha(updated),
+    expectedLocalOnly: true,
+  });
+  assert.equal(updateEvidence.version, 2);
+  assert.equal(updateEvidence.relation, 'unlinked');
+  assert.equal(updateEvidence.reason, 'local_only_mismatch');
+  assert.equal(updateEvidence.beforeExists, true);
+  assert.equal(updateEvidence.savedRevision, null);
+  assert.equal(JSON.stringify(updateEvidence).includes('LOCAL_UPDATED_BODY'), false);
+});
+
+test('expected local-only cannot be combined with expected source', async (t) => {
+  const localNote = '---\nlocal_only: true\n---\nLOCAL_BODY\n';
+  const f = await fixture(t, localNote, { metadata: { publish_mode: 'local_only' } });
+  const cliResult = await f.invoke(['--expected-local-only', '--expected-source', SOURCE]);
+  assert.equal(cliResult.code, 2);
+  const direct = await readNoteEvidence({
+    vaultRoot: f.vault,
+    stateRoot: f.state,
+    expectedVaultRoot: f.vault,
+    expectedStateRoot: f.state,
+    expectedHelperSha256: await helperHash(),
+    publishTransaction: f.publish,
+    relativePath: note,
+    expectedLocalOnly: true,
+    expectedSource: SOURCE,
+  });
+  assert.equal(direct.relation, 'unlinked');
+  assert.equal(direct.reason, 'invalid_input');
 });
 
 test('legacy one- and two-edge transitions expose byte lineage but not complete history', async (t) => {
