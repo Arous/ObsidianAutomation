@@ -1,6 +1,7 @@
 import dns from 'node:dns/promises';
 import https from 'node:https';
 import net from 'node:net';
+import { brotliDecompressSync, gunzipSync } from 'node:zlib';
 
 const fail = (code) => Object.assign(new Error(code), { code });
 const MAX_BYTES = 1_000_000;
@@ -40,6 +41,22 @@ function publicAddress(address) {
     || (a === 172 && b >= 16 && b <= 31) || (a === 192 && (b === 168 || (b === 0 && (c === 0 || c === 2)) || (b === 88 && c === 99)))
     || (a === 198 && (b === 18 || b === 19 || (b === 51 && c === 100)))
     || (a === 203 && b === 0 && c === 113));
+}
+
+// Some CDN edges answer with a compressed body even though the request asks for identity.
+const DECODERS = new Map([['gzip', gunzipSync], ['br', brotliDecompressSync]]);
+
+function decodeContent(response) {
+  const encoding = (response.headers['content-encoding'] ?? '').trim().toLowerCase();
+  if (!encoding || encoding === 'identity') return response.body;
+  const decode = DECODERS.get(encoding);
+  if (!decode) throw fail('public_source_unverifiable');
+  if (response.truncated) throw fail('public_source_too_large');
+  try {
+    return decode(response.body, { maxOutputLength: MAX_BYTES });
+  } catch (error) {
+    throw fail(error.code === 'ERR_BUFFER_TOO_LARGE' ? 'public_source_too_large' : 'public_source_unverifiable');
+  }
 }
 
 async function request(url, { requestImpl, lookupImpl } = {}) {
@@ -102,14 +119,14 @@ async function get(value, { sameOrigin = false, samePath = false, relatedOrigin 
         || (samePath && url.pathname.replace(/\/$/u, '') !== pathname)) throw fail('public_source_unverifiable');
       continue;
     }
-    if (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity') throw fail('public_source_unverifiable');
+    const bytes = decodeContent(response);
     let body;
     try {
       // A truncated capture can end mid-character; replacement characters are fine here
       // because only the document head is used.
       body = response.truncated
-        ? new TextDecoder('utf-8').decode(response.body)
-        : new TextDecoder('utf-8', { fatal: true }).decode(response.body);
+        ? new TextDecoder('utf-8').decode(bytes)
+        : new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     } catch { throw fail('public_source_unverifiable'); }
     return { ...response, url, body };
   }
@@ -171,6 +188,16 @@ export function robotsAllows(body, pathname) {
     }
   }
   return allowed;
+}
+
+// Single-page apps answer every unknown path, robots.txt included, with their HTML shell.
+// That page carries no rules, so it reads as an absent file; rules inside a mislabelled
+// robots.txt are still parsed and obeyed.
+function robotsPermit(robots, pathname) {
+  if (robots.status === 404 || robots.status === 410) return true;
+  return robots.status === 200
+    && /^text\/(?:plain|html)(?:\s*;|$)/iu.test(robots.headers['content-type'] ?? '')
+    && robotsAllows(robots.body, pathname);
 }
 
 const duplicateAttribute = Symbol('duplicate attribute');
@@ -453,10 +480,7 @@ export async function fetchPublicWebsite(source, { relaxed = false, requestImpl,
     // The site root moved to another host, so an opted-in note authorises the requested path
     // from that origin's own robots file instead of a root that no longer advertises it.
     const robots = await get(new URL('/robots.txt', target), { sameOrigin: true, samePath: true, ...transport });
-    if (![200, 404, 410].includes(robots.status)
-      || (robots.status === 200 && (!/^text\/plain(?:\s*;|$)/iu.test(robots.headers['content-type'] ?? '') || !robotsAllows(robots.body, target.pathname)))) {
-      throw fail('public_source_unverifiable');
-    }
+    if (!robotsPermit(robots, target.pathname)) throw fail('public_source_unverifiable');
     const page = await get(target, { sameOrigin: true, samePath: true, relatedOrigin: relaxed, ...transport });
     const parsed = checkPage(page);
     return { text: visibleText(page.body, parsed, { relaxed }), provenance: { kind: 'anonymous-public-website', origin: page.url.origin, discovery: 'robots-allow', relaxed: true } };
@@ -467,8 +491,7 @@ export async function fetchPublicWebsite(source, { relaxed = false, requestImpl,
   }
   const homeTags = checkPage(home);
   const robots = await get(new URL('/robots.txt', home.url), { sameOrigin: true, samePath: true, ...transport });
-  if (![200, 404, 410].includes(robots.status)
-    || (robots.status === 200 && (!/^text\/plain(?:\s*;|$)/iu.test(robots.headers['content-type'] ?? '') || !robotsAllows(robots.body, target.pathname)))) throw fail('public_source_unverifiable');
+  if (!robotsPermit(robots, target.pathname)) throw fail('public_source_unverifiable');
   let discovery = 'site-root';
   if (!isRoot) {
     const linked = visibleLinks(home.body, homeTags).some((href) => {

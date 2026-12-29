@@ -4,6 +4,7 @@ import { EventEmitter } from 'node:events';
 import dns from 'node:dns/promises';
 import https from 'node:https';
 import { PassThrough } from 'node:stream';
+import { brotliCompressSync, gzipSync } from 'node:zlib';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -491,6 +492,67 @@ test('the same moved root stays blocked when robots refuses the path', async (t)
     '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nDisallow: /docs/private\n' },
   });
   await assert.rejects(fetchVerifiedPublicInput('https://code.claude.com/docs/private', { relaxed: true }), { code: 'public_source_unverifiable' });
+});
+
+for (const [encoding, compress] of [['gzip', gzipSync], ['br', brotliCompressSync]]) {
+  test(`a server that answers ${encoding} despite the identity request is still read`, async (t) => {
+    const headers = { 'content-encoding': encoding };
+    website(t, {
+      '/': { headers, body: compress('<html><body><a href="/article">Article</a></body></html>') },
+      '/robots.txt': { type: 'text/plain', headers, body: compress('User-agent: *\nAllow: /\nDisallow: /private\n') },
+      '/article': { headers, body: compress('<html><body>압축된 공개 본문</body></html>') },
+      '/private': { headers, body: compress('<html><body>PRIVATE_TEXT</body></html>') },
+    });
+    assert.match((await fetchVerifiedPublicInput('https://public.example.com/article')).text, /압축된 공개 본문/u);
+    await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/private', { relaxed: true }), { code: 'public_source_unverifiable' });
+  });
+}
+
+test('corrupt, unknown, and oversized compressed responses are held', async (t) => {
+  const home = gzipSync('<html><body>PUBLIC_TEXT</body></html>');
+  for (const [name, headers, body, code] of [
+    ['corrupt', { 'content-encoding': 'gzip' }, 'not gzip', 'public_source_unverifiable'],
+    ['cut off', { 'content-encoding': 'gzip' }, home.subarray(0, home.length - 12), 'public_source_unverifiable'],
+    ['unknown', { 'content-encoding': 'zstd' }, home, 'public_source_unverifiable'],
+    ['stacked', { 'content-encoding': 'gzip, gzip' }, gzipSync(home), 'public_source_unverifiable'],
+    ['bomb', { 'content-encoding': 'gzip' }, gzipSync(Buffer.alloc(50_000_000, 'X')), 'public_source_too_large'],
+  ]) {
+    await t.test(name, async (t) => {
+      website(t, { '/': { headers, body }, '/robots.txt': { type: 'text/plain', body: 'User-agent: *\nAllow: /\n' } });
+      await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/'), { code });
+    });
+  }
+});
+
+test('a web page served in place of robots.txt means no rules, not a refusal', async (t) => {
+  const app = '<!DOCTYPE html>\n<html><body>PUBLIC_APP <a href="/listed">listed</a></body></html>';
+  website(t, {
+    '/': { body: app },
+    '/robots.txt': { body: app },
+    '/listed': { body: '<html><body>LISTED_TEXT</body></html>' },
+    '/unlisted': { body: '<html><body>UNLISTED_TEXT</body></html>' },
+  });
+  assert.match((await fetchVerifiedPublicInput('https://public.example.com/')).text, /PUBLIC_APP/u);
+  assert.match((await fetchVerifiedPublicInput('https://public.example.com/listed')).text, /LISTED_TEXT/u);
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/unlisted'), { code: 'public_source_unverifiable' });
+});
+
+test('rules are still obeyed when robots.txt is mislabelled as HTML', async (t) => {
+  website(t, {
+    '/': { body: '<html><body><a href="/private">private</a></body></html>' },
+    '/robots.txt': { body: 'User-agent: *\nDisallow: /private\n' },
+    '/private': { body: '<html><body>PRIVATE_TEXT</body></html>' },
+  });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/private'), { code: 'public_source_unverifiable' });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/private', { relaxed: true }), { code: 'public_source_unverifiable' });
+});
+
+test('robots.txt of any other type is still held', async (t) => {
+  website(t, {
+    '/': { body: '<html><body>PUBLIC_TEXT</body></html>' },
+    '/robots.txt': { type: 'application/json', body: '{}' },
+  });
+  await assert.rejects(fetchVerifiedPublicInput('https://public.example.com/'), { code: 'public_source_unverifiable' });
 });
 
 test('robotsAllows follows RFC 9309 user-agent groups, longest match, wildcards, and end anchors', () => {
