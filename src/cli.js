@@ -425,6 +425,7 @@ async function workerCommand(config, stateRoot, deps) {
               next_eligible_at: result.next_eligible_at,
               transaction_id: result.transaction_id,
               publish_id: result.publish_id,
+              tag_suggestion: result.tag_suggestion,
               duration_ms: Date.now() - started,
             }).catch(() => {});
             return result;
