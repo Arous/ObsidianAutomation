@@ -7,6 +7,7 @@ import path from 'node:path';
 import * as cli from '../src/cli.js';
 import { defaultConfig } from '../src/config.js';
 import { parseNote } from '../src/note.js';
+import { queuePublicInput } from '../src/public-input.js';
 import {
   formatWikilinkTarget,
   getSynapseActivity,
@@ -409,6 +410,66 @@ test('linkVault catches per-note disk race / classification_locked without halti
   assert.equal(res.applied_notes, 2); // hub.md + b.md succeeded!
   assert.equal(parseNote(await readFile(path.join(vault, '10 노트', 'a.md'), 'utf8')).data.synapse_links, undefined);
   assert.deepEqual(parseNote(await readFile(path.join(vault, '10 노트', 'b.md'), 'utf8')).data.synapse_links, ['[[10 노트/hub]]']);
+});
+
+async function createPendingClassificationEnv(t) {
+  const { vault, state, cfg, dbPath } = await createTempLinkerEnv(t);
+  const texts = {
+    '10 노트/hub.md': '---\ntitle: Hub\n---\n# Hub\n공통 주제 본문입니다.\n',
+    '00 수집함/pending.md': '---\ntitle: Pending\n---\n# Pending\n분류를 기다리는 파일입니다.\n',
+  };
+  const db = openSynapseDb(dbPath);
+  try {
+    for (const [index, [notePath, text]] of Object.entries(texts).entries()) {
+      await writeFile(path.join(vault, notePath), text);
+      insertTestNote(db, { notePath, vec: index === 0 ? basisVec([[0, 1]]) : pairVec(0.80, index) });
+    }
+  } finally {
+    db.close();
+  }
+  const queue = () => queuePublicInput({
+    config: cfg,
+    stateRoot: state,
+    relativePath: '00 수집함/pending.md',
+    source: 'https://github.com/example/pending',
+    text: texts['00 수집함/pending.md'],
+  });
+  const readPending = () => readFile(path.join(vault, '00 수집함/pending.md'), 'utf8');
+  return { state, cfg, texts, queue, readPending };
+}
+
+test('linkVault leaves notes awaiting classification byte-identical but still links to them', async (t) => {
+  const { state, cfg, texts, queue, readPending } = await createPendingClassificationEnv(t);
+  assert.ok(await queue());
+
+  const res = await linkVault({ config: cfg, stateRoot: state, noJev: true, apply: true });
+  assert.equal(await readPending(), texts['00 수집함/pending.md']);
+  assert.equal(res.skipped_reasons.pending_classification, 1);
+  assert.deepEqual(res.errors, []);
+  assert.deepEqual(res.changes.map((c) => [c.path, c.added]), [['10 노트/hub.md', ['00 수집함/pending.md']]]);
+
+  await rm(path.join(state, 'public-inputs'), { recursive: true });
+  const afterQueue = await linkVault({ config: cfg, stateRoot: state, noJev: true, apply: true });
+  assert.equal(afterQueue.skipped_reasons.pending_classification, undefined);
+  assert.deepEqual(parseNote(await readPending()).data.synapse_links, ['[[10 노트/hub]]']);
+});
+
+test('linkVault refuses to write a note queued for classification after the run started', async (t) => {
+  const { state, cfg, texts, queue, readPending } = await createPendingClassificationEnv(t);
+  const res = await linkVault({
+    config: cfg,
+    stateRoot: state,
+    targetPath: '00 수집함/pending.md',
+    noJev: true,
+    apply: true,
+    applyTx: async ({ validate }) => {
+      assert.ok(await queue());
+      await validate();
+    },
+  });
+  assert.equal(res.applied_notes, 0);
+  assert.deepEqual(res.errors, [{ path: '00 수집함/pending.md', code: 'pending_classification' }]);
+  assert.equal(await readPending(), texts['00 수집함/pending.md']);
 });
 
 test('CLI routes synapse link and synapse activity and rejects invalid flags', async (t) => {

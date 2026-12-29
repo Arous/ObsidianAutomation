@@ -6,6 +6,7 @@ import { kstDateString } from '../jev-shadow.js';
 import { updateFrontmatter, validateNote } from '../note.js';
 import { readNoteFile } from '../note-update.js';
 import { resolveSafeVaultPath } from '../paths.js';
+import { listVaultPublicInputs } from '../public-input.js';
 import { applyTransaction } from '../vault.js';
 import { getDailyAppliedNoteCount, recordSynapseRun } from './activity.js';
 import { judgePairsBatch } from './jev.js';
@@ -62,6 +63,13 @@ export function isSkipLinkNote(note, config = null) {
     return 'missing_vector';
   }
   return null;
+}
+
+// The worker classifies a queued note only while its bytes still match the queued hash.
+async function pendingClassificationPaths({ config, stateRoot }) {
+  if (!stateRoot) return new Set();
+  const inputs = await listVaultPublicInputs({ config, stateRoot });
+  return new Set(inputs.map((input) => input.record.path.normalize('NFC')));
 }
 
 function emptyJevStats() {
@@ -384,6 +392,10 @@ async function applySingleNoteUpdate({ db, config, stateRoot, item, todayKst, ap
     writes: new Map([[note.path, patchedText]]),
     expected: new Map([[note.path, rawText]]),
     validate: async () => {
+      const pendingPaths = await pendingClassificationPaths({ config, stateRoot });
+      if (pendingPaths.has(note.path.normalize('NFC'))) {
+        throw codedError('pending_classification', note.path);
+      }
       const currentPath = await resolveSafeVaultPath(config.vault_path, note.path);
       await assertNoSymlinkSegments(config.vault_path, note.path);
       const currentText = await readNoteFile(currentPath);
@@ -473,12 +485,14 @@ export async function linkVault({
       });
     }
 
+    const pendingPaths = await pendingClassificationPaths({ config, stateRoot });
     const eligiblePools = [];
     const skippedReasons = {};
     let skipped = 0;
 
     for (const note of targetNotes) {
-      const reason = isSkipLinkNote(note, config);
+      const reason = isSkipLinkNote(note, config)
+        ?? (pendingPaths.has(note.path.normalize('NFC')) ? 'pending_classification' : null);
       if (reason) {
         skipped += 1;
         skippedReasons[reason] = (skippedReasons[reason] ?? 0) + 1;
