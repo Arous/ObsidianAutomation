@@ -4,6 +4,7 @@ import path from 'node:path';
 
 import { normalizeClassification } from './classifier.js';
 import { parseNote, updateFrontmatter, validateNote } from './note.js';
+import { addHeadline } from './note-headline.js';
 import { resolveSafeVaultPath } from './paths.js';
 import { completeJson } from './provider.js';
 import { fetchVerifiedPublicInput, publicClassificationMessages, readPublicInput } from './public-input.js';
@@ -146,7 +147,9 @@ async function applyClassification({ config, stateRoot, relativePath, text, reco
   if (!automatic && !digestPattern.test(entry.link_snapshot_sha256 ?? '')) throw failure('link_audit_required');
   const audit = automatic ? null : (inspectLinks ?? createLinkInspector({ config, stateRoot }));
   let auditTransition;
-  const patched = updateFrontmatter(text, classificationPatch(parseNote(text).data, classification, { automatic }));
+  const classified = updateFrontmatter(text, classificationPatch(parseNote(text).data, classification, { automatic }));
+  // The model's summary stays out of the note; only words the note already states go in.
+  const patched = automatic ? addHeadline(classified, { maxBytes: config.max_note_bytes }) : classified;
   const validate = async () => {
     if (!automatic && !inspectLinks) await verifyVaultBinding(config);
     if (!allowedSource(config, relativePath, record, automatic ? ['public_auto'] : ['approved_guarded_note', 'public_source_only'])) throw failure('input_not_authorized');

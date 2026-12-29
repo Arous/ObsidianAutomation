@@ -19,6 +19,7 @@ import { isDeepStrictEqual } from 'node:util';
 
 import { configPath, runCommand } from './config.js';
 import { contentHash, parseNote, updateFrontmatter, validateNote } from './note.js';
+import { addHeadline } from './note-headline.js';
 import { planFrontmatterRepair } from './note-repair.js';
 import { resolveSafeVaultPath } from './paths.js';
 import { assertNoOrphanWorkers, SERVICE_LABEL, workerServiceLabel } from './service.js';
@@ -1443,7 +1444,7 @@ export async function runNoteClassify({ config, stateRoot, relativePath, primary
   if (validateNote(text, { maxBytes: config.max_note_bytes }).data.classification_locked === true) fail('protected_note', relativePath);
   const originalSha256 = createHash('sha256').update(text).digest('hex');
   const priorCandidate = await readPublicInput({ config, stateRoot, relativePath });
-  const patched = updateFrontmatter(text, classification);
+  const patched = addHeadline(updateFrontmatter(text, classification), { maxBytes: config.max_note_bytes });
   const validate = async () => {
     const current = (await noteText(config.vault_path, relativePath)).text;
     if (current !== text) fail('stale_transaction', relativePath);
