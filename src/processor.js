@@ -9,6 +9,7 @@ import { resolveSafeVaultPath } from './paths.js';
 import { completeJson } from './provider.js';
 import { fetchVerifiedPublicInput, publicClassificationMessages, readPublicInput } from './public-input.js';
 import { runSubjectShadow } from './jev-shadow.js';
+import { suggestTags } from './tag-suggestions.js';
 import { loadTaxonomy, taxonomyPrompt } from './taxonomy.js';
 import { captureLinkSnapshot, createLinkInspector, linkSnapshotHash } from './link-audit.js';
 import { applyTransaction, moveWithObsidian } from './vault.js';
@@ -219,6 +220,7 @@ export async function processNote({
   shadowEnv,
   shadowHomeDir,
   runShadow = runSubjectShadow,
+  suggest = suggestTags,
   webRequestImpl,
   dnsLookupImpl,
   moveFile,
@@ -260,13 +262,14 @@ export async function processNote({
     checkNote(note, record);
     const taxonomy = suppliedTaxonomy ?? await loadTaxonomy();
     let classification;
+    let publicEvidence;
     if (manifestEntry) {
       classification = approvedClassification(manifestEntry, taxonomy);
       if (manifestEntry.source_sha256 !== record.sha256) throw failure('stale_manifest');
     } else {
       if (Object.hasOwn(note.data, 'classification_input_policy') && !['public', 'public_source_only'].includes(note.data.classification_input_policy)) throw failure('input_not_authorized');
       if (note.data.classification_status === 'classified' || ['primary_topic', 'secondary_topics', 'resource_form', 'taxonomy_version'].some((key) => Object.hasOwn(note.data, key))) throw failure('manual_or_existing_classification');
-      const publicEvidence = await fetchPublicInput(candidate.source, {
+      publicEvidence = await fetchPublicInput(candidate.source, {
         token: config.github?.token,
         relaxed: note.data.source_access === 'relaxed',
         ...(fetchImpl ? { fetchImpl } : {}),
@@ -309,8 +312,15 @@ export async function processNote({
       expectedPublishId: candidate.publish_id,
       now,
     });
+    let tagSuggestion;
+    if (config.tag_suggestions?.enabled === true) {
+      // Fail-open: the note is already classified, so a missing suggestion must not undo that.
+      tagSuggestion = await suggest({ config, stateRoot, relativePath, publicEvidence, complete })
+        .then(({ status }) => status, (error) => `failed:${error?.code ?? 'unknown'}`);
+    }
     return {
       ...applied,
+      ...(tagSuggestion ? { tag_suggestion: tagSuggestion } : {}),
       publish_id: candidate.publish_id,
       input_consumed: finalized.consumed,
       ...(finalized.reason ? { finalize_reason: finalized.reason } : {}),
