@@ -28,6 +28,8 @@ import {
   stageSubjectBases,
 } from './vault.js';
 import { createWorker, scanPaths } from './worker.js';
+import { applyApprovedTags } from './tag-approvals.js';
+import { assertTaggable, suggestTags, suggestionPath } from './tag-suggestions.js';
 import { resolveSafeVaultPath } from './paths.js';
 import { loadTaxonomy } from './taxonomy.js';
 import { applySubjectManifest, readApprovedManifest } from './subject-manifest.js';
@@ -55,7 +57,8 @@ import {
   searchNotes,
 } from './note-search.js';
 import { readNoteEvidence } from './note-evidence.js';
-import { downgradePublicInputsToV2 } from './public-input.js';
+import { parseNote } from './note.js';
+import { downgradePublicInputsToV2, fetchVerifiedPublicInput } from './public-input.js';
 import {
   approveInboxPromotionDraft,
   auditInbox,
@@ -127,6 +130,8 @@ const HELP = `Obsidian AI 자동 분류 v1
   obsidian-automation note publish --path <vault-relative.md> --local-only [--expected-sha256 <hash>] [--expected-config-sha256 <hash>] [--expected-vault-root <dir>] --replacement-file <file>
   obsidian-automation note update --path <vault-relative.md> --local-only --expected-file <file> --replacement-file <file>
   obsidian-automation note classify --path <vault-relative.md> --primary-topic <topic> [--secondary-topic <topic>]... [--resource-form <form|null>]
+  obsidian-automation tags suggest --path <vault-relative.md> [--dry-run]
+  obsidian-automation tags apply
   obsidian-automation note requeue (--path <vault-relative.md> | --all-missing-input) [--recover-verified-journal | --owner-approved [--approval-note <text>] [--clear-quarantine]] [--expected-sha256 <hex>] [--dry-run] [--json]
   obsidian-automation note review-retry --path <vault-relative.md> --source <canonical-url> --expected-file <file>
   obsidian-automation note evidence --publish-transaction <id> --path <vault-relative.md> --expected-vault-root <dir> --expected-state-root <dir> --expected-helper-sha256 <hash> [--expected-current-sha256 <hash>] [--expected-source <canonical-url>] [--expected-local-only] --json
@@ -430,6 +435,21 @@ async function workerCommand(config, stateRoot, deps) {
             }).catch(() => {});
             return result;
           },
+          ...(config.tag_suggestions?.enabled === true ? {
+            approvals: {
+              path: suggestionPath(config),
+              run: async () => {
+                const result = await deps.applyTags({ config, stateRoot });
+                if (result.status === 'idle') return;
+                await deps.log(stateRoot, 'tags_approved', {
+                  status: result.status,
+                  path: result.applied.join(', ') || undefined,
+                  error: result.rejected.map(({ target, error }) => `${error}: ${target}`).join(', ') || undefined,
+                  transaction_id: result.transaction_id,
+                }).catch(() => {});
+              },
+            },
+          } : {}),
           onError: (error, relativePath) => void deps.log(stateRoot, 'worker_error', {
             path: relativePath,
             status: 'error',
@@ -510,6 +530,9 @@ export async function runCli(argv, {
     noteUpdate: runNoteUpdate,
     noteRepairFrontmatter: runNoteRepairFrontmatter,
     noteClassify: runNoteClassify,
+    suggestTags,
+    applyTags: applyApprovedTags,
+    fetchPublicInput: fetchVerifiedPublicInput,
     notePublish: runNotePublish,
     noteRequeue: runNoteRequeue,
     noteReviewRetry: runNoteReviewRetry,
@@ -1054,6 +1077,24 @@ export async function runCli(argv, {
           : await d.noteReviewRetry({ ...shared, expectedText });
       write(JSON.stringify(result, null, 2));
       return result.status === 'held' ? 1 : 0;
+    }
+    if (command === 'tags' && ['suggest', 'apply'].includes(subcommand)) {
+      const dryRun = rest.includes('--dry-run');
+      const [flag, relativePath, ...extra] = rest.filter((value) => value !== '--dry-run');
+      if (extra.length || (subcommand === 'apply' ? flag !== undefined || dryRun : flag !== '--path' || !relativePath)) return 2;
+      const config = await d.loadRuntime();
+      const stateRoot = d.stateRoot();
+      if (subcommand === 'apply') {
+        const result = await d.applyTags({ config, stateRoot });
+        write(JSON.stringify(result, null, 2));
+        return result.rejected.length ? 1 : 0;
+      }
+      const { data } = parseNote(await readFile(await resolveSafeVaultPath(config.vault_path, relativePath), 'utf8'));
+      assertTaggable(config, relativePath, data);
+      const publicEvidence = await d.fetchPublicInput(data.source, { token: config.github?.token, relaxed: data.source_access === 'relaxed' });
+      const result = await d.suggestTags({ config, stateRoot, relativePath, publicEvidence, dryRun });
+      write(JSON.stringify(result, null, 2));
+      return 0;
     }
     if (command === 'lock') {
       if (!['status', 'release'].includes(subcommand)) return 2;

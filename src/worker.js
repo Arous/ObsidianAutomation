@@ -131,6 +131,7 @@ export function createWorker({
   stability = waitForStable,
   stabilityMs = config.stability_seconds * 1_000,
   onError = () => {},
+  approvals = null,
   now,
 }) {
   const queue = [];
@@ -147,13 +148,15 @@ export function createWorker({
   let rechecking = 0;
   let interval;
   let closed = false;
+  let approving = false;
+  let approveAgain = false;
 
   function idleNow() {
-    return !active && queue.length === 0 && timers.size === 0 && settling.size === 0 && rechecking === 0;
+    return !active && !approving && queue.length === 0 && timers.size === 0 && settling.size === 0 && rechecking === 0;
   }
 
   function notifyIdle() {
-    if (active) return;
+    if (active || approving) return;
     for (const resolve of activeWaiters.splice(0)) resolve();
     if (!idleNow()) return;
     for (const resolve of idleWaiters.splice(0)) resolve();
@@ -230,6 +233,25 @@ export function createWorker({
       });
   }
 
+  // One run at a time; an edit during a run is picked up by the next one.
+  async function approve() {
+    if (closed || !approvals) return;
+    if (approving) { approveAgain = true; return; }
+    approving = true;
+    try {
+      await stability(path.join(config.vault_path, approvals.path), { intervalMs: stabilityMs, signal: controller.signal });
+      if (!closed) await approvals.run();
+    } catch (error) {
+      if (!isAborted(error) && error?.code !== 'ENOENT') onError(error, approvals.path);
+    } finally {
+      approving = false;
+      const again = approveAgain;
+      approveAgain = false;
+      if (again && !closed) void approve();
+      else notifyIdle();
+    }
+  }
+
   const api = {
     enqueue(relativePath) {
       if (closed || typeof relativePath !== 'string' || !relativePath.toLocaleLowerCase().endsWith('.md')) return;
@@ -258,6 +280,7 @@ export function createWorker({
             const base = path.posix.basename(posix);
             if (!base || base.startsWith('.') || !base.toLocaleLowerCase().endsWith('.md')) return;
             const relativePath = `${relativeDirectory}/${posix}`;
+            if (approvals && relativePath.normalize('NFC') === approvals.path.normalize('NFC')) return void approve();
             if (inFlight.has(relativePath)) {
               dirty.add(relativePath);
               return;
@@ -280,9 +303,13 @@ export function createWorker({
         }
       }
       if (closed) return api;
-      interval = setInterval(() => void api.scan().catch(onError), config.scan_interval_minutes * 60_000);
+      interval = setInterval(() => {
+        void api.scan().catch(onError);
+        void approve();
+      }, config.scan_interval_minutes * 60_000);
       interval.unref?.();
       await api.scan();
+      void approve();
       return api;
     },
 
@@ -307,7 +334,7 @@ export function createWorker({
       queue.length = 0;
       queued.clear();
       notifyIdle();
-      if (active) await new Promise((resolve) => activeWaiters.push(resolve));
+      if (active || approving) await new Promise((resolve) => activeWaiters.push(resolve));
     },
   };
   return api;
