@@ -32,9 +32,10 @@ async function locate(config, target) {
 }
 
 function addTags(text, tags, maxBytes) {
-  const current = [parseNote(text).data.tags ?? []].flat().flatMap((tag) => (typeof tag === 'string' ? tag.split(/[,\s]+/u) : [String(tag)])).filter(Boolean);
+  const { tags: existing } = parseNote(text).data;
+  const current = typeof existing === 'string' ? existing.split(/[,\s]+/u).filter(Boolean) : [existing ?? []].flat();
+  if (tags.every((tag) => current.includes(tag))) return text;
   const merged = [...new Set([...current.filter((tag) => COMPARISON.test(tag)), ...tags, ...current])];
-  if (merged.length === current.length) return text;
   const next = updateFrontmatter(text, { tags: merged });
   if (Buffer.byteLength(next) > maxBytes) throw fail('note_too_large');
   return next;

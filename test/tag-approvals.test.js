@@ -45,6 +45,21 @@ test('removed tag lines are not applied and a hand-written tag is', async (t) =>
   assert.deepEqual(await s.tags('00 수집함/메모리.md'), ['비교/검색', '비교/메모리', '생태계/codex', '기존']);
 });
 
+test('existing tags keep their spelling in every form Obsidian accepts', async (t) => {
+  const cases = [
+    ['tags: [기존, 기존, 비교/검색]', ['비교/검색', '비교/메모리', '기존']],
+    ['tags: [machine learning, 2026]', ['비교/메모리', 'machine learning', 2026]],
+    ['tags: 기존, 둘째', ['비교/메모리', '기존', '둘째']],
+    ['tags:', ['비교/메모리']],
+    ['', ['비교/메모리']],
+  ];
+  for (const [line, wanted] of cases) {
+    const s = await fixture(t, item('00 수집함/메모리', { tags: ['비교/메모리'] }), { '00 수집함/메모리.md': `---\ntitle: 메모리\n${line}\n---\n본문\n` });
+    await applyApprovedTags(s);
+    assert.deepEqual(await s.tags('00 수집함/메모리.md'), wanted, line);
+  }
+});
+
 test('a moved note is found by its unique name; an ambiguous name is refused', async (t) => {
   const s = await fixture(t, item('00 수집함/메모리'));
   await rename(path.join(s.root, '00 수집함/메모리.md'), path.join(s.root, '10 노트/주제/메모리.md'));
