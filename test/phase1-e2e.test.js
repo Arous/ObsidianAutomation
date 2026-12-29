@@ -76,7 +76,7 @@ test('isolated CLI local notes, manual classification, and one-shot worker', asy
   assert.equal(JSON.parse(output.at(-1)).processed.length, 2);
 });
 
-test('worker once classifies queued public input in place without summary or link audit', async (t) => {
+test('worker once classifies queued public input in place with only the headline the note states', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'phase1-auto-'));
   t.after(() => rm(root, { recursive: true, force: true }));
   const vault = path.join(root, 'vault');
@@ -84,7 +84,8 @@ test('worker once classifies queued public input in place without summary or lin
   for (const dir of ['00 수집함', '10 노트', '90 검토']) await mkdir(path.join(vault, dir), { recursive: true });
   const relativePath = '00 수집함/public.md';
   const source = 'https://github.com/example/project';
-  const text = `---\nsource: ${source}\ncustom: retained\n---\n# Original\n`;
+  const body = '# Original\n\n> [!abstract] 한눈에 보기\n> **핵심:** 노트가 직접 적어 둔 한 문장을 그대로 옮겨 온다.\n';
+  const text = `---\nsource: ${source}\ncustom: retained\n---\n${body}`;
   const config = { ...defaultConfig({ home: root }), vault_path: vault, activation_approved_at: 'yes' };
   await writeFile(path.join(vault, relativePath), text);
   await queuePublicInput({ config, stateRoot, relativePath, source, text });
@@ -99,19 +100,23 @@ test('worker once classifies queued public input in place without summary or lin
     deps: {
       loadRuntime: async () => config,
       scan: scanPaths,
-      process: (args) => processNote({ ...args, complete: async () => ({ value: {
-        primary_topic: '개발 워크플로', secondary_topics: [], summary: 'generated', resource_form: null, taxonomy_version: 'subject-v2',
-      } }), snapshotLinks: async () => assert.fail('unexpected link audit') }),
+      process: (args) => processNote({ ...args, complete: async (request) => {
+        assert.equal(JSON.stringify(request).includes('노트가 직접 적어 둔'), false);
+        return { value: {
+          primary_topic: '개발 워크플로', secondary_topics: [], summary: 'generated', resource_form: null, taxonomy_version: 'subject-v2',
+        } };
+      }, snapshotLinks: async () => assert.fail('unexpected link audit') }),
       log: async () => {},
     },
   });
   assert.equal(result, 0);
   assert.equal(JSON.parse(output[0]).processed[0].status, 'classified');
   const note = parseNote(await readFile(path.join(vault, relativePath), 'utf8'));
-  assert.equal(note.body, '# Original\n');
+  assert.equal(note.body, body);
   assert.equal(note.data.custom, 'retained');
   assert.equal(note.data.primary_topic, '개발 워크플로');
-  assert.equal(Object.hasOwn(note.data, 'summary'), false);
+  assert.equal(note.data.title, 'Original');
+  assert.equal(note.data.summary, '노트가 직접 적어 둔 한 문장을 그대로 옮겨 온다.');
 });
 
 test('canonical source variants block duplicate publishes', async (t) => {

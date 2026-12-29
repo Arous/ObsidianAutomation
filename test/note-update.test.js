@@ -171,6 +171,24 @@ test('classify accepts local LORE concepts and keeps path protections', async (t
   await assert.rejects(runNoteClassify({ ...options, relativePath: 'LORE/link/기술.md' }), { code: 'symlink_not_supported' });
 });
 
+test('classify adds the headline a local-only note states and keeps an existing one', async (t) => {
+  const space = await workspace(t);
+  const body = '# 설계 메모\n\n> [!abstract] 한눈에 보기\n> **핵심:** 노트가 직접 적어 둔 한 문장을 그대로 옮겨 온다.\n';
+  const options = { config: space.config, stateRoot: space.stateRoot, apply: space.apply, primaryTopic: '개발 워크플로' };
+  const classify = async (relativePath, extra) => {
+    await space.write(relativePath, `---\nlocal_only: true\n${extra}---\n${body}`);
+    await runNoteClassify({ ...options, relativePath });
+    const note = parseNote(await readFile(space.file(relativePath), 'utf8'));
+    assert.equal(note.body, body);
+    return note.data;
+  };
+  const added = await classify('00 수집함/메모.md', '');
+  assert.equal(added.title, '설계 메모');
+  assert.equal(added.summary, '노트가 직접 적어 둔 한 문장을 그대로 옮겨 온다.');
+  const kept = await classify('00 수집함/작성자.md', 'title: 작성자 제목\nsummary: 작성자 요약\n');
+  assert.deepEqual([kept.title, kept.summary], ['작성자 제목', '작성자 요약']);
+});
+
 test('update writes the whole replacement when the source matches exactly one note', async (t) => {
   const space = await workspace(t);
   const original = noteText();

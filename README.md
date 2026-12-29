@@ -1,6 +1,6 @@
 # Obsidian AI 자동 분류 v1
 
-`subject-v2` 자동 분류는 노트를 이동하지 않고 현재 위치의 주제 필드만 갱신합니다.
+`subject-v2` 자동 분류는 노트를 이동하지 않고 현재 위치의 주제 필드를 갱신하며, 비어 있는 `title`·`summary`를 노트 본문에서 옮겨 채웁니다.
 
 ### 주제 전환 준비 계약
 
@@ -85,7 +85,7 @@ lock release [--vault <path>] (--owner-token <uuid> | --owner-none) --confirm-pr
 - 익명 공개 응답과 경로 공개는 발행자의 실수로 공개된 내용이 없다는 보장이 아닙니다. CSS/스크립트와 description이 함께 없는 경우, 미등재 경로, 쿼리가 필요한 페이지, IPv6 전용 사이트 등은 보류될 수 있습니다. 로컬 본문·제목·요약·태그·연관 이름은 모델에 보내지 않습니다.
 - 공개 분류 prompt에는 관련 노트 후보 색인을 넣지 않습니다. 본문 hash가 같더라도 frontmatter 변경은 후보의 전체 파일 SHA로 감지하며, 보호 경로·잠금·local-only 변경을 공개 전송 근거로 취급하지 않습니다.
 - `approved_guarded_note`의 인가 범위는 기존 safe-input 발췌와 별도로 확인된 공개 근거뿐입니다. 현재 자동 경로는 기존 safe-input 발췌를 재전송하지 않으며, 해당 발췌에 대한 별도 실행 계약이 없는 기존 노트는 보류합니다. source SHA는 stale 검사용입니다.
-- 신규 공개 후보는 모델 응답을 검증한 후 vault 잠금과 원본 검사를 거쳐 기존 위치의 네 주제 필드만 갱신합니다. 기존 재분류는 별도 승인 manifest의 결정만 모델 재호출 없이 적용합니다.
+- 신규 공개 후보는 모델 응답을 검증한 후 vault 잠금과 원본 검사를 거쳐 기존 위치의 네 주제 필드를 갱신합니다. `title`이나 `summary`가 없으면 본문의 첫 제목과 요약 상자(`[!abstract]`)의 핵심 문장을 로컬에서 그대로 옮기며, 근거가 없으면 비워 둡니다. 모델이 만든 요약은 저장하지 않습니다. 기존 재분류는 별도 승인 manifest의 결정만 모델 재호출 없이 적용합니다.
 - 대표 주제 하나와 연관 주제 배열을 사용합니다. 연관 주제 0~2개는 권고이며 상한이 아닙니다. 불확실한 자료형태는 `null`입니다. `classification_locked`, `local_only`, 별도 scope는 보호합니다.
 
 ## 주제 체계
@@ -158,7 +158,7 @@ note review-retry --path "90 검토/기술.md" --source https://example.com/tech
 - 게시·갱신 결과의 `classification_input`은 `queued`, `held`, `queue_failed` 중 하나입니다. `queued`는 공개 근거 검증 전의 후보 상태일 뿐 분류 완료가 아닙니다. 기존 수동 주제 필드가 있는 노트는 자동 덮어쓰지 않습니다.
 - `review-retry`는 적격성 및 기대 바이트를 확인한 뒤 `held`와 `review_retry_not_authorized`를 반환합니다. `classification_status`나 retry 횟수를 변경하지 않으며 기존 개인 본문을 공개 입력으로 승격하지 않습니다.
 - `repair-frontmatter`는 기존 갱신이 거부하는 잘못된 YAML의 제한적 복구 경로입니다. 사용법과 거부 조건은 아래 **YAML frontmatter 복구**를 참고하세요.
-- `--local-only` 게시와 갱신에는 `local_only: true`가 필요하며 공개 입력 후보를 생성하지 않습니다. `--local-only` 게시는 frontmatter `source`를 `source_local_only_conflict`로 거부합니다. 게시 경로는 수집함 또는 `LORE/`, 갱신 경로는 관리 폴더 또는 `LORE/`입니다. config에 `local_only_author_frontmatter: true`를 opt-in으로 설정하면 `--local-only` 게시·갱신에 한해 작성자 소유 frontmatter(`title`, `updated`, `tags`, 사용자 필드 등)의 사전 입력과 변경·추가·삭제를 허용합니다(`local_only: true`, `source`·`created` 불변, `diagrams`/임베드·BOM·크기 보호와 비-local-only 예약 필드 차단은 유지). `note classify`는 관리 폴더와 `LORE/`를 대상으로 하며 잠긴 노트를 거부하고 taxonomy에 맞는 주제 필드만 변경합니다. `--local-only` 게시·갱신은 대상 경로가 속한 설정 루트 아래를 재귀 검사해 다른 경로(동일 inode 하드링크 포함)의 완전히 동일한 원시 바이트가 있으면 잠금 안에서 `duplicate_content`로 중단합니다(다른 경로·본문·해시 비노출, 의미상 유사 중복은 탐지하지 않음). `note publish --local-only --expected-sha256 <hash>`는 replacement UTF-8 바이트의 SHA-256을 활성화 전과 잠금 안 검증 단계에서 대조하고 불일치를 `expected_sha256_mismatch`로 거부합니다. `--expected-config-sha256 <hash>`와 `--expected-vault-root <dir>`는 `config.json`의 원시 바이트 SHA-256 및 정규 `vault_path`를 활성화 전과 잠금 안에서 재검증하고 불일치를 `config_mismatch`로 거부합니다. `note evidence --expected-local-only`는 journal의 `metadata.publish_mode: "local_only"`와 같은 스냅샷 바이트의 `local_only: true`·`source` 부재를 검증합니다.
+- `--local-only` 게시와 갱신에는 `local_only: true`가 필요하며 공개 입력 후보를 생성하지 않습니다. `--local-only` 게시는 frontmatter `source`를 `source_local_only_conflict`로 거부합니다. 게시 경로는 수집함 또는 `LORE/`, 갱신 경로는 관리 폴더 또는 `LORE/`입니다. config에 `local_only_author_frontmatter: true`를 opt-in으로 설정하면 `--local-only` 게시·갱신에 한해 작성자 소유 frontmatter(`title`, `updated`, `tags`, 사용자 필드 등)의 사전 입력과 변경·추가·삭제를 허용합니다(`local_only: true`, `source`·`created` 불변, `diagrams`/임베드·BOM·크기 보호와 비-local-only 예약 필드 차단은 유지). `note classify`는 관리 폴더와 `LORE/`를 대상으로 하며 잠긴 노트를 거부하고 taxonomy에 맞는 주제 필드와 비어 있는 `title`·`summary`만 변경합니다. `--local-only` 게시·갱신은 대상 경로가 속한 설정 루트 아래를 재귀 검사해 다른 경로(동일 inode 하드링크 포함)의 완전히 동일한 원시 바이트가 있으면 잠금 안에서 `duplicate_content`로 중단합니다(다른 경로·본문·해시 비노출, 의미상 유사 중복은 탐지하지 않음). `note publish --local-only --expected-sha256 <hash>`는 replacement UTF-8 바이트의 SHA-256을 활성화 전과 잠금 안 검증 단계에서 대조하고 불일치를 `expected_sha256_mismatch`로 거부합니다. `--expected-config-sha256 <hash>`와 `--expected-vault-root <dir>`는 `config.json`의 원시 바이트 SHA-256 및 정규 `vault_path`를 활성화 전과 잠금 안에서 재검증하고 불일치를 `config_mismatch`로 거부합니다. `note evidence --expected-local-only`는 journal의 `metadata.publish_mode: "local_only"`와 같은 스냅샷 바이트의 `local_only: true`·`source` 부재를 검증합니다.
 - 실패 코드에는 `stale_transaction`, `source_missing`, `source_ambiguous`, `source_moved`, `source_unverifiable`, `duplicate_source`, `destination_exists`, `duplicate_content`, `duplicate_scan_unreadable`, `duplicate_scan_unsafe`, `expected_sha256_mismatch`, `invalid_expected_sha256`, `config_mismatch`, `invalid_expected_config_sha256`, `invalid_expected_vault_root`, `source_local_only_conflict`, `local_only_mismatch`, `automation_field_removed|changed|added`, `attachment_removed`, `attachment_unverifiable`, `bom_mismatch`, `retry_not_eligible`, `invalid_path`, `symlink_not_supported`, `lock_busy`, `lock_guard_busy`, `unprotected_writer`가 있습니다. 기존 노트의 BOM과 준비한 파일의 BOM이 다르면 갱신을 거부합니다.
 
 출처 검색은 관리 폴더 안의 심볼릭 링크를 따라가지 않고 작업을 중단합니다. YAML이 잘못된 노트는 단순한 한 줄짜리 최상위 속성에서 출처를 확실히 읽을 수 있을 때만 검색에 포함합니다. 복잡하거나 모호한 frontmatter는 `source_unverifiable`로 중단합니다. 기존 파일명은 검색할 수 있지만, 변경 대상 경로는 `resolveSafeVaultPath`의 제한을 통과해야 합니다.
