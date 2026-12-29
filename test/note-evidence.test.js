@@ -341,15 +341,58 @@ test('removing a historical competing branch cannot make the observed history co
   assert.equal(result.reason, 'incomplete_history');
 });
 
-test('malformed unrelated journals and chains over eight links fail closed', async (t) => {
+test('malformed unrelated journals fail closed', async (t) => {
   const f = await fixture(t);
   await f.apply('1', 'saved');
+  await writeFile(path.join(f.state, 'transactions', 'unrelated.json'), '{');
+  assert.equal((await f.invoke()).value.reason, 'evidence_unavailable');
+});
+
+test('chains up to 64 links are observed and longer ones fail closed', async (t) => {
+  const f = await fixture(t);
+  const ids = [await f.apply('1', 'saved')];
+  for (let n = 2; n <= 64; n += 1) ids.push(await f.apply(String(n), String(n - 1)));
+  const { value } = await f.invoke();
+  assert.equal(value.relation, 'observed_transition');
+  assert.deepEqual(value.transactionIds, ids);
+  await f.apply('65', '64');
+  assert.equal((await f.invoke()).value.reason, 'broken_chain');
+});
+
+test('a state store with thousands of journals is read within the deadline', async (t) => {
+  const f = await fixture(t);
+  const id = await f.apply('next', 'saved');
+  const journal = JSON.parse(await readFile(f.journal, 'utf8'));
+  const directory = path.join(f.state, 'transactions');
+  for (let start = 0; start < 5000; start += 250) {
+    await Promise.all(Array.from({ length: 250 }, (_, offset) => {
+      const unrelated = `unrelated-${start + offset}`;
+      return writeFile(path.join(directory, `${unrelated}.json`), JSON.stringify({ ...journal, id: unrelated, entries: [{ ...journal.entries[0], path: `inbox/${unrelated}.md` }] }));
+    }));
+  }
+  const { value } = await f.invoke();
+  assert.equal(value.relation, 'observed_transition');
+  assert.deepEqual(value.transactionIds, [id]);
+});
+
+test('unrelated journals that are not bounded regular files fail closed', async (t) => {
+  const f = await fixture(t);
+  await f.apply('next', 'saved');
   const unrelated = path.join(f.state, 'transactions', 'unrelated.json');
-  await writeFile(unrelated, '{');
+  await symlink(f.journal, unrelated);
+  assert.equal((await f.invoke()).value.reason, 'unsafe_path');
+  await rm(unrelated);
+  await mkdir(unrelated);
+  assert.equal((await f.invoke()).value.reason, 'evidence_unavailable');
+  await rm(unrelated, { recursive: true });
+  assert.equal(spawnSync('mkfifo', [unrelated]).status, 0);
   assert.equal((await f.invoke()).value.reason, 'evidence_unavailable');
   await rm(unrelated);
-  for (let n = 2; n <= 9; n += 1) await f.apply(String(n), String(n - 1));
-  assert.equal((await f.invoke()).value.reason, 'broken_chain');
+  await writeFile(unrelated, '');
+  await truncate(unrelated, 1024 * 1024 + 1);
+  assert.equal((await f.invoke()).value.reason, 'evidence_unavailable');
+  await rm(unrelated);
+  assert.equal((await f.invoke()).value.relation, 'observed_transition');
 });
 
 test('stale expected revision and mismatched canonical roots fail closed', async (t) => {

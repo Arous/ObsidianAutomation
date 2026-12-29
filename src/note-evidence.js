@@ -11,6 +11,10 @@ import { validateFolderPath } from './paths.js';
 
 const hashPattern = /^[a-f0-9]{64}$/u;
 const idPattern = /^[a-z0-9-]{1,160}$/iu;
+const MAX_CHAIN_LINKS = 64;
+const JOURNAL_LIMIT = 1024 * 1024;
+const JOURNALS_LIMIT = 32 * 1024 * 1024;
+const LISTING_LIMIT = 4 * 1024 * 1024;
 const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
 const validHash = (value) => typeof value === 'string' && hashPattern.test(value);
 function validExpectedSource(value) {
@@ -64,7 +68,7 @@ async function nativeRead(root, operation, relative, limit) {
   await verifyHelper(root.helperHash);
   const child = spawnSync(helperPath, [operation, relative, String(limit)], {
     stdio: ['ignore', 'pipe', 'pipe', root.handle.fd],
-    maxBuffer: operation === 'read' ? limit + 1 : 2 * 1024 * 1024,
+    maxBuffer: { read: limit + 1, list: LISTING_LIMIT, scan: JOURNALS_LIMIT + LISTING_LIMIT }[operation],
     timeout: Math.max(1, Math.min(5000, root.deadline - Date.now())),
     env: {},
   });
@@ -129,20 +133,44 @@ async function snapshot(root, relative, limit) {
   return bytes;
 }
 
+// Frames are `name NUL size NUL bytes`. One launch reads every journal; a launch per journal cannot meet the deadline.
+function parseScan(output) {
+  const journals = new Map();
+  let offset = 0;
+  const field = () => {
+    const end = output.indexOf(0, offset);
+    if (end < 0) throw failure('evidence_unavailable');
+    const text = output.toString('utf8', offset, end);
+    offset = end + 1;
+    return text;
+  };
+  while (offset < output.length) {
+    const name = field();
+    const size = Number(field());
+    if (!Number.isSafeInteger(size) || size < 0 || offset + size > output.length || journals.has(name)) throw failure('evidence_unavailable');
+    journals.set(name, output.subarray(offset, offset + size));
+    offset += size;
+  }
+  return journals;
+}
+
 async function scanJournals(stateRoot, relativePath, publishTransaction) {
   await verifyRoot(stateRoot);
-  const listing = await nativeRead(stateRoot, 'list', 'transactions', 2 * 1024 * 1024);
+  const listing = await nativeRead(stateRoot, 'list', 'transactions', LISTING_LIMIT);
   if (listing.length && listing.at(-1) !== 0) throw failure('evidence_unavailable');
   const names = listing.toString('utf8').split('\0').filter((name) => name.endsWith('.json'));
   if (names.some((name) => !idPattern.test(name.slice(0, -5)))) throw failure('evidence_unavailable');
   names.sort();
+  const journals = parseScan(await nativeRead(stateRoot, 'scan', 'transactions', JOURNAL_LIMIT));
+  if (journals.size !== names.length) throw failure('stale_snapshot');
   const edges = [];
   const fingerprint = createHash('sha256');
   let total = 0;
   for (const name of names) {
-    const bytes = await snapshot(stateRoot, `transactions/${name}`, 1024 * 1024);
+    const bytes = journals.get(name);
+    if (!bytes) throw failure('stale_snapshot');
     total += bytes.length;
-    if (total > 32 * 1024 * 1024) throw failure('evidence_unavailable');
+    if (total > JOURNALS_LIMIT) throw failure('evidence_unavailable');
     fingerprint.update(name).update('\\0').update(digest(bytes));
     let journal;
     try { journal = JSON.parse(bytes.toString('utf8')); } catch { throw failure('evidence_unavailable'); }
@@ -157,7 +185,7 @@ async function scanJournals(stateRoot, relativePath, publishTransaction) {
     if (entry.before_exists !== true || entry.after_exists !== true || !validHash(entry.before_hash) || !validHash(entry.after_hash)) throw failure('broken_chain');
     edges.push({ id: journal.id, before: entry.before_hash, after: entry.after_hash });
   }
-  const after = await nativeRead(stateRoot, 'list', 'transactions', 2 * 1024 * 1024);
+  const after = await nativeRead(stateRoot, 'list', 'transactions', LISTING_LIMIT);
   if (!listing.equals(after)) throw failure('stale_snapshot');
   await verifyRoot(stateRoot);
   return { edges, fingerprint: fingerprint.digest('hex') };
@@ -173,7 +201,7 @@ async function observeTransition({ stateRoot, relativePath, publishTransaction, 
   while (revision !== currentHash) {
     const next = first.edges.filter((edge) => edge.before === revision);
     if (!next.length) throw failure('missing_chain');
-    if (next.length !== 1 || ids.length >= 8 || visited.has(next[0].after)) throw failure('broken_chain');
+    if (next.length !== 1 || ids.length >= MAX_CHAIN_LINKS || visited.has(next[0].after)) throw failure('broken_chain');
     const edge = next[0];
     let backup;
     try { backup = await snapshot(stateRoot, `backups/${edge.id}/${relativePath}`, 16 * 1024 * 1024); }
