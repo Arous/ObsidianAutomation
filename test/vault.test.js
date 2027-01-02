@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { access, mkdir, mkdtemp, readFile, rename, rm, stat, utimes, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
@@ -384,4 +385,87 @@ test('buildSubjectBases does not emit YAML line wraps for long Korean/English su
   ]);
   assert.equal(parsed.formulas.role, `if(primary_topic == ${JSON.stringify(longSubjectName)}, "대표", "연관")`);
   assert.equal(parsed.views[0].name, longSubjectName);
+});
+
+test('moveWithObsidian passes SIGKILL timeout signal on running and cold-start paths', async () => {
+  const callsRunning = [];
+  await vault.moveWithObsidian({
+    vaultName: 'dev',
+    from: '00 수집함/a.md',
+    to: '10 노트/a.md',
+    appRunning: async () => true,
+    run: async (cmd, args, opts) => { callsRunning.push({ cmd, args, opts }); return { stdout: '' }; },
+  });
+  assert.deepEqual(callsRunning, [{
+    cmd: 'obsidian',
+    args: ['vault=dev', 'move', 'path=00 수집함/a.md', 'to=10 노트/a.md'],
+    opts: { timeout: 30_000, killSignal: 'SIGKILL' },
+  }]);
+
+  const callsCold = [];
+  await vault.moveWithObsidian({
+    vaultName: 'dev',
+    from: '00 수집함/a.md',
+    to: '10 노트/a.md',
+    appRunning: async () => false,
+    delay: async () => {},
+    run: async (cmd, args, opts) => {
+      callsCold.push({ cmd, args, opts });
+      if (cmd === 'obsidian' && callsCold.length === 2) throw new Error('not ready yet');
+      return { stdout: '' };
+    },
+  });
+  assert.equal(callsCold.length, 3);
+  assert.deepEqual(callsCold[0].opts, { timeout: 10_000, killSignal: 'SIGKILL' });
+  assert.deepEqual(callsCold[1].opts, { timeout: 30_000, killSignal: 'SIGKILL' });
+  assert.deepEqual(callsCold[2].opts, { timeout: 30_000, killSignal: 'SIGKILL' });
+});
+
+test('deferMoveVerification waits for async rename completion and still fails closed after 120 checks', async () => {
+  const root = await tempVault();
+  const stateRoot = path.join(root, '.state');
+  const source = '00 수집함/async.md';
+  const destination = '10 노트/async.md';
+  await writeFile(path.join(root, source), 'before');
+  let waits = 0;
+  const txId = await vault.applyTransaction({
+    vaultRoot: root,
+    stateRoot,
+    writes: new Map([[source, 'after']]),
+    move: { from: source, to: destination },
+    subjectMove: true,
+    deferMoveVerification: true,
+    rollbackOnFailure: false,
+    moveFile: async () => {},
+    moveVerifyDelay: async (ms) => {
+      assert.equal(ms, 500);
+      waits += 1;
+      if (waits === 3) await rename(path.join(root, source), path.join(root, destination));
+    },
+    postApply: async () => createHash('sha256').update('after').digest('hex'),
+  });
+  assert.equal(waits, 3);
+  assert.equal((await vault.listTransactions(stateRoot)).find((item) => item.id === txId).status, 'committed');
+
+  const stuckSource = '00 수집함/stuck.md';
+  const stuckDest = '10 노트/stuck.md';
+  await writeFile(path.join(root, stuckSource), 'before');
+  let stuckWaits = 0;
+  await assert.rejects(vault.applyTransaction({
+    vaultRoot: root,
+    stateRoot,
+    writes: new Map([[stuckSource, 'after']]),
+    move: { from: stuckSource, to: stuckDest },
+    subjectMove: true,
+    deferMoveVerification: true,
+    rollbackOnFailure: false,
+    moveFile: async () => {},
+    moveVerifyDelay: async (ms) => {
+      assert.equal(ms, 500);
+      stuckWaits += 1;
+    },
+    postApply: async () => assert.fail('postApply must not run when move never completed'),
+  }), { code: 'move_verification_failed' });
+  assert.equal(stuckWaits, 119);
+  assert.equal(await readFile(path.join(root, stuckSource), 'utf8'), 'after');
 });
