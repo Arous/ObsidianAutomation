@@ -363,11 +363,26 @@ export function createLinkInspector({ config, stateRoot, capture = captureLinkSn
     // destination (with the source removed on moves) instead, and keep polling after an
     // unexpected stable snapshot so async link rewrites have time to finish before returning
     // the last stable snapshot for conflict reporting.
+    const RETRYABLE_SETTLE_CODES = new Set(['link_cache_unavailable', 'link_cache_incomplete']);
     const settle = async () => {
       let previous = null;
       let lastStable = null;
+      let lastTransientError = null;
       for (let i = 0; i < 60; i++) {
-        const current = await capture({ vaultName: config.vault_name });
+        let current;
+        try {
+          current = await capture({ vaultName: config.vault_name });
+          lastTransientError = null;
+        } catch (error) {
+          if (RETRYABLE_SETTLE_CODES.has(error?.code)) {
+            previous = null;
+            lastStable = null;
+            lastTransientError = error;
+            await wait(150);
+            continue;
+          }
+          throw error;
+        }
         const hasDestination = current.some((row) => row.source === to);
         const stillHasSource = from !== to && current.some((row) => row.source === from);
         if (!hasDestination || stillHasSource) { previous = null; lastStable = null; await wait(150); continue; }
@@ -380,6 +395,7 @@ export function createLinkInspector({ config, stateRoot, capture = captureLinkSn
         await wait(150);
       }
       if (lastStable) return lastStable;
+      if (lastTransientError) throw lastTransientError;
       throw fail('link_cache_not_resolved');
     };
     let current;

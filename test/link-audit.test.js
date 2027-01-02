@@ -511,3 +511,107 @@ test('settle flap clears lastStable and throws link_cache_not_resolved if cache 
   await assert.rejects(inspect({ phase: 'postmove', from, to, entry }), { code: 'link_cache_not_resolved' });
   assert.equal(polls, 60);
 });
+
+test('settle retries transient link_cache_unavailable and link_cache_incomplete until resolved', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'link-settle-retry-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const original = '# 참조\n[[이전/a|보기]]\n';
+  const rewritten = '# 참조\n[[이후/a|보기]]\n';
+  for (const name of [from, source]) await mkdir(path.dirname(path.join(root, name)), { recursive: true });
+  await writeFile(path.join(root, from), '# 원본\n');
+  await writeFile(path.join(root, source), original);
+  const hash = createHash('sha256').update(original).digest('hex');
+  let polls = 0;
+  let postmove = false;
+  const capture = async () => {
+    if (!postmove) return before;
+    polls += 1;
+    if (polls === 1) throw Object.assign(new Error('link_cache_unavailable'), { code: 'link_cache_unavailable' });
+    if (polls === 2) throw Object.assign(new Error('link_cache_incomplete'), { code: 'link_cache_incomplete' });
+    if (polls === 3) return [row(to), row(source, [ref(null)])];
+    return after;
+  };
+  const inspect = createLinkInspector({
+    config: { vault_path: root, vault_name: 'fixture', paths: { notes: '10 노트', review: '90 검토' }, local_only_folders: [] },
+    stateRoot: path.join(root, 'state'),
+    capture,
+    canvas: async () => [],
+    fence,
+    wait: async () => {},
+  });
+  const entry = { id: 'settle-retry', link_snapshot_sha256: linkSnapshotHash(before), authorized_backlinks: [{ path: source, scope: 'managed', locked: false, local_only: false, sha256: hash }] };
+  assert.equal((await inspect({ phase: 'preflight', from, to, entry })).blocked, false);
+  await mkdir(path.dirname(path.join(root, to)), { recursive: true });
+  await rename(path.join(root, from), path.join(root, to));
+  await writeFile(path.join(root, source), rewritten);
+  postmove = true;
+  const result = await inspect({ phase: 'postmove', from, to, entry });
+  assert.equal(polls, 5);
+  assert.equal(result.identity_mismatches, 0);
+  assert.equal(result.unapproved_changes, 0);
+  assert.equal((await attemptJournal(root, 'settle-retry')).status, 'verified');
+});
+
+test('persistent link_cache_unavailable exhausts retries, closes fence, and retains preflight journal', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'link-settle-persist-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.dirname(path.join(root, from)), { recursive: true });
+  await writeFile(path.join(root, from), '# 원본\n');
+  const snapshot = [row(from)];
+  let polls = 0;
+  let postmove = false;
+  let closed = false;
+  const trackedFence = { install: async () => {}, arm: async () => {}, ready: async () => true, close: async () => { closed = true; } };
+  const capture = async () => {
+    if (!postmove) return snapshot;
+    polls += 1;
+    throw Object.assign(new Error('link_cache_unavailable'), { code: 'link_cache_unavailable' });
+  };
+  const inspect = createLinkInspector({
+    config: { vault_path: root, vault_name: 'fixture', paths: { notes: '10 노트', review: '90 검토' }, local_only_folders: [] },
+    stateRoot: path.join(root, 'state'),
+    capture,
+    canvas: async () => [],
+    fence: trackedFence,
+    wait: async () => {},
+  });
+  const entry = { id: 'settle-persist', link_snapshot_sha256: linkSnapshotHash(snapshot), authorized_backlinks: [] };
+  assert.equal((await inspect({ phase: 'preflight', from, to, entry })).blocked, false);
+  postmove = true;
+  await assert.rejects(inspect({ phase: 'postmove', from, to, entry }), { code: 'link_cache_unavailable' });
+  assert.equal(polls, 60);
+  assert.equal(closed, true);
+  assert.equal((await attemptJournal(root, 'settle-persist')).status, 'preflight');
+});
+
+test('non-retryable link_cache_ambiguous fails immediately on poll 1 without retrying', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'link-settle-ambig-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  await mkdir(path.dirname(path.join(root, from)), { recursive: true });
+  await writeFile(path.join(root, from), '# 원본\n');
+  const snapshot = [row(from)];
+  let polls = 0;
+  let postmove = false;
+  let closed = false;
+  const trackedFence = { install: async () => {}, arm: async () => {}, ready: async () => true, close: async () => { closed = true; } };
+  const capture = async () => {
+    if (!postmove) return snapshot;
+    polls += 1;
+    throw Object.assign(new Error('link_cache_ambiguous'), { code: 'link_cache_ambiguous' });
+  };
+  const inspect = createLinkInspector({
+    config: { vault_path: root, vault_name: 'fixture', paths: { notes: '10 노트', review: '90 검토' }, local_only_folders: [] },
+    stateRoot: path.join(root, 'state'),
+    capture,
+    canvas: async () => [],
+    fence: trackedFence,
+    wait: async () => {},
+  });
+  const entry = { id: 'settle-ambig', link_snapshot_sha256: linkSnapshotHash(snapshot), authorized_backlinks: [] };
+  assert.equal((await inspect({ phase: 'preflight', from, to, entry })).blocked, false);
+  postmove = true;
+  await assert.rejects(inspect({ phase: 'postmove', from, to, entry }), { code: 'link_cache_ambiguous' });
+  assert.equal(polls, 1);
+  assert.equal(closed, true);
+  assert.equal((await attemptJournal(root, 'settle-ambig')).status, 'preflight');
+});
