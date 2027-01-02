@@ -339,7 +339,7 @@ test('permanently unresolved backlink exhausts settle retries and records a conf
   await rename(path.join(root, from), path.join(root, to));
   postmove = true;
   const result = await inspect({ phase: 'postmove', from, to, entry });
-  assert.equal(polls, 60);
+  assert.equal(polls, 40);
   assert.equal(result.identity_mismatches, 1);
   assert.equal(result.unapproved_changes, 1);
   assert.equal((await attemptJournal(root, 'perm-broken')).status, 'conflict');
@@ -509,7 +509,45 @@ test('settle flap clears lastStable and throws link_cache_not_resolved if cache 
   await rename(path.join(root, from), path.join(root, to));
   postmove = true;
   await assert.rejects(inspect({ phase: 'postmove', from, to, entry }), { code: 'link_cache_not_resolved' });
-  assert.equal(polls, 60);
+  assert.equal(polls, 40);
+});
+
+test('settle uses progressive backoff while unresolved and 250ms confirmation once matched', async (t) => {
+  const root = await mkdtemp(path.join(tmpdir(), 'link-settle-backoff-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const original = '# 참조\n[[이전/a|보기]]\n';
+  const rewritten = '# 참조\n[[이후/a|보기]]\n';
+  for (const name of [from, source]) await mkdir(path.dirname(path.join(root, name)), { recursive: true });
+  await writeFile(path.join(root, from), '# 원본\n');
+  await writeFile(path.join(root, source), original);
+  const hash = createHash('sha256').update(original).digest('hex');
+  const delays = [];
+  let polls = 0;
+  let postmove = false;
+  const capture = async () => {
+    if (!postmove) return before;
+    polls += 1;
+    if (polls <= 7) return [row(to), row(source, [ref(null)])];
+    return after;
+  };
+  const inspect = createLinkInspector({
+    config: { vault_path: root, vault_name: 'fixture', paths: { notes: '10 노트', review: '90 검토' }, local_only_folders: [] },
+    stateRoot: path.join(root, 'state'),
+    capture,
+    canvas: async () => [],
+    fence,
+    wait: async (ms) => { delays.push(ms); },
+  });
+  const entry = { id: 'settle-backoff', link_snapshot_sha256: linkSnapshotHash(before), authorized_backlinks: [{ path: source, scope: 'managed', locked: false, local_only: false, sha256: hash }] };
+  assert.equal((await inspect({ phase: 'preflight', from, to, entry })).blocked, false);
+  await mkdir(path.dirname(path.join(root, to)), { recursive: true });
+  await rename(path.join(root, from), path.join(root, to));
+  await writeFile(path.join(root, source), rewritten);
+  postmove = true;
+  const result = await inspect({ phase: 'postmove', from, to, entry });
+  assert.equal(result.identity_mismatches, 0);
+  assert.deepEqual(delays, [250, 500, 750, 1000, 1250, 1500, 1500, 250]);
+  assert.equal(polls, 9);
 });
 
 test('settle retries transient link_cache_unavailable and link_cache_incomplete until resolved', async (t) => {
@@ -579,7 +617,7 @@ test('persistent link_cache_unavailable exhausts retries, closes fence, and reta
   assert.equal((await inspect({ phase: 'preflight', from, to, entry })).blocked, false);
   postmove = true;
   await assert.rejects(inspect({ phase: 'postmove', from, to, entry }), { code: 'link_cache_unavailable' });
-  assert.equal(polls, 60);
+  assert.equal(polls, 40);
   assert.equal(closed, true);
   assert.equal((await attemptJournal(root, 'settle-persist')).status, 'preflight');
 });

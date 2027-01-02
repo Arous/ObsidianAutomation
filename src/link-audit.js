@@ -364,11 +364,13 @@ export function createLinkInspector({ config, stateRoot, capture = captureLinkSn
     // unexpected stable snapshot so async link rewrites have time to finish before returning
     // the last stable snapshot for conflict reporting.
     const RETRYABLE_SETTLE_CODES = new Set(['link_cache_unavailable', 'link_cache_incomplete']);
+    const SETTLE_ATTEMPTS = 40;
+    const backoffMs = (attempt) => Math.min(1500, 250 * (attempt + 1));
     const settle = async () => {
       let previous = null;
       let lastStable = null;
       let lastTransientError = null;
-      for (let i = 0; i < 60; i++) {
+      for (let i = 0; i < SETTLE_ATTEMPTS; i++) {
         let current;
         try {
           current = await capture({ vaultName: config.vault_name });
@@ -378,21 +380,22 @@ export function createLinkInspector({ config, stateRoot, capture = captureLinkSn
             previous = null;
             lastStable = null;
             lastTransientError = error;
-            await wait(150);
+            await wait(backoffMs(i));
             continue;
           }
           throw error;
         }
         const hasDestination = current.some((row) => row.source === to);
         const stillHasSource = from !== to && current.some((row) => row.source === from);
-        if (!hasDestination || stillHasSource) { previous = null; lastStable = null; await wait(150); continue; }
+        if (!hasDestination || stillHasSource) { previous = null; lastStable = null; await wait(backoffMs(i)); continue; }
+        const matched = compareLinkSnapshots(baseline, current, from, to);
         if (previous && JSON.stringify(previous) === JSON.stringify(current)) {
           lastStable = current;
-          if (compareLinkSnapshots(baseline, current, from, to)) return current;
+          if (matched) return current;
         } else {
           previous = current;
         }
-        await wait(150);
+        await wait(matched ? 250 : backoffMs(i));
       }
       if (lastStable) return lastStable;
       if (lastTransientError) throw lastTransientError;
