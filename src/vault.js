@@ -43,12 +43,12 @@ export async function moveWithObsidian({
   delay = wait,
 }) {
   const args = [`vault=${vaultName}`, 'move', `path=${from}`, `to=${to}`];
-  if (await appRunning()) return run('obsidian', args, { timeout: 30_000 });
+  if (await appRunning()) return run('obsidian', args, { timeout: 30_000, killSignal: 'SIGKILL' });
 
-  await run('open', ['-a', 'Obsidian'], { timeout: 10_000 });
+  await run('open', ['-a', 'Obsidian'], { timeout: 10_000, killSignal: 'SIGKILL' });
   for (let attempt = 0; ; attempt += 1) {
     try {
-      return await run('obsidian', args, { timeout: 30_000 });
+      return await run('obsidian', args, { timeout: 30_000, killSignal: 'SIGKILL' });
     } catch (error) {
       if (error.killed || error.code === 'ETIMEDOUT' || attempt === 9) throw error;
       await delay(500);
@@ -210,6 +210,7 @@ export async function applyTransaction({
   subjectMove = false,
   retainEvidence = false,
   deferMoveVerification = false,
+  moveVerifyDelay = wait,
   metadata = null,
   afterCommit = null,
   lockRoot,
@@ -217,7 +218,7 @@ export async function applyTransaction({
 }) {
   return withVaultLock(vaultRoot, { lockRoot, timeout: lockTimeout, purpose: 'applyTransaction' }, async () => {
     if (validate) await validate({ vaultRoot, stateRoot, writes, expected, move });
-    const transactionId = await commitTransaction({ vaultRoot, stateRoot, writes, expected, move, moveFile, rollbackOnFailure, postApply, subjectMove, retainEvidence, deferMoveVerification, metadata });
+    const transactionId = await commitTransaction({ vaultRoot, stateRoot, writes, expected, move, moveFile, rollbackOnFailure, postApply, subjectMove, retainEvidence, deferMoveVerification, moveVerifyDelay, metadata });
     if (typeof afterCommit === 'function') {
       await afterCommit({ transactionId, vaultRoot, stateRoot });
     }
@@ -237,6 +238,7 @@ async function commitTransaction({
   subjectMove,
   retainEvidence,
   deferMoveVerification,
+  moveVerifyDelay = wait,
   metadata = null,
 }) {
   await requireExpected(vaultRoot, expected);
@@ -320,8 +322,16 @@ async function commitTransaction({
       if (!stateMatches(source, true, journal.move.after_hash)) throw codedError('stale_transaction');
       if (destination.exists) throw codedError('destination_exists');
       await (moveFile ?? ((from, to) => rename(path.join(vaultRoot, from), path.join(vaultRoot, to))))(move.from, move.to);
-      const movedSource = await fileState(await resolveSafeVaultPath(vaultRoot, move.from));
-      const movedDestination = await fileState(await resolveSafeVaultPath(vaultRoot, move.to));
+      let movedSource = await fileState(await resolveSafeVaultPath(vaultRoot, move.from));
+      let movedDestination = await fileState(await resolveSafeVaultPath(vaultRoot, move.to));
+      if (deferMoveVerification) {
+        const maxAttempts = 120;
+        for (let attempt = 1; attempt < maxAttempts && (movedSource.exists || !movedDestination.exists); attempt += 1) {
+          await moveVerifyDelay(500);
+          movedSource = await fileState(await resolveSafeVaultPath(vaultRoot, move.from));
+          movedDestination = await fileState(await resolveSafeVaultPath(vaultRoot, move.to));
+        }
+      }
       if (movedSource.exists || !movedDestination.exists || (!deferMoveVerification && !stateMatches(movedDestination, true, journal.move.after_hash))) {
         throw codedError('move_verification_failed');
       }
