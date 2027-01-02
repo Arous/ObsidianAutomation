@@ -2,7 +2,8 @@ import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { readFile, mkdir, readdir, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { promisify } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
+import { isAlias, visit } from 'yaml';
 import { parseNote } from './note.js';
 import { resolveSafeVaultPath } from './paths.js';
 
@@ -117,6 +118,115 @@ export function linkSnapshotHash(snapshot) {
   return digest(JSON.stringify(snapshot));
 }
 
+const FORBIDDEN_FM_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+const ARRAY_INDEX_SEGMENT = /^(0|[1-9][0-9]*)$/;
+
+function isPlainObject(value) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const proto = Object.getPrototypeOf(value);
+  return proto === Object.prototype || proto === null;
+}
+
+function hasYamlCommentsOrAliases(doc) {
+  if (!doc) return true;
+  if (doc.comment || doc.commentBefore) return true;
+  if (doc.contents?.comment || doc.contents?.commentBefore) return true;
+  let found = false;
+  visit(doc, (_key, node) => {
+    if (isAlias(node) || node?.comment || node?.commentBefore) {
+      found = true;
+      return visit.BREAK;
+    }
+  });
+  return found;
+}
+
+function replaceFrontmatterRef(data, key, oldOriginal, newOriginal) {
+  if (typeof key !== 'string' || key.length === 0) return false;
+  const segments = key.split('.');
+  let cursor = data;
+  for (let i = 0; i < segments.length; i++) {
+    const seg = segments[i];
+    if (!seg || FORBIDDEN_FM_KEYS.has(seg)) return false;
+    const isLeaf = i === segments.length - 1;
+    if (Array.isArray(cursor)) {
+      if (!ARRAY_INDEX_SEGMENT.test(seg)) return false;
+      const idx = Number(seg);
+      if (!Number.isSafeInteger(idx) || idx >= cursor.length) return false;
+      if (isLeaf) {
+        if (typeof cursor[idx] !== 'string' || !cursor[idx].includes(oldOriginal)) return false;
+        cursor[idx] = cursor[idx].replace(oldOriginal, () => newOriginal);
+        return true;
+      }
+      cursor = cursor[idx];
+    } else if (isPlainObject(cursor)) {
+      if (!Object.hasOwn(cursor, seg)) return false;
+      if (isLeaf) {
+        if (typeof cursor[seg] !== 'string' || !cursor[seg].includes(oldOriginal)) return false;
+        cursor[seg] = cursor[seg].replace(oldOriginal, () => newOriginal);
+        return true;
+      }
+      cursor = cursor[seg];
+    } else {
+      return false;
+    }
+  }
+  return false;
+}
+
+function verifyAuditedNoteBytes(beforeText, actualBuffer, oldRefs, newRefs) {
+  if (oldRefs.length !== newRefs.length) return false;
+  const changedRefs = [];
+  const fmChanges = [];
+  const bodyChanges = [];
+  for (let i = 0; i < oldRefs.length; i++) {
+    const oldRef = oldRefs[i], newRef = newRefs[i];
+    if (oldRef.kind !== newRef.kind || oldRef.key !== newRef.key) return false;
+    if (oldRef.original === newRef.original) continue;
+    const pair = { oldRef, newRef };
+    changedRefs.push(pair);
+    if (oldRef.kind === 'frontmatterLinks') fmChanges.push(pair);
+    else bodyChanges.push(pair);
+  }
+  let expected = beforeText;
+  let rawMatched = true;
+  for (const { oldRef, newRef } of changedRefs) {
+    if (!expected.includes(oldRef.original)) { rawMatched = false; break; }
+    expected = expected.replace(oldRef.original, () => newRef.original);
+  }
+  if (rawMatched && Buffer.from(expected, 'utf8').equals(actualBuffer)) return true;
+  if (fmChanges.length === 0) return false;
+
+  const actualText = actualBuffer.toString('utf8');
+  if (!Buffer.from(actualText, 'utf8').equals(actualBuffer)) return false;
+  let beforeNote, actualNote;
+  try {
+    beforeNote = parseNote(beforeText);
+    actualNote = parseNote(actualText);
+  } catch {
+    return false;
+  }
+  if (beforeNote.bom !== actualNote.bom) return false;
+  if (hasYamlCommentsOrAliases(beforeNote.document) || hasYamlCommentsOrAliases(actualNote.document)) return false;
+  let expectedBody = beforeNote.body;
+  for (const { oldRef, newRef } of bodyChanges) {
+    if (!expectedBody.includes(oldRef.original)) return false;
+    expectedBody = expectedBody.replace(oldRef.original, () => newRef.original);
+  }
+  if (!Buffer.from(expectedBody, 'utf8').equals(Buffer.from(actualNote.body, 'utf8'))) return false;
+
+  let expectedData;
+  try {
+    expectedData = structuredClone(beforeNote.data);
+  } catch {
+    return false;
+  }
+  for (const { oldRef, newRef } of fmChanges) {
+    if (!replaceFrontmatterRef(expectedData, oldRef.key, oldRef.original, newRef.original)) return false;
+  }
+  return isDeepStrictEqual(expectedData, actualNote.data);
+}
+
 export function compareLinkSnapshots(before, after, from, to) {
   const mapped = (value) => value === from ? to : value;
   const afterByPath = new Map(after.map((row) => [row.source, row]));
@@ -128,7 +238,7 @@ export function compareLinkSnapshots(before, after, from, to) {
       const a = oldRow.refs[i], b = newRow.refs[i];
       if (a.kind !== b.kind || a.index !== b.index || a.key !== b.key || mapped(a.target) !== b.target) return false;
       if (a.link === b.link && a.original === b.original) continue;
-      if (a.target !== from || a.link === b.link || !a.original.includes(a.link) || a.original.replace(a.link, b.link) !== b.original) return false;
+      if (a.target !== from || a.link === b.link || !a.original.includes(a.link) || a.original.replace(a.link, () => b.link) !== b.original) return false;
       const oldFragment = a.link.includes('#') ? a.link.slice(a.link.indexOf('#')) : '';
       const newFragment = b.link.includes('#') ? b.link.slice(b.link.indexOf('#')) : '';
       if (oldFragment !== newFragment) return false;
@@ -248,27 +358,33 @@ export function createLinkInspector({ config, stateRoot, capture = captureLinkSn
     }
     if (phase !== 'postmove' || !baseline || !journalPath) throw fail('link_audit_required');
     await checkCanvasState();
-    const changed = [];
-    for (const backup of journal.backups) {
-      const text = await readFile(await resolveSafeVaultPath(config.vault_path, backup.path));
-      if (digest(text) !== backup.sha256) changed.push(backup.path);
-    }
     // A resolve event only fires when something links to the moved note, so notes without
     // backlinks would wait forever. Wait for two identical snapshots that already contain the
-    // destination instead, which proves the cache caught up regardless of inbound links.
+    // destination (with the source removed on moves) instead, and keep polling after an
+    // unexpected stable snapshot so async link rewrites have time to finish before returning
+    // the last stable snapshot for conflict reporting.
     const settle = async () => {
       let previous = null;
-      for (let i = 0; i < 20; i++) {
+      let lastStable = null;
+      for (let i = 0; i < 60; i++) {
         const current = await capture({ vaultName: config.vault_name });
-        if (!current.some((row) => row.source === to)) { previous = null; await wait(100); continue; }
-        if (previous && JSON.stringify(previous) === JSON.stringify(current)) return current;
-        previous = current;
-        await wait(100);
+        const hasDestination = current.some((row) => row.source === to);
+        const stillHasSource = from !== to && current.some((row) => row.source === from);
+        if (!hasDestination || stillHasSource) { previous = null; lastStable = null; await wait(150); continue; }
+        if (previous && JSON.stringify(previous) === JSON.stringify(current)) {
+          lastStable = current;
+          if (compareLinkSnapshots(baseline, current, from, to)) return current;
+        } else {
+          previous = current;
+        }
+        await wait(150);
       }
+      if (lastStable) return lastStable;
       throw fail('link_cache_not_resolved');
     };
     let current;
     try { current = await settle(); } finally { await fence.close(); }
+    await checkCanvasState();
     await checkInventory(current);
     let matches = compareLinkSnapshots(baseline, current, from, to);
     const afterByPath = new Map(current.map((row) => [row.source, row]));
@@ -277,18 +393,11 @@ export function createLinkInspector({ config, stateRoot, capture = captureLinkSn
     let sourceHash;
     for (const oldRow of baseline) {
       if (oldRow.source === from) {
-        let expected = expectedSource ?? sourceText;
         const newRow = afterByPath.get(to);
-        if (!newRow || oldRow.refs.length !== newRow.refs.length) { matches = false; continue; }
-        for (let i = 0; i < oldRow.refs.length; i++) {
-          const oldRef = oldRow.refs[i], newRef = newRow.refs[i];
-          if (oldRef.original === newRef.original) continue;
-          if (!expected.includes(oldRef.original)) { matches = false; continue; }
-          expected = expected.replace(oldRef.original, newRef.original);
-        }
+        if (!newRow) { matches = false; continue; }
         const actual = await readFile(await resolveSafeVaultPath(config.vault_path, to));
         sourceHash = digest(actual);
-        if (!Buffer.from(expected, 'utf8').equals(actual)) matches = false;
+        if (!verifyAuditedNoteBytes(expectedSource ?? sourceText, actual, oldRow.refs, newRow.refs)) matches = false;
         continue;
       }
       const currentText = await readFile(await resolveSafeVaultPath(config.vault_path, oldRow.source));
@@ -297,16 +406,9 @@ export function createLinkInspector({ config, stateRoot, capture = captureLinkSn
         if (digest(currentText) !== fileHashes[oldRow.source]) matches = false;
         continue;
       }
-      let expected = Buffer.from(backup.text, 'base64').toString('utf8');
       const newRow = afterByPath.get(oldRow.source);
-      if (!newRow || oldRow.refs.length !== newRow.refs.length) { matches = false; continue; }
-      for (let i = 0; i < oldRow.refs.length; i++) {
-        const oldRef = oldRow.refs[i], newRef = newRow.refs[i];
-        if (oldRef.original === newRef.original) continue;
-        if (!expected.includes(oldRef.original)) { matches = false; continue; }
-        expected = expected.replace(oldRef.original, newRef.original);
-      }
-      if (!Buffer.from(expected, 'utf8').equals(currentText)) matches = false;
+      if (!newRow) { matches = false; continue; }
+      if (!verifyAuditedNoteBytes(Buffer.from(backup.text, 'base64').toString('utf8'), currentText, oldRow.refs, newRow.refs)) matches = false;
       if (digest(currentText) !== backup.sha256) changes.push({ path: oldRow.source, before_sha256: backup.sha256, after_sha256: digest(currentText) });
     }
     journal.status = matches ? 'verified' : 'conflict';
